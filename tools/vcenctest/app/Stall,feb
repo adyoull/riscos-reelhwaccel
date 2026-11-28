@@ -1,0 +1,32 @@
+| Stall: ReelEdit's export as VCEncTest can make it: 640x360 at 24 a second,
+| 1442 pictures (Big Buck Bunny's length), 2 Mbit/s, 20 runs one after another:
+| 10 plain, 5 with the pictures sent a little slower (as MLT does), 5 with 4
+| input buffers. A run that stops says so, with the encoder's state, and the
+| next one starts. Reports to ResultStall. About 4 minutes.
+| (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
+RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error This needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
+RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it with PackMan.
+WimpSlot -min 40960K -max 40960K
+Remove <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -W 1 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -W 1 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -W 1 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -W 1 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -W 1 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -B 4 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -B 4 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -B 4 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -B 4 -o <Obey$Dir>.ResultStall
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 2000000 -B 4 -o <Obey$Dir>.ResultStall

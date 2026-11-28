@@ -203,6 +203,7 @@ uint32_t *vcm_reply(vcm *m);
 int vcm_status_ok(vcm *m, int n, const char *what);
 int vcm_queue_receive(vcm *m, uint8_t *dst, uint32_t n, uint32_t *seq);
 int vcm_received(vcm *m, uint32_t seq);    /* 1 done, 0 not yet, -1 one was aborted (seq 0: done) */
+void vcm_rx_counts(const vcm *m, uint32_t *done, uint32_t *aborted);   /* (0.1.6) the bulk callback's counts */
 int vcm_wait_received(vcm *m, uint32_t seq);
 int vcm_buffer_to_vc(vcm *m, const port_info_t *pi, const char *port_name, int idx, const void *data, uint32_t alloc,
                      uint32_t len, uint32_t flags, uint64_t pts, uint64_t dts);

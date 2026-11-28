@@ -61,17 +61,27 @@ typedef struct VCHIQEncContext {
     uint8_t *hdr;                            /* the SPS and PPS (Annex B) */
     int hdr_len;
     /* options */
-    int profile, rc_constant, repeat_headers, qp_min, qp_max, in_buffers, pci_memory, gpu_mem_check;
+    int profile, rc_constant, repeat_headers, qp_min, qp_max, in_buffers, pci_memory, gpu_mem_check, log_messages;
 } VCHIQEncContext;
 
 static void log_cb(void *h, const char *text)
 {
-    av_log(h, AV_LOG_DEBUG, "%s\n", text);
+    VCHIQEncContext *s = ((AVCodecContext *)h)->priv_data;
+    av_log(h, s->log_messages ? AV_LOG_INFO : AV_LOG_DEBUG, "%s\n", text);
+}
+
+/* (vcenc 0.1.6) what the encoder had when it stopped: into the log */
+static void log_state(AVCodecContext *avctx, VCHIQEncContext *s)
+{
+    char st[320];
+    if (s->e)
+        av_log(avctx, AV_LOG_ERROR, "The encoder then: %s\n", vcenc_state(s->e, st, sizeof st));
 }
 
 static int map_result(AVCodecContext *avctx, VCHIQEncContext *s, int r, const char *what)
 {
     av_log(avctx, AV_LOG_ERROR, "%s: %s\n", what, vcenc_error(s->e));
+    log_state(avctx, s);
     if (r == VCENC_EINVAL)
         return AVERROR(EINVAL);
     return s->failed = AVERROR_EXTERNAL;
@@ -140,7 +150,8 @@ static av_cold int vchiqenc_init(AVCodecContext *avctx)
     c.qp_max = s->qp_max;
     c.in_buffers = s->in_buffers;
     c.flags = (s->rc_constant ? VCENC_CBR : 0) | (s->repeat_headers ? VCENC_INLINE_HEADERS : 0) |
-              (s->pci_memory ? VCENC_PCI : 0) | (s->gpu_mem_check ? 0 : VCENC_NO_GPU_MEM_CHECK);
+              (s->pci_memory ? VCENC_PCI : 0) | (s->gpu_mem_check ? 0 : VCENC_NO_GPU_MEM_CHECK) |
+              (s->log_messages ? VCENC_LOG_MESSAGES : 0);
     c.log = log_cb;
     c.log_handle = avctx;
     if (!(s->frame = av_frame_alloc()))
@@ -258,6 +269,7 @@ static int vchiqenc_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
             t0 = av_gettime_relative();
         } else if (av_gettime_relative() - t0 > WAIT_US) {
             av_log(avctx, AV_LOG_ERROR, "No packet from the VideoCore in %d s\n", WAIT_US / 1000000);
+            log_state(avctx, s);
             return s->failed = AVERROR_EXTERNAL;
         }
     }
@@ -281,6 +293,8 @@ static const AVOption options[] = {
     { "in_buffers", "frames with the encoder at once (0: 2)", OFFSET(in_buffers), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 4, VE },
     { "pci_memory", "frames copied into PCI memory, not a cacheable pool", OFFSET(pci_memory), AV_OPT_TYPE_BOOL,
       { .i64 = 0 }, 0, 1, VE },
+    { "log_messages", "every MMAL message, and what the encoder does, in the log (at info level)", OFFSET(log_messages),
+      AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
     { "gpu_mem_check", "refuse 1080p when gpu_mem is under 128 MB", OFFSET(gpu_mem_check), AV_OPT_TYPE_BOOL,
       { .i64 = 1 }, 0, 1, VE },
     { NULL }

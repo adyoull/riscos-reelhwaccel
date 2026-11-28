@@ -15,7 +15,9 @@
  *   - after every run: everything closed and freed.
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "libavcodec/avcodec.h"
 #include "libavutil/opt.h"
@@ -39,10 +41,23 @@ static uint32_t adler(uint32_t a, const uint8_t *p, size_t n)
     return s2 << 16 | s1;
 }
 
+/* what the encoder logs at info level or above (errors, and with log_messages its messages) */
+static char logged[1 << 16];
+static void log_cb(void *avcl, int level, const char *fmt, va_list vl)
+{
+    char line[1024];
+    size_t n = strlen(logged);
+    (void)avcl;
+    if (getenv("ENCLOG")) av_log_default_callback(avcl, level, fmt, vl);
+    if (level > AV_LOG_INFO) return;
+    vsnprintf(line, sizeof line, fmt, vl);
+    if (n + strlen(line) + 1 < sizeof logged) strcat(logged, line);
+}
+
 static int sps_at(const uint8_t *d, int n) { return n >= 5 && !d[0] && !d[1] && !d[2] && d[3] == 1 && (d[4] & 31) == 7; }
 
 typedef struct {
-    int w, h, frames, global, force_at, slow, expect_open, stop_err, quiet, error_at;
+    int w, h, frames, global, force_at, slow, expect_open, stop_err, quiet, error_at, stall_at;
     const char *opts;                       /* "key=value:key=value" for the encoder */
     int64_t b;
     int g, profile, level;
@@ -61,6 +76,8 @@ static int run(const char *name, run_t t)
     *fake_vcenc_var("slow") = t.slow;
     *fake_vcenc_var("quiet") = t.quiet;
     *fake_vcenc_var("error_at") = t.error_at ? t.error_at : -1;
+    *fake_vcenc_var("stall_at") = t.stall_at ? t.stall_at : -1;
+    logged[0] = 0;
     c->width = t.w ? t.w : 70;
     c->height = t.h ? t.h : 38;
     c->pix_fmt = AV_PIX_FMT_YUV420P;
@@ -155,7 +172,8 @@ int main(void)
 {
     run_t t;
     setvbuf(stdout, NULL, _IONBF, 0);
-    av_log_set_level(getenv("ENCLOG") ? AV_LOG_DEBUG : AV_LOG_QUIET);
+    av_log_set_level(getenv("ENCLOG") ? AV_LOG_DEBUG : AV_LOG_INFO);   /* (printed only with ENCLOG: log_cb) */
+    av_log_set_callback(log_cb);
 
     /* defaults: b and g 0 (the encoder's), the headers in front of the first packet */
     memset(&t, 0, sizeof t); t.frames = 12; t.b = -1;
@@ -183,6 +201,19 @@ int main(void)
     /* a slow encoder: the input fills, frames and packets in turn */
     memset(&t, 0, sizeof t); t.frames = 10; t.slow = 40; t.b = -1; t.opts = "in_buffers=1";
     run("slow", t);
+
+    /* (vcenc 0.1.6) the encoder stopping part way (ReelEdit's stall on the Pi): the 5 s wait, then the
+       encoder's state in the log; and log_messages: its messages at info level */
+    memset(&t, 0, sizeof t); t.frames = 20; t.b = -1; t.stop_err = 1; t.stall_at = 7;
+    run("stops part way", t);
+    CHECK(strstr(logged, "No packet from the VideoCore in 5 s") && strstr(logged, "The encoder then: 9 pictures sent, 8 packets out; "
+          "input [BB], output [VVV]"), "stops part way: the log:\n%s", logged);
+    memset(&t, 0, sizeof t); t.frames = 3; t.b = -1; t.opts = "log_messages=1";
+    run("log_messages", t);
+    CHECK(strstr(logged, "tx: input buffer 0") && strstr(logged, "rx: buffer back"), "log_messages: the log:\n%.400s", logged);
+    memset(&t, 0, sizeof t); t.frames = 3; t.b = -1;
+    run("no log_messages", t);
+    CHECK(!strstr(logged, "tx: input buffer"), "without log_messages: the log:\n%.400s", logged);
 
     /* misbehaving encoders: quiet (open waits 5 s for the SPS and PPS), an error event part way */
     memset(&t, 0, sizeof t); t.frames = 6; t.b = -1; t.quiet = 1; t.expect_open = AVERROR_EXTERNAL;

@@ -30,6 +30,13 @@
  *      -B n      input buffers (vcenc's default 2)
  *      -m pci    buffers in PCI memory (not Physical Memory Pools)
  *      -G        open even if gpu_mem looks too small
+ *      -K N      (0.1.4) ask for a keyframe every N pictures (as FFmpeg's
+ *                wrapper does for each picture its decoder marks I)
+ *      -W cs     (0.1.4) wait this long after each picture, as a slower
+ *                program feeding the encoder would (MLT, FFmpeg decoding)
+ *   (0.1.4) Nothing back from the encoder for 5 s while it holds every
+ *   input picture: said, with vcenc_state, and the run stops (as FFmpeg's
+ *   h264_encvchiq does).
  *
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
@@ -44,7 +51,7 @@
 #include "vcenc.h"
 #include "vcdec.h"
 
-#define VCENCTEST_VERSION "0.1.3"
+#define VCENCTEST_VERSION "0.1.4"
 #define OS_ReadMonotonicTime 0x42
 
 static FILE *out2;
@@ -209,6 +216,8 @@ int probe_main(int argc, char **argv)
     const char *report = NULL, *stream = NULL;
     int verbose = 0, check = 0, terse = 0, frames = 60, force_at = -1, r, sent = 0, eos_sent = 0, got = 0, again = 0;
     int keys = 0, configs = 0, wrong = 0, eof = 0, fatal = 0, first_config = -1, inline_bad = 0, moved;
+    int key_every = 0, wait_cs = 0, stalled = 0;
+    uint32_t t_moved;
     FILE *sf = NULL;
     uint32_t t0, t_open, t_loop, t_close;
     contig_app_page page0;
@@ -239,6 +248,8 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-B") && n) { c.in_buffers = atoi(n); i++; }
         else if (!strcmp(a, "-m") && n && !strcmp(n, "pci")) { c.flags |= VCENC_PCI; i++; }
         else if (!strcmp(a, "-G")) c.flags |= VCENC_NO_GPU_MEM_CHECK;
+        else if (!strcmp(a, "-K") && n) { key_every = atoi(n); i++; }
+        else if (!strcmp(a, "-W") && n) { wait_cs = atoi(n); i++; }
         else {
             printf("vcenctest %s: unknown or incomplete option %s (see the ReadMe)\n", VCENCTEST_VERSION, a);
             return 2;
@@ -247,6 +258,8 @@ int probe_main(int argc, char **argv)
     if (report && !(out2 = fopen(report, "a"))) printf("Can't open %s\n", report);
     say("\n==== VCEncTest %s (vcenc %s, vcdec %s): %dx%d, %d pictures", VCENCTEST_VERSION, VCENC_VERSION, VCDEC_VERSION, W, H,
         frames);
+    if (key_every > 0) say(", a keyframe asked for every %d", key_every);
+    if (wait_cs > 0) say(", %d cs between pictures", wait_cs);
     say("%s%s%s%s%s\n", c.flags & VCENC_INLINE_HEADERS ? ", -i" : "", c.flags & VCENC_CBR ? ", -c" : "",
         c.flags & VCENC_PCI ? ", PCI memory" : "", check ? ", decoded again" : "", force_at >= 0 ? ", a keyframe asked for" : "");
     {
@@ -280,16 +293,23 @@ int probe_main(int argc, char **argv)
         return 1;
     }
     say("vcenc_open: %u cs\n", (unsigned)t_open);
-    t0 = now_cs();
+    t0 = t_moved = now_cs();
     while (!eof && !fatal && now_cs() - t0 < 100 * 60 * 5) {
         while (sent < frames) {              /* send until the input is full */
             const uint8_t *src = cycle[sent % ncycle];
             const uint8_t *planes[3] = { src, src + (size_t)W * H, src + (size_t)W * H + (size_t)CW * CH };
             int strides[3] = { W, CW, CW };
-            r = vcenc_send(e, planes, strides, (int64_t)sent * 1000, sent == force_at ? VCENC_FORCE_KEY : 0);
+            int key = sent == force_at || (key_every > 0 && sent > 0 && sent % key_every == 0);
+            r = vcenc_send(e, planes, strides, (int64_t)sent * 1000, key ? VCENC_FORCE_KEY : 0);
             if (r == VCENC_AGAIN) { again++; break; }
             if (r != VCENC_OK) { say("vcenc_send: %s (%d)\n", vcenc_error(e), r); fatal = 1; break; }
             sent++;
+            t_moved = now_cs();
+            if (wait_cs > 0) {               /* (a slower program: the encoder's messages wait meanwhile) */
+                uint32_t tw = now_cs();
+                while (now_cs() - tw < (uint32_t)wait_cs) {}
+                break;
+            }
         }
         if (fatal) break;
         if (sent == frames && !eos_sent) {
@@ -342,6 +362,13 @@ int probe_main(int argc, char **argv)
                 wrong++;
             }
             got++;
+            t_moved = now_cs();
+        }
+        if (r == VCENC_AGAIN && !fatal && now_cs() - t_moved > 500) {   /* (0.1.4) stopped part way */
+            char stt[320];
+            say("No packet from the encoder in 5 s, at picture %d of %d sent (%d packets out)\n", sent, frames, got);
+            say("The encoder then: %s\n", vcenc_state(e, stt, sizeof stt));
+            fatal = stalled = 1;
         }
         if (r == VCENC_EOF) eof = 1;
         else if (r != VCENC_AGAIN && !fatal) { say("vcenc_receive: %s (%d)\n", vcenc_error(e), r); fatal = 1; }
@@ -361,6 +388,7 @@ int probe_main(int argc, char **argv)
             got ? (unsigned long long)(st.bytes * 8.0 * fps / got) : 0ull, fps, st.keyframes, st.config_packets);
         say("Copying pictures in: %u cs in all; buffers: %d+%d in pools, in %u bytes, out %u x %u bytes\n", st.cs_copy,
             st.in_pools, st.out_pools, st.in_size, st.out_buffers, st.out_size);
+        if (st.keys_asked) say("Keyframes asked for: %u\n", st.keys_asked);
         say("Rate control: %s%s%s; keyframes given SPS and PPS by vcenc: %u\n",
             st.rate_control == 1 ? "variable" : st.rate_control == 2 ? "constant" : st.rate_control == 4 ?
             "constant, skipping frames" : "the encoder's", st.rate_control_running ? ", set once running" : "",
@@ -393,6 +421,7 @@ int probe_main(int argc, char **argv)
                      !moved && (force_at < 0 || force_at >= npkts || (pkts[force_at].flags & VCENC_PKT_KEY));
             say("\nResult: %s\n", ok && check ? "OK - encoded, and decoded again close to the pictures sent" :
                                   ok ? "OK - encoded (not decoded again)" :
+                                  stalled ? "the encoder STOPPED part way (see above)" :
                                   fatal ? "the encoder failed (see above)" :
                                   !eof ? "the encode didn't finish" :
                                   got != frames ? "pictures are missing" :

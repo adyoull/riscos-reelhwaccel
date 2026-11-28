@@ -42,7 +42,62 @@ static uint32_t picture_adler(int w, int h)
     return a;
 }
 
-static void logcb(void *h, const char *t) { (void)h; if (getenv("ENCLOG")) printf("  log: %s\n", t); }
+static char logged[16384];
+static void logcb(void *h, const char *t)
+{
+    size_t n = strlen(logged);
+    (void)h;
+    if (getenv("ENCLOG")) printf("  log: %s\n", t);
+    if (n + strlen(t) + 2 < sizeof logged) { strcat(logged, t); strcat(logged, "\n"); }
+}
+
+/* (0.1.6) an encoder that stops part way (ReelEdit's stall on the Pi): sends and receives until
+   nothing has moved for a while, then vcenc_state; lost: bulk receives queued and never done
+   (then the close must leave the output buffers to the VideoCore, not give them back) */
+static void stall_test(const char *name, int lost)
+{
+    vcenc *e = NULL;
+    vcenc_config c;
+    vcenc_packet pk;
+    char st[320];
+    int sent = 0, got = 0, idle = 0;
+    vcenc_config_init(&c);
+    c.width = 70; c.height = 38; c.fps_num = 25; c.fps_den = 1; c.log = logcb;
+    logged[0] = 0;
+    CHECK(vcenc_open(&e, &c) == VCENC_OK, "%s: open: %s", name, vcenc_open_error());
+    if (!e) return;
+    while (idle < 300 && sent < 40) {
+        int moved = 0, r;
+        make_picture(sent, c.width, c.height);
+        if ((r = vcenc_send(e, src, src_stride, 1000 + 40 * sent, 0)) == VCENC_OK) { sent++; moved = 1; }
+        else CHECK(r == VCENC_AGAIN, "%s: send %d: %s", name, r, vcenc_error(e));
+        while ((r = vcenc_receive(e, &pk)) == VCENC_OK) { got++; moved = 1; }
+        CHECK(r == VCENC_AGAIN, "%s: receive %d: %s", name, r, vcenc_error(e));
+        idle = moved ? 0 : idle + 1;
+    }
+    vcenc_state(e, st, sizeof st);
+    printf("%s: stopped after %d sent, %d packets: %s\n", name, sent, got, st);
+    if (!lost)
+        CHECK(sent == 12 && strstr(st, "12 pictures sent") && strstr(st, "input [BB]") && strstr(st, "output [VVV]") &&
+              strstr(st, "0 back waiting") && strstr(st, "end not sent"), "%s: %d sent: %s", name, sent, st);
+    else
+        CHECK(strstr(st, "(the first's receive not done)") && strstr(st, "0 aborted") && strstr(st, "input [--], output [HVV]"),
+              "%s: %s", name, st);
+    vcenc_close(e);
+    if (!lost) closed_ok(name);
+    else {
+        CHECK(strstr(logged, "bulk receives still queued at the close: the 3 output buffers are left") && pmp_live == 3,
+              "%s: closed with receives queued: %d pools left:\n%s", name, pmp_live, logged);
+        CHECK(closes == opens && e_destroyed == e_created && !freed, "%s: service %d/%d, components %d/%d, stub %s", name,
+              closes, opens, e_destroyed, e_created, freed ? "freed (the pools' handler with it)" : "kept");
+        for (int b = 0; b < NBLOCKS; b++)     /* (the fake's machine restarted: the pools left go) */
+            if (pmp_block[b]) {
+                munmap((void *)(uintptr_t)pci_lo[b], pci_hi[b] - pci_lo[b]);
+                free(pmp_shadow[b]); free(pmp_synced[b]);
+                pci_lo[b] = 0; pmp_block[b] = 0; pmp_live--;
+            }
+    }
+}
 
 typedef struct {
     int frames, w, h, flags, in_buffers, force_at, gop, profile, level, qp_min, qp_max, expect_open;
@@ -267,6 +322,12 @@ int main(int argc, char **argv)
     memset(&t, 0, sizeof t); t.frames = 5; t.stop_at_error = 1; t.fail_has = "reports an error";
     run("error event", t);
 
+    /* (0.1.6) stopping part way: the state said; receives still queued at the close: buffers left */
+    enc_reset(); e_stall_at = 10;
+    stall_test("stops part way", 0);
+    enc_reset(); e_rx_lost = 1; e_pim = 0;
+    stall_test("receives never done", 1);
+
     /* refusals before anything's made */
     enc_reset();
     memset(&t, 0, sizeof t); t.w = 71; t.expect_open = VCENC_EINVAL;
@@ -363,6 +424,31 @@ int main(int argc, char **argv)
             if (f) fclose(f);
             CHECK(oks == 2, "VCEncTest's report: %d OK results", oks);
         }
+    }
+    {   /* (VCEncTest 0.1.4) keyframes asked for every N, a slow feeder; an encoder that stops part way */
+        static const char *k4[] = { "vcenctest", "-s", "64x32", "-n", "12", "-K", "4", "-W", "1", "-t", "-o", "/tmp/vcenctest2.out", NULL };
+        static const char *st[] = { "vcenctest", "-s", "64x32", "-n", "30", "-t", "-o", "/tmp/vcenctest2.out", NULL };
+        FILE *f;
+        static char rep[16384];
+        size_t n;
+        int rr;
+        remove("/tmp/vcenctest2.out");
+        enc_reset();
+        rr = probe_main(12, (char **)k4);
+        CHECK(rr == 0 && e_frame_key[4] && e_frame_key[8] && !e_frame_key[5], "VCEncTest -K 4: %d, keys %d %d %d", rr,
+              e_frame_key[4], e_frame_key[8], e_frame_key[5]);
+        closed_ok("VCEncTest -K 4");
+        enc_reset(); e_stall_at = 6;
+        rr = probe_main(8, (char **)st);
+        CHECK(rr == 1, "VCEncTest, the encoder stopping: %d", rr);
+        closed_ok("VCEncTest, stopped");
+        f = fopen("/tmp/vcenctest2.out", "r");
+        n = f ? fread(rep, 1, sizeof rep - 1, f) : 0;
+        rep[n] = 0;
+        if (f) fclose(f);
+        CHECK(strstr(rep, "Keyframes asked for: 2") && strstr(rep, "No packet from the encoder in 5 s, at picture 8 of 30") &&
+              strstr(rep, "The encoder then: 8 pictures sent") && strstr(rep, "input [BB]") &&
+              strstr(rep, "Result: the encoder STOPPED part way"), "VCEncTest's reports:\n%s", rep);
     }
 
     swi_hook = NULL;

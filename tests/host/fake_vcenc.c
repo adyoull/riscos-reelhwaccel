@@ -67,6 +67,8 @@ static int e_refuse_rc_running = 1;          /* rate control refused once the po
 static int e_broken;                         /* an enable was refused: every enable is now (as the Pi 4), until made again */
 static int e_big_at = -1;                    /* this picture's unit: 100000 bytes (two pieces) */
 static int pts_late;                         /* a unit's pts on its last piece (else its first); KEYFRAME on the first */
+static int e_stall_at = -1;                  /* (vcenc 0.1.6) from this picture on, nothing comes back: inputs kept, no output */
+static int e_rx_lost;                        /* (vcenc 0.1.6) bulk receives queued but never finished (no callback) */
 /* state */
 static int e_created, e_destroyed, e_enabled, e_port_on[3], e_frames, e_eos_in, e_eos_out, e_force, e_config_out;
 static uint32_t e_in_stride, e_in_rows, e_crop_w, e_crop_h, e_in_size_set, e_out_size_set, e_in_enc, e_out_enc;
@@ -132,7 +134,10 @@ static void e_encode(const uint8_t *pic, uint32_t len, uint64_t pts, uint32_t ct
     static uint8_t au[120000];
     uint32_t n = 0, a = 0, sz, cs = e_in_stride / 2, cr = e_in_rows / 2;
     const param_t *gp = param(P_INTRAPERIOD), *il = param(P_INLINE);
-    int k = e_frames++, key = (gp && gp->v[0] ? k % (int)gp->v[0] == 0 : k == 0) || e_force;
+    int k, key;
+    if (e_stall_at >= 0 && e_frames >= e_stall_at) e_quiet = e_hold_in = 1;   /* (stopped: this input kept, nothing out) */
+    k = e_frames++;
+    key = (gp && gp->v[0] ? k % (int)gp->v[0] == 0 : k == 0) || e_force;
     const uint8_t *pl[3] = { pic, pic + e_in_stride * e_in_rows, pic + e_in_stride * e_in_rows + cs * cr };
     uint32_t st[3] = { e_in_stride, cs, cs }, rows[3] = { e_in_rows, cr, cr }, w[3] = { e_crop_w, e_crop_w / 2, e_crop_w / 2 },
              h[3] = { e_crop_h, e_crop_h / 2, e_crop_h / 2 };
@@ -390,6 +395,10 @@ static int enc_swi(int n, _kernel_swi_regs *r, _kernel_oserror **er)
         CHECK((R[1] & 3) == 0 && in_pci(R[1], R[2]), "receive into memory that isn't contiguous");
         if (!e_need_rx) return 1;
         e_receives++;
+        if (e_rx_lost) {                     /* (queued, and never done: the VideoCore stopped part way) */
+            e_need_rx = 0;
+            return 1;
+        }
         if (e_rx_late && nlate < 4) {
             lateq[nlate].addr = R[1]; lateq[nlate].len = e_need_rx; lateq[nlate].kind = 1;
             memcpy(lateq[nlate].data, e_rx_data, e_need_rx);
@@ -421,6 +430,7 @@ static void enc_reset(void)
     for (int i = 0; i < e_npieces; i++) free(e_pieces[i].d);
     neparams = 0;
     e_hold_in = e_quiet = 0; e_slow = e_slow_pending = 0; e_error_at = -1; e_pim = 1; e_rx_late = 0; e_refuse_id = 0; e_refuse_rc4 = 1; e_refuse_rc_running = 1; e_broken = 0; e_out_min = 65536; e_big_at = -1; pts_late = 0;
+    e_stall_at = -1; e_rx_lost = 0;
     e_created = e_destroyed = e_enabled = e_frames = e_eos_in = e_eos_out = e_force = e_config_out = 0;
     memset(e_port_on, 0, sizeof e_port_on);
     e_in_stride = e_in_rows = e_crop_w = e_crop_h = e_in_size_set = e_out_size_set = e_in_enc = e_out_enc = 0;

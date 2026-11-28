@@ -518,6 +518,22 @@ void vcenc_close(vcenc *e)
         free(e);                           /* (the memory the VideoCore may still reach is kept) */
         return;
     }
+    {   /* (0.1.6) a bulk receive still queued (the encoder stopped part way): the VideoCore could
+           still write into its buffer, so the output buffers aren't given back to RISC OS */
+        uint32_t done, aborted;
+        vcm_rx_counts(&e->m, &done, &aborted);
+        if ((int32_t)(e->m.rx_queued - done - aborted) > 0) {
+            int kept = 0;
+            for (int i = 0; i < OUT_BUFS; i++)
+                if (e->out[i].p) {
+                    if (e->out[i].pool) e->m.pool_stuck = 1;   /* (so the pools' handler stays too) */
+                    memset(&e->out[i], 0, sizeof e->out[i]);
+                    kept++;
+                }
+            vcm_logf(&e->m, "%u bulk receives still queued at the close: the %d output buffers are left (their memory "
+                     "stays taken until a restart)", (unsigned)(e->m.rx_queued - done - aborted), kept);
+        }
+    }
     vcm_disconnect(&e->m);
     for (int i = 0; i < MAX_IN; i++) mem_free(e, &e->in[i]);
     for (int i = 0; i < OUT_BUFS; i++) mem_free(e, &e->out[i]);
@@ -595,6 +611,7 @@ int vcenc_send(vcenc *e, const uint8_t *const planes[3], const int strides[3], i
     if (flags & VCENC_FORCE_KEY) {
         uint32_t one = 1;
         param_set(e, &e->out_info, P_REQUEST_I_FRAME, &one, 1, 0, "A keyframe asked for");
+        e->stats.keys_asked++;
         if (e->m.failed) return e->m.failed;
     }
     t0 = vcm_now_cs();
@@ -711,6 +728,24 @@ int vcenc_receive(vcenc *e, vcenc_packet *pkt)
         e->pkt_flags |= 0x80000000u;           /* (given out: cleared at the next call) */
         return VCENC_OK;
     }
+}
+
+const char *vcenc_state(const vcenc *e, char *buf, size_t n)
+{
+    char in[MAX_IN + 1], out[OUT_BUFS + 1];
+    uint32_t done, aborted;
+    for (int i = 0; i < e->nin; i++) in[i] = e->in_busy[i] ? 'B' : '-';
+    in[e->nin] = 0;
+    for (int i = 0; i < OUT_BUFS; i++) out[i] = e->out_state[i] == OB_VC ? 'V' : e->out_state[i] == OB_HELD ? 'H' : 'F';
+    out[OUT_BUFS] = 0;
+    vcm_rx_counts(&e->m, &done, &aborted);
+    snprintf(buf, n, "%u pictures sent, %u packets out; input [%s], output [%s], %d back waiting (the first's receive %s); "
+             "bulk receives %u queued, %u done, %u aborted; last heard from %u cs ago; %u keyframes asked for; end %s%s",
+             e->stats.pictures, e->stats.packets, in, out, e->nheld,
+             !e->nheld ? "-" : !e->held[0].seq ? "in the message" : (int32_t)(done - e->held[0].seq) >= 0 ? "done" : "not done",
+             (unsigned)e->m.rx_queued, (unsigned)done, (unsigned)aborted, (unsigned)(vcm_now_cs() - e->m.last_heard),
+             e->stats.keys_asked, e->eos_sent ? "sent" : "not sent", e->eos_seen ? ", back" : "");
+    return buf;
 }
 
 int vcenc_headers(vcenc *e, const uint8_t **data, size_t *size)

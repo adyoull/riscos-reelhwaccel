@@ -410,6 +410,14 @@ int vcm_received(vcm *m, uint32_t seq)
     return (int32_t)(v[0] - seq) >= 0;
 }
 
+void vcm_rx_counts(const vcm *m, uint32_t *done, uint32_t *aborted)
+{
+    uint32_t v[2] = { 0, 0 };
+    if (m->stub) vcdec_svc_copy(v, (const void *)(uintptr_t)(m->stub + 64), 8);
+    *done = v[0];
+    *aborted = v[1];
+}
+
 /* waits for receive seq (and so every one before it) */
 int vcm_wait_received(vcm *m, uint32_t seq)
 {

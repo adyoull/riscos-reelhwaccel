@@ -6,7 +6,7 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOP=$(cd "$HERE/../.." && pwd)
 . "$TOP/common/toolchain.sh"
-V=${1:-0.1}
+V=${1:-0.1.4}
 TMP=$(mktemp -d)
 mkdir -p "$TMP/VCEncTest"
 CROSS=$CROSS "$TOP/vcdec/build.sh" "$TMP/lib"

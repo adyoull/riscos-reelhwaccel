@@ -19,6 +19,23 @@ The encoder needs gpu_mem=128 or more in CONFIG/TXT for 1080p (as the
 decoder does). VCEncTest says how much the VideoCore has at the start of
 each run.
 
+New in 0.1.4 (vcenc 0.1.6), for ReelEdit's exports that stop part way:
+  - On the owner's Pi 4, about one MP4 export in three through FFmpeg's
+    h264_encvchiq stops part way ("No packet from the VideoCore in 5 s"),
+    at a different picture each time. Stall (run this) does what that
+    export does, 640x360 at 24 a second for 1442 pictures, 20 times over.
+    Please send back ResultStall.
+  - A run where nothing comes back for 5 s while the encoder holds every
+    picture sent now stops and says "the encoder STOPPED part way", with
+    a line giving the encoder's state: which input and output buffers it
+    had (B, V), which had come back (H), the bulk transfers queued and
+    done, and how long since the encoder last sent anything. That tells
+    us whether it's the encoder that stopped, or a transfer that never
+    finished. Before, VCEncTest waited 5 minutes.
+  - -K N asks for a keyframe every N pictures (as FFmpeg does when its
+    decoder marks a picture as a keyframe), -W cs waits that long after
+    each picture (a slower program feeding the encoder).
+
 New in 0.1.3 (vcenc 0.1.3), after 0.1.2's CBR run:
   - The Pi 4's firmware refuses constant bit rate every way, before the
     encoder starts and while it's running, so "-c" gives variable.

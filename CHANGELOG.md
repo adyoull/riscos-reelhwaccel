@@ -1,5 +1,48 @@
 # Changes
 
+## vcenc 0.1.6, devkit 0.2.24, VCEncTest 0.1.4: an encoder that stops part way (2026-11-28)
+
+ReelEdit (ReelEdit/handoffs/2026-11-28-reeledit-reelhwaccel-encoder-stalls-part-way.md):
+on the owner's Pi 4, about one MP4 export in three through
+`h264_encvchiq` stops part way with "No packet from the VideoCore in
+5 s", at a different picture each time (252, 402, 578, 786). It does so
+whether the pictures come from `h264_vchiq` or the ARM's decoder, and
+the next run usually works. The cause isn't known yet, and the fake
+can't make it happen, so this release is about seeing it and about the
+close afterwards.
+
+- **vcenc 0.1.6:**
+  - `vcenc_state()` puts the encoder's state in a line: the input
+    buffers it has (B) and the free ones (-); the output buffers with the
+    encoder (V), back with data (H) or free (F); whether the first one
+    back has had its bulk transfer; the bulk receives queued, done and
+    aborted; how long since the encoder last sent anything; and the
+    keyframes asked for. That tells a stopped encoder (both inputs B,
+    outputs V) from a transfer that never finished (an H waiting).
+  - **The close after a stall:** if a bulk receive is still queued when
+    the service has closed, the VideoCore might still write into its
+    buffer. vcenc now leaves the output buffers (and their pools'
+    handler) rather than give that memory back to RISC OS, and logs it.
+    That's ReelEdit's worry about a crash in another program afterwards.
+    Before, the buffers were freed.
+  - `stats.keys_asked` counts the keyframes asked for.
+- **h264_encvchiq (patch 0003):** after "No packet from the VideoCore",
+  and after any other failure, it logs "The encoder then: ...". The new
+  option `log_messages` logs every MMAL message at info level, so
+  ReelEdit can turn it on for a run.
+- **VCEncTest 0.1.4:**
+  - It stops with "the encoder STOPPED part way" and the encoder's state
+    when nothing comes back for 5 s. Before, it waited 5 minutes.
+  - `-K N` asks for a keyframe every N pictures, and `-W cs` sends the
+    pictures more slowly.
+  - The **Stall** Obey file runs ReelEdit's export 20 times: 640x360 at
+    24 a second, 1442 pictures. 5 of the runs feed it slowly and 5 use 4
+    input buffers. It writes ResultStall.
+- **Tests:** the fake's encoder can stop part way (`stall_at`) and leave
+  bulk receives unfinished (`rx_lost`). vcenc_test, VCEncTest on the
+  fake and FFmpeg's vchiqenc_test check the state line, the stop and
+  the buffers left. 4 mutants caught.
+
 ## Built with riscos-crossdev 1.14: UnixLib's data word aligned (2026-11-26)
 
 UnixLib 5.0.3.12 (UnixLib/handoffs/2026-11-26-all-ports-unixlib-5.0.3.12-data-align.md)
