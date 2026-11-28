@@ -426,7 +426,7 @@ int main(int argc, char **argv)
         }
     }
     {   /* (VCEncTest 0.1.4) keyframes asked for every N, a slow feeder; an encoder that stops part way */
-        static const char *k4[] = { "vcenctest", "-s", "64x32", "-n", "12", "-K", "4", "-W", "1", "-t", "-o", "/tmp/vcenctest2.out", NULL };
+        static const char *k4[] = { "vcenctest", "-s", "64x32", "-n", "12", "-K", "4", "-W", "1", "-x", "30", "-t", "-o", "/tmp/vcenctest2.out", NULL };
         static const char *st[] = { "vcenctest", "-s", "64x32", "-n", "30", "-t", "-o", "/tmp/vcenctest2.out", NULL };
         FILE *f;
         static char rep[16384];
@@ -434,7 +434,7 @@ int main(int argc, char **argv)
         int rr;
         remove("/tmp/vcenctest2.out");
         enc_reset();
-        rr = probe_main(12, (char **)k4);
+        rr = probe_main(14, (char **)k4);
         CHECK(rr == 0 && e_frame_key[4] && e_frame_key[8] && !e_frame_key[5], "VCEncTest -K 4: %d, keys %d %d %d", rr,
               e_frame_key[4], e_frame_key[8], e_frame_key[5]);
         closed_ok("VCEncTest -K 4");
@@ -446,7 +446,7 @@ int main(int argc, char **argv)
         n = f ? fread(rep, 1, sizeof rep - 1, f) : 0;
         rep[n] = 0;
         if (f) fclose(f);
-        CHECK(strstr(rep, "Keyframes asked for: 2") && strstr(rep, "No packet from the encoder in 5 s, at picture 8 of 30") &&
+        CHECK(strstr(rep, ", noise +-30") && strstr(rep, "Largest packet: ") && strstr(rep, "Keyframes asked for: 2") && strstr(rep, "No packet from the encoder in 5 s, at picture 8 of 30") &&
               strstr(rep, "The encoder then: 8 pictures sent") && strstr(rep, "input [BB]") &&
               strstr(rep, "Result: the encoder STOPPED part way"), "VCEncTest's reports:\n%s", rep);
     }

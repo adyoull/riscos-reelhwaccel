@@ -24,7 +24,7 @@ if has_encoder libx264; then
 else
   echo "MMALDecode, VCDecTest: skipped (their clips need $FFMPEG with libx264)"
 fi
-"$HERE/tools/vcenctest/build.sh" "${VCENCTEST:-0.1.4}"
+"$HERE/tools/vcenctest/build.sh" "${VCENCTEST:-0.1.5}"
 if has_encoder libx264; then "$HERE/tools/smemprobe/build.sh" "${SMEMPROBE:-0.1.1}"
 else echo "SMEMProbe: skipped (its clips need $FFMPEG with libx264)"; fi
 "$HERE/tools/hevcprobe/build.sh" "${HEVCPROBE:-0.1}"

@@ -1,5 +1,23 @@
 # Changes
 
+## VCEncTest 0.1.5: hard pictures (2026-11-28)
+
+On the owner's Pi 4 (via TestAgent), VCEncTest 0.1.4's Stall ran ReelEdit's
+export 30 times without a stall: 20 single-tasking and 10 in a TaskWindow.
+But its pattern was easy, coming out at 0.5 Mbit/s of the 2 asked for.
+
+- **`-x AMP`** adds noise to every sample, so the pictures are as hard to
+  encode as real video, or harder. "Largest packet" is now in the report.
+- **The Stall2 Obey file:** 20 runs of ReelEdit's export with `-x 40`,
+  12 at 2 Mbit/s and 8 at 8 Mbit/s. On the Pi, after a restart, there
+  was still no stall: packets up to 178 KB, and 2.02 Mbit/s for the
+  2 Mbit/s asked.
+- **Pictures skipped:** the firmware skips pictures it can't fit into the
+  bit rate. It returns an empty output buffer flagged FRAME_END with that
+  picture's pts. It skipped 10 of 1442 at 2 Mbit/s, and about 200 at
+  8 Mbit/s, on pictures of about 175 KB each. VCEncTest reports those as
+  "pictures are missing"; vcenc handles them correctly.
+
 ## vcenc 0.1.6, devkit 0.2.24, VCEncTest 0.1.4: an encoder that stops part way (2026-11-28)
 
 ReelEdit (ReelEdit/handoffs/2026-11-28-reeledit-reelhwaccel-encoder-stalls-part-way.md):

@@ -19,6 +19,11 @@ The encoder needs gpu_mem=128 or more in CONFIG/TXT for 1080p (as the
 decoder does). VCEncTest says how much the VideoCore has at the start of
 each run.
 
+New in 0.1.5: -x AMP puts noise on the pictures, so they're as hard to
+encode as real ones (0.1.4's pattern came out at a quarter of the bit
+rate asked for, all small packets). Stall2 runs ReelEdit's export with
+it, 20 times, at 2 and 8 Mbit/s. Writes ResultStall2.
+
 New in 0.1.4 (vcenc 0.1.6), for ReelEdit's exports that stop part way:
   - On the owner's Pi 4, about one MP4 export in three through FFmpeg's
     h264_encvchiq stops part way ("No packet from the VideoCore in 5 s"),

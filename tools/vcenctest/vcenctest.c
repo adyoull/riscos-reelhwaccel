@@ -34,6 +34,8 @@
  *                wrapper does for each picture its decoder marks I)
  *      -W cs     (0.1.4) wait this long after each picture, as a slower
  *                program feeding the encoder would (MLT, FFmpeg decoding)
+ *      -x AMP    (0.1.5) noise of up to +-AMP on every sample: pictures as
+ *                hard to encode as real ones (big packets, many transfers)
  *   (0.1.4) Nothing back from the encoder for 5 s while it holds every
  *   input picture: said, with vcenc_state, and the run stops (as FFmpeg's
  *   h264_encvchiq does).
@@ -51,7 +53,7 @@
 #include "vcenc.h"
 #include "vcdec.h"
 
-#define VCENCTEST_VERSION "0.1.4"
+#define VCENCTEST_VERSION "0.1.5"
 #define OS_ReadMonotonicTime 0x42
 
 static FILE *out2;
@@ -93,6 +95,8 @@ static int W, H, CW, CH, ncycle;
 static uint8_t *cycle[8];
 
 /* picture j of the cycle: gradients, a fine texture and a square, moving */
+static int noise;                           /* (0.1.5) -x: noise of this amplitude on every sample */
+
 static void make_picture(uint8_t *p, int j)
 {
     uint8_t *y = p, *u = p + (size_t)W * H, *v = u + (size_t)CW * CH;
@@ -109,6 +113,15 @@ static void make_picture(uint8_t *p, int j)
             u[(size_t)r * CW + c] = (uint8_t)(in ? 60 : 128 + (c * 64 / CW) - 32);
             v[(size_t)r * CW + c] = (uint8_t)(in ? 200 : 128 + (r * 64 / CH) - 32 + j);
         }
+    if (noise > 0) {                         /* (0.1.5) hard to encode: big packets, as real pictures make */
+        uint32_t x = 2463534242u ^ (uint32_t)(j + 1) * 2654435761u;
+        for (size_t i = 0; i < (size_t)W * H + 2 * (size_t)CW * CH; i++) {
+            int val;
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            val = p[i] + (int)(x % (uint32_t)(2 * noise + 1)) - noise;
+            p[i] = (uint8_t)(val < 16 ? 16 : val > 235 ? 235 : val);
+        }
+    }
 }
 
 /* ---- the packets, kept for the decode ---- */
@@ -217,6 +230,7 @@ int probe_main(int argc, char **argv)
     int verbose = 0, check = 0, terse = 0, frames = 60, force_at = -1, r, sent = 0, eos_sent = 0, got = 0, again = 0;
     int keys = 0, configs = 0, wrong = 0, eof = 0, fatal = 0, first_config = -1, inline_bad = 0, moved;
     int key_every = 0, wait_cs = 0, stalled = 0;
+    size_t biggest = 0;
     uint32_t t_moved;
     FILE *sf = NULL;
     uint32_t t0, t_open, t_loop, t_close;
@@ -224,6 +238,7 @@ int probe_main(int argc, char **argv)
     char nt[64];
     vcenc_config_init(&c);
     W = 640; H = 360;
+    noise = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *n = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "-o") && n) { report = n; i++; }
@@ -250,6 +265,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-G")) c.flags |= VCENC_NO_GPU_MEM_CHECK;
         else if (!strcmp(a, "-K") && n) { key_every = atoi(n); i++; }
         else if (!strcmp(a, "-W") && n) { wait_cs = atoi(n); i++; }
+        else if (!strcmp(a, "-x") && n) { noise = atoi(n); i++; }
         else {
             printf("vcenctest %s: unknown or incomplete option %s (see the ReadMe)\n", VCENCTEST_VERSION, a);
             return 2;
@@ -260,6 +276,7 @@ int probe_main(int argc, char **argv)
         frames);
     if (key_every > 0) say(", a keyframe asked for every %d", key_every);
     if (wait_cs > 0) say(", %d cs between pictures", wait_cs);
+    if (noise > 0) say(", noise +-%d", noise);
     say("%s%s%s%s%s\n", c.flags & VCENC_INLINE_HEADERS ? ", -i" : "", c.flags & VCENC_CBR ? ", -c" : "",
         c.flags & VCENC_PCI ? ", PCI memory" : "", check ? ", decoded again" : "", force_at >= 0 ? ", a keyframe asked for" : "");
     {
@@ -361,6 +378,7 @@ int probe_main(int argc, char **argv)
                 say("More packets than pictures\n");
                 wrong++;
             }
+            if (pk.size > biggest) biggest = pk.size;
             got++;
             t_moved = now_cs();
         }
@@ -384,6 +402,7 @@ int probe_main(int argc, char **argv)
         double secs = t_loop / 100.0, fps = c.fps_num ? (double)c.fps_num / (c.fps_den ? c.fps_den : 1) : 25.0;
         say("Encoded %d pictures in %u cs: %.1f a second; input full %d times\n", got, (unsigned)t_loop,
             secs > 0 ? got / secs : 0.0, again);
+        say("Largest packet: %u bytes\n", (unsigned)biggest);
         say("Stream: %llu bytes (%llu bit/s at %.0f a second), %u keyframes, %u CONFIG packets\n", st.bytes,
             got ? (unsigned long long)(st.bytes * 8.0 * fps / got) : 0ull, fps, st.keyframes, st.config_packets);
         say("Copying pictures in: %u cs in all; buffers: %d+%d in pools, in %u bytes, out %u x %u bytes\n", st.cs_copy,
