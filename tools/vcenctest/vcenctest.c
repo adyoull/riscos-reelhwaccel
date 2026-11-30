@@ -36,6 +36,8 @@
  *                program feeding the encoder would (MLT, FFmpeg decoding)
  *      -x AMP    (0.1.5) noise of up to +-AMP on every sample: pictures as
  *                hard to encode as real ones (big packets, many transfers)
+ *      -D        (0.1.6) no zero copy (VCENC_NO_DIRECT): pictures and packets
+ *                by bulk transfer, as before vcenc 0.1.7
  *   (0.1.4) Nothing back from the encoder for 5 s while it holds every
  *   input picture: said, with vcenc_state, and the run stops (as FFmpeg's
  *   h264_encvchiq does).
@@ -53,7 +55,7 @@
 #include "vcenc.h"
 #include "vcdec.h"
 
-#define VCENCTEST_VERSION "0.1.5"
+#define VCENCTEST_VERSION "0.1.6"
 #define OS_ReadMonotonicTime 0x42
 
 static FILE *out2;
@@ -266,6 +268,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-K") && n) { key_every = atoi(n); i++; }
         else if (!strcmp(a, "-W") && n) { wait_cs = atoi(n); i++; }
         else if (!strcmp(a, "-x") && n) { noise = atoi(n); i++; }
+        else if (!strcmp(a, "-D")) c.flags |= VCENC_NO_DIRECT;
         else {
             printf("vcenctest %s: unknown or incomplete option %s (see the ReadMe)\n", VCENCTEST_VERSION, a);
             return 2;
@@ -279,6 +282,7 @@ int probe_main(int argc, char **argv)
     if (noise > 0) say(", noise +-%d", noise);
     say("%s%s%s%s%s\n", c.flags & VCENC_INLINE_HEADERS ? ", -i" : "", c.flags & VCENC_CBR ? ", -c" : "",
         c.flags & VCENC_PCI ? ", PCI memory" : "", check ? ", decoded again" : "", force_at >= 0 ? ", a keyframe asked for" : "");
+    if (c.flags & VCENC_NO_DIRECT) say("(-D: pictures and packets by bulk transfer)\n");
     {
         char lv[16], br[24], gp[16];
         snprintf(lv, sizeof lv, c.level ? "%d.%d" : "vcenc's", c.level / 10, c.level % 10);
@@ -407,6 +411,8 @@ int probe_main(int argc, char **argv)
             got ? (unsigned long long)(st.bytes * 8.0 * fps / got) : 0ull, fps, st.keyframes, st.config_packets);
         say("Copying pictures in: %u cs in all; buffers: %d+%d in pools, in %u bytes, out %u x %u bytes\n", st.cs_copy,
             st.in_pools, st.out_pools, st.in_size, st.out_buffers, st.out_size);
+        say("Zero copy: input %s, output %s (%u packets written straight into vcenc's buffers)\n",
+            st.direct_in ? "direct" : "by bulk transfer", st.direct_out ? "direct" : "by bulk transfer", st.direct);
         if (st.keys_asked) say("Keyframes asked for: %u\n", st.keys_asked);
         say("Rate control: %s%s%s; keyframes given SPS and PPS by vcenc: %u\n",
             st.rate_control == 1 ? "variable" : st.rate_control == 2 ? "constant" : st.rate_control == 4 ?

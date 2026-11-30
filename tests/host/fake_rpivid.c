@@ -16,6 +16,13 @@
  *    (height x 3/2) - and setting OUTPUT's clears CAPTURE's;
  *  - OUTPUT buffers need requests; a request needs one buffer and the
  *    decode and slice parameters, and can't be reinitialised until done;
+ *  - (0.1.17) the slice parameters are a dynamic array (up to 4096, as
+ *    VIDIOC_QUERY_EXT_CTRL says): a request may hold several slices, one
+ *    after another in its buffer, each one's data_byte_offset and bit_size
+ *    counted from the buffer's start (rpivid_h265.c's setup checks each
+ *    against bytesused); no_array: an older driver's single one. The
+ *    OUTPUT queue supports HOLD_CAPTURE_BUF (no_hold: it doesn't, and vb2
+ *    drops the flag, so each slice ends its picture);
  *  - a job runs when a slice and a frame are both ready and both queues
  *    stream: the frame is the first CAPTURE buffer queued (or the one held
  *    by the last slice, if it had V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF and
@@ -68,6 +75,15 @@ struct __attribute__((packed)) ext_control { uint32_t id, size, reserved2, ptr, 
 struct ext_controls { uint32_t which, count, error_idx; int32_t request_fd; uint32_t reserved, controls; };
 struct media_info { char driver[16], model[32], serial[40], bus_info[32]; uint32_t media_version, hw_revision, driver_version, reserved[31]; };
 struct pollfd_ { int32_t fd; int16_t events, revents; };
+struct query_ext_ctrl {
+    uint32_t id, type;
+    char name[32];
+    int64_t minimum, maximum;
+    uint64_t step;
+    int64_t default_value;
+    uint32_t flags, elem_size, elems, nr_of_dims, dims[4], reserved[32];
+};
+typedef char query_ext_ctrl_size_ok[sizeof(struct query_ext_ctrl) == 232 ? 1 : -1];
 
 #define IOC(dir, type, nr, size) (((uint32_t)(dir) << 30) | ((uint32_t)(size) << 16) | ((uint32_t)(type) << 8) | (uint32_t)(nr))
 #define CAP_BUFS 32
@@ -91,6 +107,8 @@ static struct { int kind, req; } files[NFILES];
 
 /* the requests: each holds its controls and (once queued) its one buffer */
 #define NREQ 64
+#define NSP 640                                 /* (the most slices a request the fake keeps: hevcdec sends up to 600) */
+#define SP_DIMS 0x1000                          /* (the driver's array: rpivid.c's dims) */
 static struct {
     int used, queued, complete, has_buf, buf;
     int has[5];
@@ -98,7 +116,8 @@ static struct {
     struct v4l2_ctrl_hevc_pps pps;
     struct v4l2_ctrl_hevc_scaling_matrix sm;
     struct v4l2_ctrl_hevc_decode_params dec;
-    struct v4l2_ctrl_hevc_slice_params sp;
+    struct v4l2_ctrl_hevc_slice_params sp[NSP];   /* (0.1.17) an array */
+    int nsp;
 } reqs[NREQ];
 
 static struct {
@@ -292,18 +311,23 @@ static void start_job(void)
 static void run_job(void)
 {
     int o = v.job_out, c = v.job_cap, r = v.out[o].req, err = 0;
-    const struct v4l2_ctrl_hevc_slice_params *sp = &reqs[r].sp;
     const struct v4l2_ctrl_hevc_decode_params *dec = &reqs[r].dec;
     const struct v4l2_ctrl_hevc_sps *sps = &reqs[r].sps;
     v.busy = 0;
-    fake_rpivid.slices++;
-    /* what rpivid_h265.c's setup checks */
-    CHECK(v.out[o].bytesused >= (sp->bit_size + 7) / 8, "slice: to bit %u, %u bytes in the buffer", (unsigned)sp->bit_size,
-          (unsigned)v.out[o].bytesused);
-    if (sp->data_byte_offset >= (sp->bit_size + 7) / 8 || v.out[o].bytesused < (sp->bit_size + 7) / 8) {
-        fake_rpivid.slices_refused++;            /* (setup refuses it: the picture fails) */
-        err = 1;
-    } else {
+    fake_rpivid.requests++;
+    if (reqs[r].nsp > 1) fake_rpivid.multi_requests++;
+    if (reqs[r].nsp > fake_rpivid.max_request_slices) fake_rpivid.max_request_slices = reqs[r].nsp;
+    for (int i = 0; i < reqs[r].nsp; i++) {       /* (each of the request's slices, as rpivid_h265.c's setup loop) */
+        const struct v4l2_ctrl_hevc_slice_params *sp = &reqs[r].sp[i];
+        fake_rpivid.slices++;
+        /* what rpivid_h265.c's setup checks */
+        CHECK(v.out[o].bytesused >= (sp->bit_size + 7) / 8, "slice: to bit %u, %u bytes in the buffer", (unsigned)sp->bit_size,
+              (unsigned)v.out[o].bytesused);
+        if (sp->data_byte_offset >= (sp->bit_size + 7) / 8 || v.out[o].bytesused < (sp->bit_size + 7) / 8) {
+            fake_rpivid.slices_refused++;            /* (setup refuses it: the picture fails) */
+            err = 1;
+            break;
+        }
         v.cap[c].hash = (v.cap[c].hash ^ fake_hevc_hash(v.out[o].p + sp->data_byte_offset,
                                                        (sp->bit_size + 7) / 8 - sp->data_byte_offset)) * 16777619u;
         v.cap[c].nslices++;
@@ -389,7 +413,12 @@ static int s_ext_ctrls(struct ext_controls *cs)
         for (uint32_t i = 0; i < cs->count; i++) {
             void *dst = NULL;
             int k = -1;
-            if ((int)c[i].size != ctrl_size(c[i].id)) {
+            if (c[i].id == 0xa40a92 && !fake_rpivid.no_array) {   /* (0.1.17) a dynamic array: 1 to 4096 */
+                uint32_t el = (uint32_t)ctrl_size(c[i].id);
+                if (!c[i].size || c[i].size % el || c[i].size / el > SP_DIMS) { cs->error_idx = i; return -EINVAL; }
+                CHECK(c[i].size / el <= NSP, "%u slices in a request (the fake keeps %d)", (unsigned)(c[i].size / el), NSP);
+                if (c[i].size / el > NSP) { cs->error_idx = i; return -EINVAL; }
+            } else if ((int)c[i].size != ctrl_size(c[i].id)) {
                 CHECK(0, "control &%x: %u bytes, not %d", (unsigned)c[i].id, (unsigned)c[i].size, ctrl_size(c[i].id));
                 cs->error_idx = i;
                 return -EINVAL;
@@ -399,7 +428,7 @@ static int s_ext_ctrls(struct ext_controls *cs)
             case 0xa40a91: dst = &reqs[r].pps; k = 1; break;
             case 0xa40a93: dst = &reqs[r].sm; k = 2; break;
             case 0xa40a94: dst = &reqs[r].dec; k = 3; break;
-            case 0xa40a92: dst = &reqs[r].sp; k = 4; break;
+            case 0xa40a92: dst = reqs[r].sp; k = 4; reqs[r].nsp = (int)(c[i].size / sizeof reqs[r].sp[0]); break;
             }
             memcpy(dst, (const void *)(uintptr_t)c[i].ptr, c[i].size);
             reqs[r].has[k] = 1;
@@ -470,12 +499,24 @@ static int vid_ioctl(uint32_t req, void *arg)
         }
         if (rb->type != 10 || rb->memory != 1) { CHECK(0, "REQBUFS type %u memory %u", (unsigned)rb->type, (unsigned)rb->memory); return -EINVAL; }
         if (v.nout) return -EBUSY;
+        rb->capabilities = 0x1 | 0x4 | 0x8 | 0x10 | (fake_rpivid.no_hold ? 0 : 0x20);   /* (0x20: HOLD_CAPTURE_BUF) */
         if (rb->count > OUT_BUFS) rb->count = OUT_BUFS;
         for (uint32_t i = 0; i < rb->count; i++) {
             v.out[i].len = fake_rpivid.out_size ? fake_rpivid.out_size : v.src_fmt.plane_fmt[0].sizeimage;
             v.out[i].p = calloc(1, v.out[i].len);
         }
         v.nout = (int)rb->count;
+        return 0;
+    }
+    case IOC(3, 'V', 103, 232): {                   /* (0.1.17) QUERY_EXT_CTRL: the slice parameters' shape */
+        struct query_ext_ctrl *q = arg;
+        uint32_t id = q->id;
+        if (ctrl_size(id) < 0) return -EINVAL;
+        memset(q, 0, sizeof *q);
+        q->id = id;
+        q->elem_size = (uint32_t)ctrl_size(id);
+        q->elems = 1;
+        if (id == 0xa40a92 && !fake_rpivid.no_array) { q->flags = 0x0800; q->nr_of_dims = 1; q->dims[0] = SP_DIMS; }
         return 0;
     }
     case IOC(3, 'V', 92, 248): {
@@ -549,7 +590,12 @@ static int vid_ioctl(uint32_t req, void *arg)
                   (unsigned)v.out[b->index].len);
             CHECK(b->tv_usec >= 0 && b->tv_usec < 1000000, "timestamp %d.%06d", (int)b->tv_sec, (int)b->tv_usec);
             v.out[b->index].bytesused = pl->bytesused;
+            if (pl->bytesused > fake_rpivid.max_bytesused) fake_rpivid.max_bytesused = pl->bytesused;
             v.out[b->index].flags = b->flags;
+            if (fake_rpivid.no_hold && (b->flags & HOLD)) {   /* (vb2 drops it: this slice will end the picture) */
+                fake_rpivid.holds_ignored++;
+                v.out[b->index].flags &= ~HOLD;
+            }
             v.out[b->index].ts = (uint64_t)b->tv_sec * 1000000000u + (uint64_t)b->tv_usec * 1000u;
             v.out[b->index].req = r;
             v.out[b->index].state = B_QUEUED;

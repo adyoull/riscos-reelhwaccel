@@ -20,7 +20,13 @@
  *     on the last; an empty EOS buffer (by bulk, 8 bytes) after the
  *     input's EOS;
  *   - while sending by bulk it answers nothing else until the receive is
- *     queued (as the Pi).
+ *     queued (as the Pi);
+ *   - (vcenc 0.1.7) zero copy, as Linux's driver has it: with
+ *     MMAL_PARAMETER_ZERO_COPY on the input, each picture is read straight
+ *     from the buffer's imported memory (its data field the SMEM handle),
+ *     and a transmit is a failure; on the output, each packet longer than
+ *     the message holds is written into the buffer's imported memory and
+ *     comes back with is_zero_copy (no bulk transfer, the empty EOS too).
  * Included by vcenc_test.c, and by fake_vcenc_lib.c for FFmpeg's tests.
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
@@ -69,6 +75,12 @@ static int e_big_at = -1;                    /* this picture's unit: 100000 byte
 static int pts_late;                         /* a unit's pts on its last piece (else its first); KEYFRAME on the first */
 static int e_stall_at = -1;                  /* (vcenc 0.1.6) from this picture on, nothing comes back: inputs kept, no output */
 static int e_rx_lost;                        /* (vcenc 0.1.6) bulk receives queued but never finished (no callback) */
+static int e_zc_refuse;                      /* (vcenc 0.1.7) zero copy refused: 1 on the input, 2 on the output, 3 both */
+static int e_zc_bulk_every;                  /* (vcenc 0.1.7) with zero copy, every n'th long piece by bulk all the same */
+static int e_zc_in, e_zc_out, e_zc_pieces, e_zc_reads, e_zc_long;
+static uint32_t e_out_h[64];                 /* each output buffer's data field (zero copy: its handle), by context */
+static int e_post_zc;                        /* (e_post_buffer: is_zero_copy on the next) */
+static int e_deaf;                           /* (vcenc 0.1.7) every message from now on unanswered (stopped for good) */
 /* state */
 static int e_created, e_destroyed, e_enabled, e_port_on[3], e_frames, e_eos_in, e_eos_out, e_force, e_config_out;
 static uint32_t e_in_stride, e_in_rows, e_crop_w, e_crop_h, e_in_size_set, e_out_size_set, e_in_enc, e_out_enc;
@@ -101,6 +113,7 @@ static void e_post_buffer(uint32_t port, uint32_t ctx, uint32_t length, uint32_t
     b[16] = (uint32_t)pts; b[17] = (uint32_t)(pts >> 32);
     b[18] = b[16]; b[19] = b[17];
     if (in_msg) { b[34] = 1; memcpy(&b[35], in_msg, length); }
+    if (e_post_zc) b[32] = 1;                /* is_zero_copy */
     post(12, b, sizeof b, 0);
 }
 
@@ -173,6 +186,7 @@ static void e_encode(const uint8_t *pic, uint32_t len, uint64_t pts, uint32_t ct
 }
 
 static void e_firmware(const uint32_t *m, uint32_t len);
+static void e_input(uint8_t *pic, uint32_t len);
 
 /* the next piece out, if there's an output buffer */
 static void e_produce(void)
@@ -189,15 +203,23 @@ static void e_produce(void)
             e_quiet = 1;
             return;
         }
-        if (!e_npieces) {                    /* the end: an empty EOS, its 8 bytes by bulk */
+        if (!e_npieces) {                    /* the end: an empty EOS, its 8 bytes by bulk (zero copy: none) */
+            e_post_zc = e_zc_out;
             e_post_buffer(EP_OUT, ctx, 0, 1, ~0ull << 63, NULL);
-            e_need_rx = 8; memset(e_rx_data, 0, 8);
+            e_post_zc = 0;
+            if (!e_zc_out) { e_need_rx = 8; memset(e_rx_data, 0, 8); }
             e_eos_out = 1;
         } else {
             piece_t p = e_pieces[0];
             memmove(e_pieces, e_pieces + 1, sizeof e_pieces[0] * (size_t)--e_npieces);
             if (e_pim && p.n <= 128) {
                 e_post_buffer(EP_OUT, ctx, p.n, p.flags, p.pts, p.d);
+            } else if (e_zc_out && !(e_zc_bulk_every && ++e_zc_long % e_zc_bulk_every == 0)) {
+                zc_write(ctx < 64 ? e_out_h[ctx] : 0, p.d, p.n);   /* (straight into the imported memory) */
+                e_zc_pieces++;
+                e_post_zc = 1;
+                e_post_buffer(EP_OUT, ctx, p.n, p.flags, p.pts, NULL);
+                e_post_zc = 0;
             } else {
                 e_post_buffer(EP_OUT, ctx, p.n, p.flags, p.pts, NULL);
                 memcpy(e_rx_data, p.d, p.n);
@@ -219,6 +241,7 @@ static void e_firmware(const uint32_t *m, uint32_t len)
     const uint32_t *p = m + 6;
     if (getenv("FAKEDBG")) fprintf(stderr, "enc msg %u\n", m[1]);
     CHECK(m[0] == MAGIC && len <= 512, "bad message");
+    if (e_deaf) return;
     if (e_need_rx) {                         /* (sending: answers nothing until the receive) */
         CHECK(e_ndeferred < 8, "too many messages while sending");
         if (e_ndeferred < 8) { memcpy(e_deferred[e_ndeferred], m, len); e_deferred_len[e_ndeferred++] = len; }
@@ -230,6 +253,7 @@ static void e_firmware(const uint32_t *m, uint32_t len)
         CHECK(!strcmp((const char *)&p[1], "ril.video_encode"), "create %s", (const char *)&p[1]);
         e_created++;
         e_broken = 0;                        /* (a new component: as the Pi, it enables again, and sends its CONFIG) */
+        e_zc_in = e_zc_out = 0;
         e_config_out = 0;
         e_reply(m, r, sizeof r, 0);
         break;
@@ -273,6 +297,14 @@ static void e_firmware(const uint32_t *m, uint32_t len)
         CHECK(p[0] == 0xE1C && p[1] >= EP_CTL && p[1] <= EP_OUT && p[3] >= 12 && p[3] <= 24 && (p[3] & 3) == 0,
               "parameter &%X on %u, size %u", p[2], p[1], p[3]);
         if (p[2] == e_refuse_id) st = 4;     /* ENOSYS */
+        else if (p[2] == 4) {                /* ZERO_COPY: on the input or output, before it's enabled */
+            int out = p[1] == EP_OUT;
+            CHECK((p[1] == EP_IN || p[1] == EP_OUT) && p[3] == 12 && p[4] == 1 && !e_port_on[out ? 2 : 1],
+                  "zero copy %u on %u (on %d)", p[4], p[1], e_port_on[out ? 2 : 1]);
+            if (e_zc_refuse & (out ? 2 : 1)) st = 4;
+            else if (out) e_zc_out = 1;
+            else e_zc_in = 1;
+        }
         else if (p[2] == P_RATECONTROL && (e_port_on[1] || e_port_on[2]) && e_refuse_rc_running) st = 3;
         else if (p[2] == P_REQ_I) e_force = 1;
         else if (neparams < 64) {
@@ -280,7 +312,7 @@ static void e_firmware(const uint32_t *m, uint32_t len)
             q->id = p[2]; q->port = p[1]; q->n = (p[3] - 8) / 4;
             memcpy(q->v, p + 4, 4 * q->n);
         }
-        if (p[2] != P_MINFRAG) CHECK(p[1] == EP_OUT, "parameter &%X on port %u", p[2], p[1]);
+        if (p[2] != P_MINFRAG && p[2] != 4) CHECK(p[1] == EP_OUT, "parameter &%X on port %u", p[2], p[1]);
         { uint32_t r[1] = { st }; e_reply(m, r, sizeof r, 0); }
         break;
     }
@@ -327,6 +359,15 @@ static void e_firmware(const uint32_t *m, uint32_t len)
                 CHECK(flags & 4, "an input picture without FRAME_END (&%X)", flags);
                 e_pending_tx = length; e_pending_ctx = d->ctx; e_pending_flags = flags;
                 e_pending_pts = (uint64_t)p[16] | (uint64_t)p[17] << 32;
+                if (e_zc_in) {                /* (vcenc 0.1.7) read from its imported memory: no transmit */
+                    uint8_t *pic = e_slow ? e_slow_pic : e_pic;
+                    CHECK(length <= sizeof e_pic, "an input picture of %u bytes", length);
+                    if (length > sizeof e_pic) length = sizeof e_pic;
+                    zc_read(data, pic, length);
+                    e_zc_reads++;
+                    e_input(pic, length);
+                    break;
+                }
             } else {
                 CHECK(flags & 1, "an empty input buffer that isn't the EOS");
                 e_eos_in = 1;
@@ -339,6 +380,8 @@ static void e_firmware(const uint32_t *m, uint32_t len)
             CHECK(e_nouts < 8, "more output buffers than made");
             for (uint32_t i = 0; i < e_nouts; i++) CHECK(e_outs[i] != d->ctx, "output buffer %u given twice", d->ctx);
             if (e_nouts < 8) e_outs[e_nouts++] = d->ctx;
+            if (d->ctx < 64) e_out_h[d->ctx] = data;
+            CHECK(e_zc_out || in_pci(data, alloc), "output buffer %u: data &%X isn't memory, without zero copy", d->ctx, data);
             if (!e_config_out) {             /* as the Pi: SPS and PPS as soon as there's a buffer (CONFIG, FRAME_END, pts 0) */
                 uint8_t h0[64];
                 uint32_t hn = e_sps(h0);
@@ -356,6 +399,19 @@ static void e_firmware(const uint32_t *m, uint32_t len)
     }
 }
 
+/* the input picture read (by transmit, or from its imported memory): encoded, now or later */
+static void e_input(uint8_t *pic, uint32_t len)
+{
+    e_pending_tx = 0;
+    if (e_slow) {                            /* (later: the picture's read now, as the Pi may) */
+        CHECK(!e_slow_pending, "a second picture while encoding");
+        e_slow_pending = 1; e_slow_tick = 0; e_slow_len = len; e_slow_ctx = e_pending_ctx; e_slow_pts = e_pending_pts;
+        return;
+    }
+    e_encode(pic, len, e_pending_pts, e_pending_ctx);
+    e_produce();
+}
+
 static int enc_swi(int n, _kernel_swi_regs *r, _kernel_oserror **er)
 {
     uint32_t *R = (uint32_t *)r->r;
@@ -370,16 +426,10 @@ static int enc_swi(int n, _kernel_swi_regs *r, _kernel_oserror **er)
         CHECK(in_pci(R[1], R[2]), "transmit from memory that isn't contiguous (a pool or PCI_RAMAlloc'd)");
         CHECK(uses > releases && R[3] == 4 && (R[1] & 3) == 0, "transmit flags %u", R[3]);
         CHECK(e_pending_tx && R[2] == ((e_pending_tx + 3) & ~3u), "transmit %u (expected %u)", R[2], e_pending_tx);
+        CHECK(!e_zc_in, "a transmit (%u bytes) with zero copy on the input", R[2]);
         if (!e_pending_tx || R[2] > sizeof e_pic || !in_pci(R[1], R[2])) return 1;
         dma_read(pic, R[1], e_pending_tx);
-        e_pending_tx = 0;
-        if (e_slow) {                        /* (later: the picture's read now, as the Pi may) */
-            CHECK(!e_slow_pending, "a second picture while encoding");
-            e_slow_pending = 1; e_slow_tick = 0; e_slow_len = R[2]; e_slow_ctx = e_pending_ctx; e_slow_pts = e_pending_pts;
-            return 1;
-        }
-        e_encode(pic, R[2], e_pending_pts, e_pending_ctx);
-        e_produce();
+        e_input(pic, R[2]);
         return 1;
     }
     case 0x59204:
@@ -431,6 +481,9 @@ static void enc_reset(void)
     neparams = 0;
     e_hold_in = e_quiet = 0; e_slow = e_slow_pending = 0; e_error_at = -1; e_pim = 1; e_rx_late = 0; e_refuse_id = 0; e_refuse_rc4 = 1; e_refuse_rc_running = 1; e_broken = 0; e_out_min = 65536; e_big_at = -1; pts_late = 0;
     e_stall_at = -1; e_rx_lost = 0;
+    e_deaf = 0;
+    e_zc_refuse = e_zc_bulk_every = e_zc_in = e_zc_out = e_zc_pieces = e_zc_reads = e_zc_long = e_post_zc = 0;
+    memset(e_out_h, 0, sizeof e_out_h);
     e_created = e_destroyed = e_enabled = e_frames = e_eos_in = e_eos_out = e_force = e_config_out = 0;
     memset(e_port_on, 0, sizeof e_port_on);
     e_in_stride = e_in_rows = e_crop_w = e_crop_h = e_in_size_set = e_out_size_set = e_in_enc = e_out_enc = 0;
@@ -448,5 +501,6 @@ static void closed_ok(const char *what)
     CHECK(pmp_live == 0 && pci_live == 0, "%s: %d pools and %d PCI blocks left", what, pmp_live, pci_live);
     CHECK(e_destroyed == e_created, "%s: %d components made, %d destroyed", what, e_created, e_destroyed);
     CHECK(!e_port_on[1] && !e_port_on[2] && !e_enabled, "%s: left on", what);
+    CHECK(!smem_live() && !smem_is_open, "%s: %d imports left, SMEM %s", what, smem_live(), smem_is_open ? "open" : "closed");
 }
 

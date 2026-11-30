@@ -1,0 +1,18 @@
+| Slices: (0.1.17, RISC OS on Linux) the clips with four slices a picture,
+| each picture's slices given to Linux's rpivid in one request (the
+| default), then one slice a request as before (-S), every picture checked;
+| then the 1080p clip timed both ways. Reports to ResultS. (On native
+| RISC OS -S changes nothing.)
+| (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
+RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error This needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
+RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it with PackMan.
+WimpSlot -min 32768K -max 32768K
+Remove <Obey$Dir>.ResultS
+Run <Obey$Dir>.hevctest -o <Obey$Dir>.ResultS <Obey$Dir>.clips.slices.trace
+Run <Obey$Dir>.hevctest -S -o <Obey$Dir>.ResultS <Obey$Dir>.clips.slices.trace
+Run <Obey$Dir>.hevctest -o <Obey$Dir>.ResultS <Obey$Dir>.clips.slices10.trace
+Run <Obey$Dir>.hevctest -S -o <Obey$Dir>.ResultS <Obey$Dir>.clips.slices10.trace
+Run <Obey$Dir>.hevctest -t -o <Obey$Dir>.ResultS <Obey$Dir>.clips.hd.trace
+Run <Obey$Dir>.hevctest -t -S -o <Obey$Dir>.ResultS <Obey$Dir>.clips.hd.trace

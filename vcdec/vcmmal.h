@@ -207,6 +207,12 @@ void vcm_rx_counts(const vcm *m, uint32_t *done, uint32_t *aborted);   /* (0.1.6
 int vcm_wait_received(vcm *m, uint32_t seq);
 int vcm_buffer_to_vc(vcm *m, const port_info_t *pi, const char *port_name, int idx, const void *data, uint32_t alloc,
                      uint32_t len, uint32_t flags, uint64_t pts, uint64_t dts);
+/* (vcdec 0.4.12, vcenc 0.1.7) a buffer of a port with P_ZERO_COPY set:
+   its VideoCore handle (vcm_smem_import) in the data field, and no bulk
+   transfer: the VideoCore reads (or writes) the memory itself, as Linux's
+   driver does (the program's writes must be in memory first) */
+int vcm_buffer_to_vc_handle(vcm *m, const port_info_t *pi, const char *port_name, int idx, uint32_t handle,
+                            uint32_t alloc, uint32_t len, uint32_t flags, uint64_t pts, uint64_t dts);
 int vcm_event_data(vcm *m, event_msg_t *ev);   /* an event's data that comes by bulk transfer, into ev->data */
 
 /* the component and its ports */
@@ -217,6 +223,8 @@ int vcm_port_action(vcm *m, const port_info_t *pi, uint32_t action, const char *
 int vcm_simple(vcm *m, uint32_t type, const char *what);
 void vcm_destroy(vcm *m, const port_info_t *in, int *in_on, const port_info_t *out, int *out_on, int closing);
 #define P_ZERO_COPY 4u                     /* MMAL_PARAMETER_ZERO_COPY (the common group) */
+#define P_VALIDATE_TIMESTAMPS 0x20037u     /* (vcdec 0.4.12) MMAL_PARAMETER_VIDEO_VALIDATE_TIMESTAMPS */
+#define P_STOP_ON_PAR_COLOUR_CHANGE 0x20038u   /* (vcdec 0.4.12) MMAL_PARAMETER_VIDEO_STOP_ON_PAR_COLOUR_CHANGE */
 /* a port's 32-bit parameter set: 0; the VideoCore's MMAL status if it
    refused (said in m->why; not a failure); -1 failed */
 int vcm_param_set(vcm *m, const port_info_t *pi, uint32_t id, uint32_t value, const char *what);

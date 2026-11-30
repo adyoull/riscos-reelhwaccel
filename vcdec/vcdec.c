@@ -68,6 +68,7 @@
 #define IN_SIZE        (64 * 1024)
 #define OUT_BUFS_DEFAULT 3                 /* (MMALDecode's; the decoder asks for 1) */
 #define MAX_OUT        16
+#define BULK_OUT_MAX   4                   /* (0.4.12) output buffers with bulk transfers: VCHIQ's 4 receives */
 #define HOLD_SPARE     2                   /* buffers vcdec_receive_hold leaves to the decoder */
 #define EFCH_WAIT_CS   200
 #define EOS_WAIT_CS    20                  /* (rule 10) */
@@ -98,10 +99,13 @@ struct vcdec {
     vcm m;                                 /* the MMAL connection (vcmmal.h): err, failed, comp, ... */
     vcdec_config cfg;
     int in_on, out_on;
-    port_info_t in_info, out_info;
+    port_info_t ctl_info, in_info, out_info;
     uint8_t *in_buf[IN_BUFS];
+    uint32_t in_vch[IN_BUFS];              /* (0.4.12) each input buffer's VideoCore handle (imported), or 0 */
+    int in_direct;                         /* (0.4.12) P_ZERO_COPY set on this component's input */
     int in_busy[IN_BUFS];
-    int nout;                              /* output buffers (cfg.out_buffers, or 3) */
+    int nout;                              /* output buffers (cfg.out_buffers, or 3; with bulk transfers at most 4) */
+    int nout_cfg;                          /* (0.4.12) what the config asked for */
     uint8_t *out_buf[MAX_OUT];
     uint32_t out_cap[MAX_OUT], out_need;
     int out_state[MAX_OUT];
@@ -162,11 +166,20 @@ unsigned vcdec_gpu_mem(void) { return vcm_gpu_mem(); }
 
 /* (0.4.5) direct output given up: every buffer's import freed, pictures by
    bulk transfer from here on (only before the output port has it set) */
+static void direct_in_off(vcdec *d, const char *why);
 static void direct_off(vcdec *d, const char *why)
 {
     vcm_logf(&d->m, "No direct output (%s): the pictures come by bulk transfer", why);
     for (int i = 0; i < d->nout; i++) { vcm_smem_free(&d->m, d->out_vch[i]); d->out_vch[i] = 0; }
-    d->direct = 0;
+    d->direct = 0;                         /* ((0.4.12) the input's imports are its own: kept) */
+}
+
+/* (0.4.12) the input by bulk transfer again: its imports freed (why NULL: not said) */
+static void direct_in_off(vcdec *d, const char *why)
+{
+    int had = 0;
+    for (int i = 0; i < IN_BUFS; i++) { had |= d->in_vch[i] != 0; vcm_smem_free(&d->m, d->in_vch[i]); d->in_vch[i] = 0; }
+    if (had && why) vcm_logf(&d->m, "No direct input (%s): the stream goes by bulk transfer", why);
 }
 
 /* output buffer i made `size` bytes (any old one freed): 0, or -1 failed */
@@ -427,11 +440,38 @@ static void release_head(vcdec *d)
 
 /* ---- the component ---- */
 
+/* (0.4.12) n output buffers from now on: any beyond them (made for more, direct) freed */
+static void nout_cap(vcdec *d, int n)
+{
+    for (int i = n; i < d->nout; i++) out_free(d, i);
+    d->nout = n;
+}
+
 static int create_component(vcdec *d)
 {
     if (vcm_create(&d->m, "ril.video_decode")) return -1;
-    if (vcm_port_get(&d->m, PORT_INPUT, &d->in_info, "Input port") || vcm_port_get(&d->m, PORT_OUTPUT, &d->out_info, "Output port"))
+    if (vcm_port_get(&d->m, PORT_CONTROL, &d->ctl_info, "Control port") ||
+        vcm_port_get(&d->m, PORT_INPUT, &d->in_info, "Input port") || vcm_port_get(&d->m, PORT_OUTPUT, &d->out_info, "Output port"))
         return -1;
+    /* (0.4.12) as Linux's driver sets the decoder up: the stream read by the decoder from vcdec's
+       buffers itself (zero copy on the input, Linux's way); its timestamps as given (the firmware
+       otherwise makes them always increase: VIDEO_VALIDATE_TIMESTAMPS 0); and a format change too
+       when the pixel aspect ratio or colour space changes. Refused: said, and done without */
+    d->in_direct = 0;
+    if (d->in_vch[0]) {
+        int r = vcm_param_set(&d->m, &d->in_info, P_ZERO_COPY, 1, "Zero copy on the input");
+        if (r < 0) return -1;
+        if (r) direct_in_off(d, d->m.why);
+        else d->in_direct = 1;
+    }
+    {
+        int r;
+        if ((r = vcm_param_set(&d->m, &d->out_info, P_VALIDATE_TIMESTAMPS, 0, "Timestamps not made to increase")) < 0) return -1;
+        if (r) vcm_logf(&d->m, "%s (done without)", d->m.why);
+        if ((r = vcm_param_set(&d->m, &d->ctl_info, P_STOP_ON_PAR_COLOUR_CHANGE, 1, "A format change on aspect or colour")) < 0)
+            return -1;
+        if (r) vcm_logf(&d->m, "%s (done without)", d->m.why);
+    }
     d->in_info.format.type = ES_VIDEO;
     d->in_info.format.encoding = ENC_H264;
     d->in_info.video.width = (uint32_t)d->cfg.width;
@@ -446,6 +486,10 @@ static int create_component(vcdec *d)
     d->out_info.video.crop[0] = d->out_info.video.crop[1] = 0;
     d->out_info.video.crop[2] = d->cfg.width;
     d->out_info.video.crop[3] = d->cfg.height;
+    /* (0.4.12) with bulk transfers, at most 4 output buffers: VCHIQ holds 4 bulk receives a service,
+       and a fifth blocks the call queuing it (Linux's mmal-vchiq: "VCHI will allow up to 4 bulk
+       receives to be scheduled before blocking") */
+    nout_cap(d, !d->direct && d->nout_cfg > BULK_OUT_MAX ? BULK_OUT_MAX : d->nout_cfg);
     d->out_info.port.buffer_num = d->nout;
     d->out_info.port.buffer_size = d->out_info.video.width * d->out_info.video.height * 3 / 2;
     d->direct_port = 0;
@@ -453,7 +497,14 @@ static int create_component(vcdec *d)
     if (d->direct) {                       /* (0.4.5) rule 9 */
         int r = vcm_param_set(&d->m, &d->out_info, P_ZERO_COPY, 1, "Zero copy on the output");
         if (r < 0) return -1;
-        if (r) direct_off(d, d->m.why);
+        if (r) {
+            direct_off(d, d->m.why);
+            if (d->nout > BULK_OUT_MAX) {  /* (0.4.12: as above) */
+                nout_cap(d, BULK_OUT_MAX);
+                d->out_info.port.buffer_num = d->nout;
+                if (vcm_port_set(&d->m, PORT_OUTPUT, &d->out_info, "Output buffers")) return -1;
+            }
+        }
         else d->direct_port = 1;
     }
     if (vcm_simple(&d->m, T_COMPONENT_ENABLE, "Enable")) return -1;
@@ -495,6 +546,7 @@ void vcdec_get_stats(const vcdec *d, vcdec_stats *s)
     s->held_now = (unsigned)d->nuser;
     s->pool_buffers = s->pci_buffers = 0;
     s->direct_on = d->direct_port;
+    s->direct_in = (unsigned)d->in_direct;
     for (int i = 0; i < d->nout; i++)
         if (d->out_buf[i]) {
             if (d->out_pool[i]) s->pool_buffers++;
@@ -541,7 +593,7 @@ int vcdec_open(vcdec **out, const vcdec_config *c)
     d->m.on_msg = on_msg;
     d->m.owner = d;
     d->m.waiting = "";
-    d->nout = c->out_buffers > 0 ? (c->out_buffers < MAX_OUT ? c->out_buffers : MAX_OUT) : OUT_BUFS_DEFAULT;
+    d->nout = d->nout_cfg = c->out_buffers > 0 ? (c->out_buffers < MAX_OUT ? c->out_buffers : MAX_OUT) : OUT_BUFS_DEFAULT;
     d->copy_way = c->flags & VCDEC_COPY_NEON ? 2 : c->flags & VCDEC_COPY_LDM8 ? 1 : c->flags & VCDEC_COPY_LDM4 ? 0 : 1;
     d->use_pool = !(c->flags & VCDEC_OUT_PCI);
     d->pool_only = d->use_pool && (c->flags & VCDEC_OUT_PMP);
@@ -565,8 +617,16 @@ int vcdec_open(vcdec **out, const vcdec_config *c)
         d->direct = 1;
         if (vcm_smem_open(&d->m)) direct_off(d, d->m.why);
     }
+    if (d->direct && !(c->flags & VCDEC_NO_DIRECT_IN)) {   /* (0.4.12) the input imported too */
+        for (int i = 0; i < IN_BUFS; i++)
+            if (!(d->in_vch[i] = vcm_smem_import(&d->m, d->in_buf[i], IN_SIZE, "vcdec input"))) {
+                direct_in_off(d, d->m.why);
+                break;
+            }
+    }
     if (create_component(d)) goto bad;
     if (d->direct_port) vcm_logf(&d->m, "Direct output: the decoder writes its pictures straight into vcdec's buffers");
+    if (d->in_direct) vcm_logf(&d->m, "Direct input: the decoder reads the stream straight from vcdec's buffers");
     *out = d;
     return VCDEC_OK;
 bad:
@@ -594,7 +654,8 @@ void vcdec_close(vcdec *d)
                            "itself): their memory stays taken", kept);
     }
     for (int i = 0; i < d->nout; i++) { vcm_smem_free(&d->m, d->out_vch[i]); d->out_vch[i] = 0; }   /* (held ones too: */
-    vcm_smem_close(&d->m);                 /* the decoder is gone) */
+    direct_in_off(d, NULL);                /* the decoder is gone) */
+    vcm_smem_close(&d->m);
     vcm_service_close(&d->m, "the callback is left in the RMA");
     vcm_disconnect(&d->m);
     for (int i = 0; i < IN_BUFS; i++) vcm_pci_free(&d->m, d->in_buf[i]);
@@ -733,7 +794,9 @@ int vcdec_send(vcdec *d, const void *data, size_t len, int64_t pts, int64_t dts,
             q = (uint64_t)dts;
         }
         if (off + n == padded) fl |= FLAG_FRAME_END;
-        if (buffer_to_vc(d, &d->in_info, i, d->in_buf[i], IN_SIZE, n, fl, p, q)) return d->m.failed;
+        if (d->in_direct ? vcm_buffer_to_vc_handle(&d->m, &d->in_info, "input", i, d->in_vch[i], IN_SIZE, n, fl, p, q)
+                         : buffer_to_vc(d, &d->in_info, i, d->in_buf[i], IN_SIZE, n, fl, p, q))
+            return d->m.failed;
         d->in_busy[i] = 1;
         d->m.last_heard = vcm_now_cs();          /* (the decoder has work: the stall clock starts) */
         off += n;
@@ -756,7 +819,9 @@ int vcdec_send_eos(vcdec *d)
     for (int i = 0; i < IN_BUFS; i++)
         if (!d->in_busy[i]) {
             if (!d->sent_any) { d->sent_any = 1; d->t_first_send = vcm_now_cs(); }
-            if (buffer_to_vc(d, &d->in_info, i, d->in_buf[i], IN_SIZE, 0, FLAG_EOS, TIME_UNKNOWN, TIME_UNKNOWN))
+            if (d->in_direct ? vcm_buffer_to_vc_handle(&d->m, &d->in_info, "input", i, d->in_vch[i], IN_SIZE, 0, FLAG_EOS,
+                                                       TIME_UNKNOWN, TIME_UNKNOWN)
+                             : buffer_to_vc(d, &d->in_info, i, d->in_buf[i], IN_SIZE, 0, FLAG_EOS, TIME_UNKNOWN, TIME_UNKNOWN))
                 return d->m.failed;
             d->in_busy[i] = 1;
             d->eos_sent = d->eos_vc = 1;

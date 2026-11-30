@@ -10,7 +10,7 @@
  * by pts. The VideoCore's chroma can be 1 lower than FFmpeg's here and
  * there: block means within 1 count as "close" (with the .sig file).
  *
- *   vcdectest [-o file] [-v] [-n] [-S] [-D] [-G] [-W] [-L n] [-g] [-s N | -E] [-t] [-B n] [-c way] [-m memory] [-K] [-Z [-H n] [-R]]
+ *   vcdectest [-o file] [-v] [-n] [-S] [-D] [-I] [-G] [-W] [-L n] [-g] [-s N | -E] [-t] [-B n] [-c way] [-m memory] [-K] [-Z [-H n] [-R]]
  *             stream.mp4 expected.crc [expected.sig]
  *      -o file   also add the report to file
  *      -v        every MMAL message, and what vcdec does
@@ -25,7 +25,9 @@
  *      -W        (0.3.9) the old start (VCDEC_OUT_AFTER_EFCH): the output
  *                buffers only after the decoder's first format change
  *      -D        (0.3.5) no direct output (VCDEC_NO_DIRECT): every picture by
- *                bulk transfer, as before vcdec 0.4.5
+ *                bulk transfer, as before vcdec 0.4.5 (and the stream too)
+ *      -I        (0.3.12) no direct input (VCDEC_NO_DIRECT_IN): the stream by
+ *                bulk transfer, as before vcdec 0.4.12
  *      -g        open even if gpu_mem looks too small
  *      -s N      after N pictures, vcdec_flush, and on from the last
  *                keyframe (a seek before the end: the EOS not yet sent)
@@ -33,7 +35,8 @@
  *                created again) and on from the last keyframe to the end
  *                again (a seek after the end)
  *      -t        time, don't check the pictures
- *      -B n      n output buffers (vcdec's default 3; up to 8)
+ *      -B n      n output buffers (vcdec's default 3; up to 8; 4 at most with
+ *                bulk transfers since vcdec 0.4.12)
  *      -c way    copying the pictures out: ldm8 (vcdec's default), ldm4 or neon
  *      -m memory where the pictures arrive: auto (vcdec's default: a cacheable
  *                Physical Memory Pool, or PCI memory if there's none), pci
@@ -824,6 +827,7 @@ int probe_main(int argc, char **argv)
     const char *stream_name = NULL, *crc_name = NULL, *sig_name = NULL, *x_out = NULL;
     uint8_t *stream = NULL;
     uint32_t file_len = 0, t_start, t_end = 0, recv_cs = 0, send_cs = 0, last_picture, ticks = 0, again_in = 0;
+    int no_direct_in = 0;
     int verbose = 0, sync = 0, no_direct = 0, early_out = 0, wait_efch = 0, reverse_n = 0, gpu_any = 0, seek_after = 0, seek_end = 0, seek_s = -1, seeked = 0;
     int multi_n = 0, exit_after = 0, out_buffers = 0, bench = 0, zero = 0, hold_n = 1, read_all = 0, nholds = 0, unholdable = 0;
     vcdec_hold *holds[16];
@@ -849,6 +853,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(argv[i], "-v")) verbose = 1;
         else if (!strcmp(argv[i], "-S")) sync = 1;
         else if (!strcmp(argv[i], "-D")) no_direct = 1;
+        else if (!strcmp(argv[i], "-I")) no_direct_in = 1;
         else if (!strcmp(argv[i], "-G")) early_out = 1;
         else if (!strcmp(argv[i], "-W")) wait_efch = 1;
         else if (!strcmp(argv[i], "-L") && i + 1 < argc) reverse_n = atoi(argv[++i]);
@@ -884,7 +889,7 @@ int probe_main(int argc, char **argv)
     if (x_out && stream_name && !crc_name) return export_annexb(stream_name, x_out);
     if (!stream_name || !crc_name || seek_after < 0 || (seek_after && seek_end) || hold_n < 1 || hold_n > 16 ||
         multi_n < 0 || multi_n > 8) {
-        printf("Usage: vcdectest [-o file] [-v] [-n] [-S] [-D] [-G] [-W] [-L n] [-g] [-s N | -E] [-t] [-B n] [-c ldm8|ldm4|neon] "
+        printf("Usage: vcdectest [-o file] [-v] [-n] [-S] [-D] [-I] [-G] [-W] [-L n] [-g] [-s N | -E] [-t] [-B n] [-c ldm8|ldm4|neon] "
                "[-m auto|pci|pmp|pmpu] [-K] [-Z [-H n] [-R]] [-M n] [-X n] stream.mp4 expected.crc [expected.sig]\n");
         return 1;
     }
@@ -929,7 +934,7 @@ int probe_main(int argc, char **argv)
     cfg.width = (int)mp4_w;
     cfg.height = (int)mp4_h;
     cfg.flags = (sync ? VCDEC_SYNC_RECEIVE : 0) | (gpu_any ? VCDEC_NO_GPU_MEM_CHECK : 0) | (verbose ? VCDEC_LOG_MESSAGES : 0) |
-                (no_direct ? VCDEC_NO_DIRECT : 0) | (early_out ? VCDEC_OUT_EARLY : 0) |
+                (no_direct ? VCDEC_NO_DIRECT : 0) | (no_direct_in ? VCDEC_NO_DIRECT_IN : 0) | (early_out ? VCDEC_OUT_EARLY : 0) |
                 (wait_efch ? VCDEC_OUT_AFTER_EFCH : 0) | way | memory;
     cfg.out_buffers = out_buffers;
     if (zero) say("Zero-copy: pictures held in vcdec's buffers (up to %d at a time)%s\n", hold_n,
@@ -1140,6 +1145,9 @@ int probe_main(int argc, char **argv)
     else if (!stats.direct_on && !stats.direct) say("Direct output: not set up (the log says why): pictures by bulk transfer\n");
     else say("Direct output: %u of the decoder's pictures written straight into vcdec's buffers (no bulk transfer)%s\n",
              stats.direct, stats.after_eos ? "; some came after the EOS (taken before it)" : "");
+    if (no_direct || no_direct_in) say("Direct input: off (%s): the stream by bulk transfer\n", no_direct ? "-D" : "-I");
+    else if (!stats.direct_in) say("Direct input: not set up (the log says why): the stream by bulk transfer\n");
+    else say("Direct input: the decoder read the stream straight from vcdec's buffers (no bulk transfer)\n");
     if (bench && eof) {                    /* -K: one picture's copy, each way */
         static const struct { unsigned way; const char *name; } ways[3] = {
             { VCDEC_COPY_LDM4, "LDM 4 words" }, { VCDEC_COPY_LDM8, "LDM 8 words" }, { VCDEC_COPY_NEON, "NEON 64 bytes" } };

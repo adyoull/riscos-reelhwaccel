@@ -11,6 +11,8 @@
  *      -t        time only: pictures not converted or checked
  *      -c count  only the first count pictures
  *      -f frames output frames to use (default 17: the largest DPB, 16, + 1)
+ *      -S        (0.1.17, Linux's rpivid) one slice a request, as before
+ *                hevcdec 0.1.17, not a picture's slices in one
  *
  * The trace format: tools/hevctrace/README.md (hevc_trace.c).
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
@@ -501,6 +503,7 @@ int probe_main(int argc, char **argv)
     int flat = 0;                          /* -s: flat scaling lists given where the stream has none */
     int overran = 0;                       /* the block wrote past a buffer's end */
     int uncached = 0;                      /* -u: output frames not cacheable (as before 0.1.4) */
+    int by_slice = 0;                      /* (0.1.17) -S: one slice a request (Linux's rpivid) */
     int quick = 0;                         /* -q: start, write a line, stop (no decoding: the hardware untouched) */
     int pipelined = 0;                     /* -p: pictures given to the block without waiting; each checked
                                               while the block decodes the next */
@@ -541,6 +544,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(argv[i], "-f") && i + 1 < argc) nframes = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-s")) flat = 1;
         else if (!strcmp(argv[i], "-u")) uncached = 1;
+        else if (!strcmp(argv[i], "-S")) by_slice = 1;
         else if (!strcmp(argv[i], "-q")) quick = 1;
         else if (!strcmp(argv[i], "-K")) bench = 1;
         else if (!strcmp(argv[i], "-O")) obench = 1;
@@ -598,6 +602,7 @@ int probe_main(int argc, char **argv)
     }
     c.bit_depth = force_depth ? force_depth : (int)pics[0].depth;
     if (uncached) c.cached_frames = 0;
+    if (by_slice) c.slice_by_slice = 1;
     c.pipelined = pipelined;
     if (verbose) c.log = log_line;
 #ifndef PROBE_TEST
@@ -756,6 +761,9 @@ int probe_main(int argc, char **argv)
         say(" (Linux's, with cache hints: the kernel invalidates each as it comes back)\n");
     else if (st.cached_frames)
         say(" (cleaning and invalidating them before converting: %u cs of that, %u times)\n", st.cs_cache, st.cache_cleans);
+    if (st.backend == HEVCDEC_BACKEND_LINUX)   /* (0.1.17) */
+        say("hevcdec: %u pictures given to Linux's rpivid whole (all their slices in one request), %u slice by slice%s\n",
+            st.lx_whole, st.lx_by_slice, by_slice ? " (-S)" : "");
     if (st.convert_waits) say("hevcdec: conversions waited for their picture %u times, %u cs\n", st.convert_waits,
                               st.cs_convert_wait);
     if (done_asked) say("hevcdec_frame_done: %u of %u pictures not yet decoded when wanted\n", not_done, done_asked);

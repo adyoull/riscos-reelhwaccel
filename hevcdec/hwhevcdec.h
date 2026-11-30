@@ -15,6 +15,11 @@
  *     hevcdec_frame_to_i420(d, f, planes, strides)
  *   hevcdec_close(d);
  *
+ * 0.1.17: on RISC OS on Linux, a picture's slices go to Linux's rpivid in
+ * one request (one buffer, the slice parameters as an array), as Linux's
+ * own programs give them: one job a picture. One slice a request only
+ * when they don't fit (or config.slice_by_slice). stats.lx_whole and
+ * lx_by_slice count each way.
  * 0.1.16: on RISC OS on Linux, cacheable frames when Linux's rpivid allows
  * cache hints (ROL's kernel 6.6.78-18 on): converting them is as quick as
  * on native RISC OS. stats.cached_frames says so.
@@ -58,7 +63,7 @@
 #include <stdint.h>
 #include "hevc_ctrls.h"
 
-#define HEVCDEC_VERSION "0.1.16"
+#define HEVCDEC_VERSION "0.1.17"
 
 #define HEVCDEC_OK           0
 #define HEVCDEC_ERROR       -1   /* hevcdec_error says why */
@@ -77,6 +82,8 @@ typedef struct {
                                    picture alongside phase 2 of the last) */
     void (*log)(void *handle, const char *text);
     void *log_handle;
+    int slice_by_slice;         /* (0.1.17, Linux's rpivid only) 1: one slice a request, as before 0.1.17,
+                                   not a picture's slices in one */
 } hevcdec_config;
 
 typedef struct {
@@ -123,6 +130,9 @@ typedef struct {
     /* (0.1.15) HEVCDEC_BACKEND_BLOCK (the block, driven directly) or
        HEVCDEC_BACKEND_LINUX (Linux's rpivid, on RISC OS on Linux) */
     int backend;
+    /* (0.1.17, Linux's rpivid) pictures given to it whole (all their slices in one request), and
+       slice by slice (one request each, the frame held between: they didn't fit one) */
+    unsigned lx_whole, lx_by_slice;
 } hevcdec_stats;
 
 #define HEVCDEC_BACKEND_BLOCK 0

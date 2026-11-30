@@ -6,10 +6,20 @@
  * rpivid_h265.c that hevcdec.c runs on RISC OS, and takes the same
  * controls (hevc_ctrls.h), so a picture goes to it as it comes:
  *
- *  - one slice a request, each in its own OUTPUT buffer, every one but the
- *    picture's last with V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF (the driver
- *    then finishes the picture on its last slice), as hevcdec.c gives
- *    rpivid_h265.c the slices;
+ *  - (0.1.17) a picture's slices in one request: one OUTPUT buffer holding
+ *    them one after another and the slice parameters as an array (the
+ *    driver's control is a dynamic array, up to 4096), each slice's
+ *    data_byte_offset and bit_size counted from the buffer's start, as
+ *    Linux's own users give rpivid a picture (the upstream driver takes
+ *    nothing else). One request and one job a picture, and no copy of the
+ *    slices inside the driver. When they don't fit one buffer, or the
+ *    driver's control isn't an array (VIDIOC_QUERY_EXT_CTRL at the open):
+ *    one slice a request, as before:
+ *  - (to 0.1.16, and still the fallback) one slice a request, each in its
+ *    own OUTPUT buffer, every one but the picture's last with
+ *    V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF (the driver then finishes the
+ *    picture on its last slice), as hevcdec.c gives rpivid_h265.c the
+ *    slices - if the driver says it can hold a frame (REQBUFS);
  *  - each frame one of the driver's CAPTURE buffers (VIDIOC_CREATE_BUFS,
  *    one at a time, mapped into RISC OS's memory), NV12 in 128-byte
  *    columns as hevcdec.c's frames, so the conversions are the same;
@@ -73,6 +83,14 @@ struct lx_media_info {
     uint32_t media_version, hw_revision, driver_version, reserved[31];
 };
 struct lx_pollfd { int32_t fd; int16_t events, revents; };
+struct lx_query_ext_ctrl {                   /* (0.1.17) */
+    uint32_t id, type;
+    char name[32];
+    int64_t minimum, maximum;
+    uint64_t step;
+    int64_t default_value;
+    uint32_t flags, elem_size, elems, nr_of_dims, dims[4], reserved[32];
+};
 
 #define LX_SIZE_OK(t, n) typedef char t##_size_ok[sizeof(struct t) == (n) ? 1 : -1]
 LX_SIZE_OK(lx_capability, 104);
@@ -85,6 +103,7 @@ LX_SIZE_OK(lx_exportbuffer, 64);
 LX_SIZE_OK(lx_ext_control, 20);
 LX_SIZE_OK(lx_ext_controls, 24);
 LX_SIZE_OK(lx_media_info, 256);
+LX_SIZE_OK(lx_query_ext_ctrl, 232);
 
 #define IOC(dir, type, nr, size) (((uint32_t)(dir) << 30) | ((uint32_t)(size) << 16) | ((uint32_t)(type) << 8) | (uint32_t)(nr))
 #define VIDIOC_QUERYCAP     IOC(2, 'V', 0, sizeof(struct lx_capability))
@@ -99,6 +118,7 @@ LX_SIZE_OK(lx_media_info, 256);
 #define VIDIOC_STREAMOFF    IOC(1, 'V', 19, 4)
 #define VIDIOC_S_EXT_CTRLS  IOC(3, 'V', 72, sizeof(struct lx_ext_controls))
 #define VIDIOC_CREATE_BUFS  IOC(3, 'V', 92, sizeof(struct lx_create_buffers))
+#define VIDIOC_QUERY_EXT_CTRL IOC(3, 'V', 103, sizeof(struct lx_query_ext_ctrl))
 #define MEDIA_IOC_DEVICE_INFO      IOC(3, '|', 0, sizeof(struct lx_media_info))
 #define MEDIA_IOC_REQUEST_ALLOC    IOC(2, '|', 5, 4)
 #define MEDIA_REQUEST_IOC_QUEUE    IOC(0, '|', 0x80, 0)
@@ -113,6 +133,9 @@ LX_SIZE_OK(lx_media_info, 256);
 #define FLAG_NO_CACHE_CLEAN 0x00001000u
 #define CAP_MMAP_CACHE_HINTS 0x00000040u     /* V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS */
 #define MEMORY_FLAG_NON_COHERENT 1u
+#define CAP_M2M_HOLD_CAPTURE_BUF 0x00000020u /* V4L2_BUF_CAP_SUPPORTS_M2M_HOLD_CAPTURE_BUF */
+#define CTRL_FLAG_DYNAMIC_ARRAY 0x0800u
+#define LX_MAX_SLICES 600                    /* (0.1.17) slices a picture in one request at most: HEVC's limit (level 6.2) */
 #define WHICH_CUR_VAL     0
 #define WHICH_REQUEST_VAL 0x0f010000u
 #define PIX_FMT_HEVC_SLICE 0x35363253u       /* ('S','2','6','5') */
@@ -148,6 +171,9 @@ struct hevcdec_lx {
     unsigned queued;                         /* CAPTURE buffers with the driver */
     int noncoherent;                         /* (0.1.16) frames cacheable: the kernel invalidates each at DQBUF */
     struct v4l2_ctrl_hevc_decode_params dec; /* (a picture's, its references' timestamps in ns) */
+    int hold;                                /* (0.1.17) the driver holds a frame for more slices (one slice a request) */
+    unsigned max_slices;                     /* (0.1.17) slices a request at most: the control's array (1: not one) */
+    struct v4l2_ctrl_hevc_slice_params *sp;  /* (0.1.17) a picture's slice parameters, offsets counted from the buffer's start */
 };
 
 static int lsys_ioctl(int fd, uint32_t req, void *arg)
@@ -330,6 +356,24 @@ int hevcdec_lx_open(hevcdec *d, char *err, size_t errlen)
     rb.memory = MEMORY_MMAP;
     if ((r = lsys_ioctl(vfd, VIDIOC_REQBUFS, &rb)) < 0) return open_fail(d, err, errlen, "making the slice buffers", r);
     if (!rb.count) return open_fail(d, err, errlen, "making the slice buffers (none made)", -12);
+    lx->hold = (rb.capabilities & CAP_M2M_HOLD_CAPTURE_BUF) != 0;
+    /* (0.1.17) a picture's slices in one request, if the slice parameters are an array */
+    {
+        struct lx_query_ext_ctrl q;
+        memset(&q, 0, sizeof q);
+        q.id = CID_HEVC_SLICE_PARAMS;
+        lx->max_slices = 1;
+        if (!d->cfg.slice_by_slice && lsys_ioctl(vfd, VIDIOC_QUERY_EXT_CTRL, &q) == 0 && (q.flags & CTRL_FLAG_DYNAMIC_ARRAY) &&
+            q.nr_of_dims == 1 && q.elem_size == sizeof(struct v4l2_ctrl_hevc_slice_params) && q.dims[0] > 1) {
+            lx->max_slices = q.dims[0] < LX_MAX_SLICES ? q.dims[0] : LX_MAX_SLICES;
+            if (!(lx->sp = malloc(sizeof *lx->sp * lx->max_slices)))
+                return open_fail(d, err, errlen, "keeping the slice parameters", -12);
+        }
+        if (lx->max_slices == 1 && !lx->hold)
+            return open_fail(d, err, errlen, "taking a picture's slices (neither in one request nor one at a time)", -22);
+        hevcdec_logf(d, "Linux's rpivid: %s", lx->max_slices > 1 ? "a picture's slices in one request" :
+                     "one slice a request (its slice parameters aren't an array)");
+    }
     lx->nsrc = rb.count < LX_SRCS ? (int)rb.count : LX_SRCS;
     for (int i = 0; i < lx->nsrc; i++) {
         struct lx_buffer b;
@@ -553,16 +597,116 @@ static int stream_on(hevcdec *d)
     return 0;
 }
 
+/* one request: slices first..first+n-1 in one OUTPUT buffer (n > 1: their parameters an array, the
+   offsets counted from the buffer's start), the frame queued with the first; the picture finished
+   (no HOLD) if last. 0, or HEVCDEC_ERROR */
+static int lx_request(hevcdec *d, const hevcdec_picture *pic, const struct v4l2_ctrl_hevc_sps *sps,
+                      const struct v4l2_ctrl_hevc_scaling_matrix *scaling, hevcdec_frame *f, uint64_t number,
+                      unsigned first, unsigned n, int last)
+{
+    struct hevcdec_lx *lx = d->lx;
+    struct lx_ext_control c[5];
+    struct lx_ext_controls cs;
+    struct lx_buffer b;
+    struct lx_plane pl;
+    const struct v4l2_ctrl_hevc_slice_params *params = pic->slices[first].params;
+    uint32_t used = 0;
+    int r, s = src_get(d);
+    if (s < 0) {
+        if (first) d->dead = 1;
+        return HEVCDEC_ERROR;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        const hevcdec_slice *sl = &pic->slices[first + i];
+        memcpy((uint8_t *)lx->src[s].p + used, sl->data, sl->size);
+        if (n > 1) {                                 /* (counted from the buffer's start) */
+            lx->sp[i] = *sl->params;
+            lx->sp[i].data_byte_offset += used;
+            lx->sp[i].bit_size += used * 8;
+        }
+        used += (uint32_t)sl->size;
+    }
+    if (n > 1) params = lx->sp;
+    ctrl(&c[0], CID_HEVC_SPS, sps, sizeof *sps);
+    ctrl(&c[1], CID_HEVC_PPS, pic->pps, sizeof *pic->pps);
+    ctrl(&c[2], CID_HEVC_SCALING_MATRIX, scaling, sizeof *scaling);
+    ctrl(&c[3], CID_HEVC_DECODE_PARAMS, &lx->dec, sizeof lx->dec);
+    ctrl(&c[4], CID_HEVC_SLICE_PARAMS, params, sizeof *params * n);
+    memset(&cs, 0, sizeof cs);
+    cs.which = WHICH_REQUEST_VAL;
+    cs.count = 5;
+    cs.request_fd = lx->src[s].req;
+    cs.controls = (uint32_t)(uintptr_t)c;
+    lx->src[s].used = 1;                             /* (the request has values now: reinit before it's used again) */
+    if ((r = lsys_ioctl(lx->vfd, VIDIOC_S_EXT_CTRLS, &cs)) < 0) {
+        if (first) d->dead = 1;                      /* (the frame is with the driver, held for slices that won't come) */
+        if (n > 1)
+            return hevcdec_fail(d, "Slices %u-%u: Linux's rpivid refused them (control %u of 5, Linux error %d)%s", first,
+                                first + n - 1, (unsigned)cs.error_idx + 1, -r, first ? ": decoder stopped" : "");
+        return hevcdec_fail(d, "Slice %u: Linux's rpivid refused it (control %u of 5, Linux error %d)%s", first,
+                            (unsigned)cs.error_idx + 1, -r, first ? ": decoder stopped" : "");
+    }
+    if (!first) {                                    /* the frame: queued once the first slice is ready to go */
+        memset(&b, 0, sizeof b);
+        memset(&pl, 0, sizeof pl);
+        b.index = (uint32_t)f->cap;
+        b.type = TYPE_CAPTURE;
+        b.memory = MEMORY_MMAP;
+        b.length = 1;
+        b.m = (uint32_t)(uintptr_t)&pl;
+        if (lx->noncoherent) b.flags = FLAG_NO_CACHE_CLEAN;   /* (0.1.16: the CPU only reads frames) */
+        if ((r = lsys_ioctl(lx->vfd, VIDIOC_QBUF, &b)) < 0) return lx_fail(d, "giving it the frame", r);
+        f->lx_queued = 1;
+        f->submitted = 1;                            /* (from here the driver has it: it comes back, done or failed) */
+        lx->queued++;
+        d->pics_given++;
+    }
+    memset(&b, 0, sizeof b);
+    memset(&pl, 0, sizeof pl);
+    pl.bytesused = used;
+    pl.length = lx->src[s].len;
+    b.index = (uint32_t)s;
+    b.type = TYPE_OUTPUT;
+    b.memory = MEMORY_MMAP;
+    b.length = 1;
+    b.m = (uint32_t)(uintptr_t)&pl;
+    b.flags = FLAG_REQUEST_FD | (last ? 0 : V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF);
+    b.request_fd = lx->src[s].req;
+    b.tv_sec = (int32_t)(number / 1000000);
+    b.tv_usec = (int32_t)(number % 1000000);
+    if ((r = lsys_ioctl(lx->vfd, VIDIOC_QBUF, &b)) < 0) {
+        d->dead = 1;
+        return lx_fail(d, n > 1 ? "giving it the slices" : "giving it a slice", r);
+    }
+    if ((r = lsys_ioctl(lx->src[s].req, MEDIA_REQUEST_IOC_QUEUE, NULL)) < 0) {
+        d->dead = 1;
+        return lx_fail(d, n > 1 ? "queuing the slices' request" : "queuing a slice's request", r);
+    }
+    lx->src[s].busy = 1;
+    lx->srcs_busy++;
+    return 0;
+}
+
 int hevcdec_lx_decode(hevcdec *d, const hevcdec_picture *pic, const struct v4l2_ctrl_hevc_sps *sps,
                       const struct v4l2_ctrl_hevc_scaling_matrix *scaling, hevcdec_frame *f, uint64_t number)
 {
     struct hevcdec_lx *lx = d->lx;
-    int r;
+    size_t total = 0;
+    int whole;
     if (f->cap < 0 || lx->cap[f->cap].f != f) return hevcdec_fail(d, "Not one of this decoder's frames");
-    for (unsigned i = 0; i < pic->nslices; i++)      /* (refused before anything goes to the driver) */
+    if (!pic->nslices) return hevcdec_fail(d, "A picture with no slices");
+    for (unsigned i = 0; i < pic->nslices; i++) {    /* (refused before anything goes to the driver) */
         if (pic->slices[i].size > lx->src[0].len)
             return hevcdec_fail(d, "Slice %u: %u bytes, more than Linux's rpivid takes (%u)", i,
                                 (unsigned)pic->slices[i].size, (unsigned)lx->src[0].len);
+        total += pic->slices[i].size;
+    }
+    /* (0.1.17) the whole picture in one request when it fits; else one slice a request (HOLD) */
+    whole = pic->nslices == 1 || (pic->nslices <= lx->max_slices && total <= lx->src[0].len);
+    if (!whole && !lx->hold)
+        return hevcdec_fail(d, "A picture of %u slices, %u bytes: more than Linux's rpivid takes in one request (%u slices, "
+                            "%u bytes), and it can't take them one at a time", pic->nslices, (unsigned)total,
+                            lx->max_slices, (unsigned)lx->src[0].len);
     if (number > 0x7FFFFFFFull * 1000000ull)
         return hevcdec_fail(d, "Picture number %llu: too big for Linux's timestamps", (unsigned long long)number);
     /* the frame finished with, if it was being decoded */
@@ -577,72 +721,13 @@ int hevcdec_lx_decode(hevcdec *d, const hevcdec_picture *pic, const struct v4l2_
     f->vb.state = 0;
     lx->dec = *pic->dec;                             /* (references by timestamp: the driver's, in ns) */
     for (unsigned i = 0; i < V4L2_HEVC_DPB_ENTRIES_NUM_MAX; i++) lx->dec.dpb[i].timestamp *= 1000;
-    for (unsigned i = 0; i < pic->nslices; i++) {
-        const hevcdec_slice *sl = &pic->slices[i];
-        struct lx_ext_control c[5];
-        struct lx_ext_controls cs;
-        struct lx_buffer b;
-        struct lx_plane pl;
-        int s = src_get(d);
-        if (s < 0) {
-            if (i) d->dead = 1;
-            return HEVCDEC_ERROR;
-        }
-        memcpy(lx->src[s].p, sl->data, sl->size);
-        ctrl(&c[0], CID_HEVC_SPS, sps, sizeof *sps);
-        ctrl(&c[1], CID_HEVC_PPS, pic->pps, sizeof *pic->pps);
-        ctrl(&c[2], CID_HEVC_SCALING_MATRIX, scaling, sizeof *scaling);
-        ctrl(&c[3], CID_HEVC_DECODE_PARAMS, &lx->dec, sizeof lx->dec);
-        ctrl(&c[4], CID_HEVC_SLICE_PARAMS, sl->params, sizeof *sl->params);
-        memset(&cs, 0, sizeof cs);
-        cs.which = WHICH_REQUEST_VAL;
-        cs.count = 5;
-        cs.request_fd = lx->src[s].req;
-        cs.controls = (uint32_t)(uintptr_t)c;
-        lx->src[s].used = 1;                         /* (the request has values now: reinit before it's used again) */
-        if ((r = lsys_ioctl(lx->vfd, VIDIOC_S_EXT_CTRLS, &cs)) < 0) {
-            if (i) d->dead = 1;                      /* (the frame is with the driver, held for slices that won't come) */
-            return hevcdec_fail(d, "Slice %u: Linux's rpivid refused it (control %u of 5, Linux error %d)%s", i,
-                                (unsigned)cs.error_idx + 1, -r, i ? ": decoder stopped" : "");
-        }
-        if (!i) {                                    /* the frame: queued once the first slice is ready to go */
-            memset(&b, 0, sizeof b);
-            memset(&pl, 0, sizeof pl);
-            b.index = (uint32_t)f->cap;
-            b.type = TYPE_CAPTURE;
-            b.memory = MEMORY_MMAP;
-            b.length = 1;
-            b.m = (uint32_t)(uintptr_t)&pl;
-            if (lx->noncoherent) b.flags = FLAG_NO_CACHE_CLEAN;   /* (0.1.16: the CPU only reads frames) */
-            if ((r = lsys_ioctl(lx->vfd, VIDIOC_QBUF, &b)) < 0) return lx_fail(d, "giving it the frame", r);
-            f->lx_queued = 1;
-            f->submitted = 1;                        /* (from here the driver has it: it comes back, done or failed) */
-            lx->queued++;
-            d->pics_given++;
-        }
-        memset(&b, 0, sizeof b);
-        memset(&pl, 0, sizeof pl);
-        pl.bytesused = (uint32_t)sl->size;
-        pl.length = lx->src[s].len;
-        b.index = (uint32_t)s;
-        b.type = TYPE_OUTPUT;
-        b.memory = MEMORY_MMAP;
-        b.length = 1;
-        b.m = (uint32_t)(uintptr_t)&pl;
-        b.flags = FLAG_REQUEST_FD | (i + 1 < pic->nslices ? V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF : 0);
-        b.request_fd = lx->src[s].req;
-        b.tv_sec = (int32_t)(number / 1000000);
-        b.tv_usec = (int32_t)(number % 1000000);
-        if ((r = lsys_ioctl(lx->vfd, VIDIOC_QBUF, &b)) < 0) {
-            d->dead = 1;
-            return lx_fail(d, "giving it a slice", r);
-        }
-        if ((r = lsys_ioctl(lx->src[s].req, MEDIA_REQUEST_IOC_QUEUE, NULL)) < 0) {
-            d->dead = 1;
-            return lx_fail(d, "queuing a slice's request", r);
-        }
-        lx->src[s].busy = 1;
-        lx->srcs_busy++;
+    if (whole) {
+        if (lx_request(d, pic, sps, scaling, f, number, 0, pic->nslices, 1)) return HEVCDEC_ERROR;
+        d->stats.lx_whole++;
+    } else {
+        for (unsigned i = 0; i < pic->nslices; i++)
+            if (lx_request(d, pic, sps, scaling, f, number, i, 1, i + 1 == pic->nslices)) return HEVCDEC_ERROR;
+        d->stats.lx_by_slice++;
     }
     d->stats.pictures++;
     if (d->cfg.pipelined) return hevcdec_lx_poll(d) ? HEVCDEC_ERROR : HEVCDEC_OK;
@@ -700,6 +785,7 @@ void hevcdec_lx_close(hevcdec *d)
     }
     lsys_close(lx->mfd);
     lsys_close(lx->vfd);
+    free(lx->sp);
     free(lx);
     d->lx = NULL;
 }

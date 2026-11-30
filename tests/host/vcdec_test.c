@@ -356,7 +356,8 @@ static void direct_case(const char *what, int *knob, int value, int want_direct,
     vcdec_get_stats(d, &s);
     CHECK(r == VCDEC_EOF && got_is(0, 12) && !wrong_pics && s.pictures == 12, "%s: %d, %d pictures (%d wrong)", what, r, ngot,
           wrong_pics);
-    CHECK(want_direct || !smem_live(), "%s: %d imports kept without direct output", what, smem_live());
+    CHECK(want_direct || smem_live() == (s.direct_in ? 20 : 0), "%s: %d imports kept without direct output (input %u)", what,
+          smem_live(), s.direct_in);
     CHECK((int)s.direct == want_direct && (s.direct_on != 0) == (want_direct > 0) && bulks_rx == (want_direct ? 12 - want_direct : 13) &&
           (!want_log || strstr(logbuf, want_log)),
           "%s: %u direct (on %u), %d receives; log:\n%s", what, s.direct, s.direct_on, bulks_rx, logbuf);
@@ -364,8 +365,61 @@ static void direct_case(const char *what, int *knob, int value, int want_direct,
     if (knob) *knob = 0;
 }
 
+/* (vcdec 0.4.12) the input zero copy (Linux's way) and Linux's two decoder settings, each refused
+   in turn: the decode the same, the refusals said, nothing left imported */
+static void direct_in_case(const char *what, int *knob, int value, unsigned flags, int want_in, int want_vt, int want_par,
+                           const char *want_log)
+{
+    vcdec *d = NULL;
+    vcdec_stats s;
+    int r;
+    reset_fake();
+    mp4_mode = 1;
+    if (knob) *knob = value;
+    {
+        vcdec_config c;
+        vcdec_config_init(&c);
+        c.width = W; c.height = H; c.flags = flags; c.log = cap_log; c.out_buffers = out_buffers;
+        logbuf[0] = 0;
+        r = vcdec_open(&d, &c);
+        CHECK(r == VCDEC_OK, "%s: open %d %s", what, r, vcdec_open_error());
+    }
+    setup_planes(0, 0);
+    ngot = wrong_pics = 0;
+    r = feed(d, 0, 12, 1);
+    vcdec_get_stats(d, &s);
+    CHECK(r == VCDEC_EOF && got_is(0, 12) && !wrong_pics && s.pictures == 12, "%s: %d, %d pictures (%d wrong)", what, r, ngot,
+          wrong_pics);
+    CHECK((int)s.direct_in == want_in && zc_in == want_in && (want_in ? zc_in_reads == 13 && !bulks_tx : !zc_in_reads && bulks_tx == 13),
+          "%s: direct input %u (the fake's %d), %d read, %d transmits", what, s.direct_in, zc_in, zc_in_reads, bulks_tx);
+    CHECK(smem_live() == (want_in ? 20 : 0) + (s.direct_on ? (int)(s.pool_buffers + s.pci_buffers) : 0),
+          "%s: %d imports live (input %u, output %u)", what, smem_live(), s.direct_in, s.direct_on);
+    CHECK(vt_off == want_vt && par_stop == want_par, "%s: timestamps as given %d, a stop on aspect/colour %d", what, vt_off, par_stop);
+    CHECK(!want_log || strstr(logbuf, want_log), "%s: no \"%s\" in the log:\n%s", what, want_log ? want_log : "", logbuf);
+    CHECK(want_in || !strstr(logbuf, "Direct input:"), "%s: direct input said", what);
+    close70(d, what);
+    CHECK(!smem_live(), "%s: %d imports left at the close", what, smem_live());
+    if (knob) *knob = 0;
+}
+
 static void direct_tests(void)
 {
+    direct_in_case("direct input", NULL, 0, 0, 1, 1, 1, "Direct input: the decoder reads the stream straight from vcdec's buffers");
+    direct_in_case("input zero copy refused", &zc_in_refuse, 1, 0, 0, 1, 1,
+                   "No direct input (Zero copy on the input: ");
+    direct_in_case("the 5th input import refused", &smem_refuse_nth, 5, 0, 0, 1, 1, "No direct input (SMEM: the import of 65536 bytes");
+    direct_in_case("VCDEC_NO_DIRECT_IN", NULL, 0, VCDEC_NO_DIRECT_IN, 0, 1, 1, "Direct output: ");
+    direct_in_case("VCDEC_NO_DIRECT (none imported)", NULL, 0, VCDEC_NO_DIRECT, 0, 1, 1, NULL);
+    direct_in_case("output zero copy refused (the input's kept)", &zc_refuse, 1, 0, 1, 1, 1, "No direct output (Zero copy on the output: ");
+    out_buffers = 8;                          /* (bulk transfers after all: 4 at most) */
+    direct_in_case("8 output buffers, output zero copy refused", &zc_refuse, 1, 0, 1, 1, 1, "No direct output (Zero copy on the output: ");
+    CHECK(nout_max == 4, "8 output buffers, output zero copy refused: the decoder had up to %d (4 by bulk)", nout_max);
+    direct_in_case("8 output buffers", NULL, 0, 0, 1, 1, 1, NULL);
+    CHECK(nout_max == 8, "8 output buffers, direct: the decoder had up to %d", nout_max);
+    out_buffers = 0;
+    direct_in_case("validate timestamps unknown (an older firmware)", &vt_refuse, 1, 0, 1, 0, 1, "Timestamps not made to increase: ");
+    direct_in_case("stop on aspect/colour unknown (an older firmware)", &par_refuse, 1, 0, 1, 1, 0,
+                   "A format change on aspect or colour: ");
     direct_case("direct output", NULL, 0, 12, "Direct output: the decoder writes its pictures straight into vcdec's buffers");
     direct_case("no SMEM service", &smem_present, 0, 0, "No direct output (VCHIQ_ServiceOpen \"SMEM\": fake error)");
     smem_present = 1;
@@ -454,6 +508,7 @@ static void direct_tests(void)
 /* a whole decode with these flags: direct output (0.4.5, the default:
    no bulk receives, the decoder writes into our memory), then the same
    with VCDEC_NO_DIRECT (every picture by bulk transfer, as before) */
+static int whole_nout[2];                    /* (0.4.12) the most output buffers: bulk, direct */
 static void whole1(unsigned flags, int late, int skew, int extra, const char *what)
 {
     vcdec *d = open70(flags);
@@ -468,8 +523,14 @@ static void whole1(unsigned flags, int late, int skew, int extra, const char *wh
           "%s: %d, %d pictures (%d wrong), stats %u/%u", what, r, ngot, wrong_pics, s.pictures, s.sent);
     CHECK(aus == 12 && au_pieces_max == 2 && bulks_rx == (direct ? 0 : 13), "%s: %d access units, %d pieces, %d receives",
           what, aus, au_pieces_max, bulks_rx);
-    CHECK(s.direct == (direct ? 12u : 0u) && smem_imports == (direct ? s.pool_buffers + s.pci_buffers : 0u),
+    /* (0.4.12) the input imported too (20 buffers), zero copy on it, no transmits; the decoder told
+       Linux's two (timestamps as given, a format change on aspect or colour) */
+    CHECK(s.direct == (direct ? 12u : 0u) && smem_imports == (direct ? s.pool_buffers + s.pci_buffers + 20 : 0u),
           "%s: %u pictures direct, %d imports", what, s.direct, smem_imports);
+    CHECK(s.direct_in == (unsigned)direct && zc_in_reads == (direct ? 13 : 0) && bulks_tx == (direct ? 0 : 13),
+          "%s: direct input %u, %d read from memory, %d transmits", what, s.direct_in, zc_in_reads, bulks_tx);
+    CHECK(vt_off && par_stop, "%s: timestamps validated %d, a stop on aspect/colour %d", what, !vt_off, par_stop);
+    whole_nout[direct] = nout_max;
     CHECK(vcdec_receive(d, NULL, planes, strides) == VCDEC_EOF, "%s: EOF again", what);
     close70(d, what);
     rx_late = 0;
@@ -924,15 +985,19 @@ int main(int argc, char **argv)
     for (int n = 1; n <= 8; n += n < 4 ? 2 : 4) {
         out_buffers = n;
         whole(0, n & 1, 0, 0, "output buffers");
-        CHECK(nout_max == n, "%d output buffers asked for, the decoder had up to %d", n, nout_max);
+        /* (0.4.12) with bulk transfers, 4 at most (VCHIQ's 4 receives a service) */
+        CHECK(whole_nout[1] == n && whole_nout[0] == (n < 4 ? n : 4),
+              "%d output buffers asked for, the decoder had up to %d (%d by bulk)", n, whole_nout[1], whole_nout[0]);
         out_buffers = 0;
     }
     out_buffers = 16;                         /* (0.4.1: up to 16) */
     whole(0, 1, 0, 0, "16 output buffers");
-    CHECK(nout_max == 16, "16 output buffers asked for, the decoder had up to %d", nout_max);
+    CHECK(whole_nout[1] == 16 && whole_nout[0] == 4, "16 output buffers asked for, the decoder had up to %d (%d by bulk)",
+          whole_nout[1], whole_nout[0]);
     out_buffers = 40;
     whole(0, 0, 0, 0, "40 output buffers asked for");
-    CHECK(nout_max == 16, "40 output buffers asked for: the decoder had up to %d (16 the most)", nout_max);
+    CHECK(whole_nout[1] == 16 && whole_nout[0] == 4, "40 output buffers asked for: the decoder had up to %d (16 the most; %d by bulk)",
+          whole_nout[1], whole_nout[0]);
     out_buffers = 0;
     whole(VCDEC_OUT_PMP, 0, 0, 0, "a cached pool");
     CHECK(pmp_invalidates >= 12, "a cached pool: %d cache cleans (12 pictures)", pmp_invalidates);
@@ -986,7 +1051,7 @@ int main(int argc, char **argv)
         r = feed(d, 6, 12, 1);
         CHECK(r == VCDEC_EOF && got_is(6, 6) && !wrong_pics, "seek after the end (pool %d): %d, %d", pool, r, ngot);
         vcdec_get_stats(d, &s);              /* (0.4.5: direct output through the bigger buffers and the new decoder) */
-        CHECK(s.direct == 18 && s.direct_on && smem_imports == 6 && smem_frees == 3 && !bulks_rx,
+        CHECK(s.direct == 18 && s.direct_on && smem_imports == 26 && smem_frees == 3 && !bulks_rx,
               "direct output after a format change and a seek after the end (pool %d): %u, %d imports, %d frees, %d receives",
               pool, s.direct, smem_imports, smem_frees, bulks_rx);
         close70(d, "pool format change");
@@ -1184,11 +1249,11 @@ int main(int argc, char **argv)
             int j = k ? 1 + (k - 1) % 5 : 0;
             r = vcdec_send(d, aubuf, make_au(j, 100), (int64_t)k * 40000, 0, !j);
         }
-        CHECK(r == VCDEC_OK && bulks_tx == 19, "input nearly full: %d, %d pieces", r, bulks_tx);
+        CHECK(r == VCDEC_OK && bulks_tx + zc_in_reads == 19, "input nearly full: %d, %d pieces", r, bulks_tx + zc_in_reads);
         r = vcdec_send(d, aubuf, make_au(0, 100), 18 * 40000, 0, 1);
-        CHECK(r == VCDEC_AGAIN && bulks_tx == 19, "two pieces, one buffer: %d, %d pieces", r, bulks_tx);
+        CHECK(r == VCDEC_AGAIN && bulks_tx + zc_in_reads == 19, "two pieces, one buffer: %d, %d pieces", r, bulks_tx + zc_in_reads);
         r = vcdec_send(d, aubuf, make_au(1, 100), 18 * 40000, 0, 0);
-        CHECK(r == VCDEC_OK && bulks_tx == 20, "one piece, one buffer: %d, %d pieces", r, bulks_tx);
+        CHECK(r == VCDEC_OK && bulks_tx + zc_in_reads == 20, "one piece, one buffer: %d, %d pieces", r, bulks_tx + zc_in_reads);
         CHECK(vcdec_send(d, aubuf, make_au(1, 100), 19 * 40000, 0, 0) == VCDEC_AGAIN, "input full");
         CHECK(vcdec_send_eos(d) == VCDEC_AGAIN, "EOS with the input full");
     }

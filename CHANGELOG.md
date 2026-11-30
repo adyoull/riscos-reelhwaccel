@@ -1,5 +1,72 @@
 # Changes
 
+## vcdec 0.4.12, vcenc 0.1.7, hevcdec 0.1.17, devkit 0.2.25: as Linux's drivers do it (2026-11-30)
+
+A look at what Linux's bcm2835-codec and rpivid drivers do that vcdec,
+vcenc and hevcdec didn't. These changes bring them into line; they
+aren't expected to make much difference to speed, except HEVC on ROL.
+
+- **vcdec 0.4.12:**
+  - **Direct input:** the decoder reads the stream straight from vcdec's
+    20 input buffers. Each is imported through the shared-memory service
+    and MMAL's zero copy is set on the input port, so there's no bulk
+    transmit. Linux has always done it this way. If the service, an import
+    or the parameter is refused, the stream goes by bulk transfer and the
+    log says so. `VCDEC_NO_DIRECT_IN` turns it off; `stats.direct_in`
+    says whether it's on.
+  - **VIDEO_VALIDATE_TIMESTAMPS 0** on the output (pts kept as given) and
+    **STOP_ON_PAR_COLOUR_CHANGE 1** on the control port (a change of
+    aspect or colour space is a format change), as Linux sets them. An
+    older firmware that refuses either is logged and the decoder carries
+    on.
+  - **4 output buffers at most by bulk transfer:** VCHIQ queues only 4
+    bulk receives per service, and a fifth blocks. Any buffers beyond 4
+    (made for direct output, before it was refused) are freed.
+  - Turning direct output off no longer frees the input's imports.
+- **vcenc 0.1.7: zero copy both ways**, as Linux's driver:
+  - Every input and output buffer is imported, and MMAL's zero copy is set
+    on both ports. The encoder reads the pictures and writes the packets
+    itself, so there are no bulk transfers. A packet back without
+    `is_zero_copy` is received as before.
+  - If refused, that side goes by bulk transfer and the log says so.
+    `VCENC_NO_DIRECT` turns it off. `stats.direct_in`, `direct_out` and
+    `direct` (packets that came that way) report it.
+  - An encoder that stops answering at the close keeps the buffers it
+    has, since it reaches them itself (logged).
+  - This takes the bulk receives out of the output path. ReelEdit's
+    stalls part way might have been there.
+- **hevcdec 0.1.17 (ROL):**
+  - A picture's slices go to Linux's rpivid in one request: one buffer,
+    the slice parameters as an array (the driver's control is a dynamic
+    array of up to 4096), each slice's offsets counted from the buffer's
+    start. That's how Linux's own programs send them, and the only way
+    the upstream driver takes them.
+  - It means one job a picture, not one a slice, and no copy of the
+    slices inside the driver.
+  - If they don't fit one buffer, or the control isn't an array
+    (VIDIOC_QUERY_EXT_CTRL at open), it's one slice a request as before,
+    but only if the driver can hold a frame (REQBUFS says so). Otherwise
+    the picture is refused with a reason.
+  - `hevcdec_config.slice_by_slice` forces the old way. `stats.lx_whole`
+    and `lx_by_slice` count each way.
+- **VCDecTest 0.3.12:** `-I` (no direct input); every run says "Direct
+  input:"; Direct times hd with `-I` too.
+- **VCEncTest 0.1.6:** `-D` (no zero copy); every run says "Zero copy:";
+  Speed ends with 1080p by bulk transfer.
+- **HEVCTest 0.1.17:** `-S` (one slice a request); every result says how
+  many pictures went each way; Slices (new) checks the four-slice clips
+  both ways and times 1080p both ways.
+- **Tests:**
+  - The fake decoder takes the new parameters (each can be refused) and
+    input zero copy (a transmit is then a failure).
+  - The fake encoder does zero copy on both ports, can send some packets
+    by bulk all the same, and can stop answering at the close.
+  - Every vcenc_test scenario runs both ways.
+  - The fake rpivid takes slice arrays and reports its control's shape.
+    It can be an older driver (no array) or one without HOLD.
+  - New tests were mutation-checked: each change, undone, fails a test
+    (except the cache clean at import, which the fakes can't see).
+
 ## VCEncTest 0.1.5: hard pictures (2026-11-28)
 
 On the owner's Pi 4 (via TestAgent), VCEncTest 0.1.4's Stall ran ReelEdit's

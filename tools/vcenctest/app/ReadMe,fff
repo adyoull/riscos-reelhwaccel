@@ -19,6 +19,14 @@ The encoder needs gpu_mem=128 or more in CONFIG/TXT for 1080p (as the
 decoder does). VCEncTest says how much the VideoCore has at the start of
 each run.
 
+New in 0.1.6 (vcenc 0.1.7): zero copy, as Linux's driver does it. The
+encoder now reads each picture straight from vcenc's buffers and writes
+the packets straight into them (through the VideoCore's shared memory
+service), with no bulk transfers either way. Every run says "Zero copy:"
+for each side. -D sends them by bulk transfer, as before. Speed ends with
+a 1080p run done that way, for comparison. Please restart, run Test,
+Speed and Stall2, and send Result, ResultT and ResultStall2.
+
 New in 0.1.5: -x AMP puts noise on the pictures, so they're as hard to
 encode as real ones (0.1.4's pattern came out at a quarter of the bit
 rate asked for, all small packets). Stall2 runs ReelEdit's export with

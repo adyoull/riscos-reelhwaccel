@@ -18,6 +18,8 @@ typedef struct {
     unsigned out_size;                /* (0: as the driver sizes it) the OUTPUT buffers' bytes */
     int quiet;                        /* failures expected: counted, not printed */
     int cache_hints;                  /* (0.1.16) the driver allows V4L2_MEMORY_FLAG_NON_COHERENT on CAPTURE (6.6.78-18) */
+    int no_array;                     /* (0.1.17) slice parameters not a dynamic array (one a request: an older driver) */
+    int no_hold;                      /* (0.1.17) no V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF (the flag ignored: upstream's) */
     /* findings */
     int fails;                        /* the fake's own CHECK failures */
     int opens, closes, live_fds, maps, unmaps;
@@ -27,6 +29,9 @@ typedef struct {
     int scaling_sent, scaling_not_flat;
     int cacheable_frames, invalidates, cleans_skipped;   /* (0.1.16) */
     int dpb_ns_wrong;                 /* a reference's timestamp not one of the frames' (ns) */
+    int requests, multi_requests, max_request_slices;   /* (0.1.17) jobs, those of more than one slice, the most */
+    unsigned max_bytesused;           /* (0.1.17) the most bytes in a request's buffer */
+    int holds_ignored;                /* (0.1.17) HOLD given to a driver without it (each slice ended its picture) */
 } fake_rpivid_state;
 extern fake_rpivid_state fake_rpivid;
 

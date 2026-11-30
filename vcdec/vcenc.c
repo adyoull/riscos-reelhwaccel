@@ -19,7 +19,14 @@
  *     bcm2835-codec driver sets them;
  *   - buffers are in Physical Memory Pools as vcdec's (cacheable: cleaned
  *     before a transmit, cleaned and invalidated before a received packet
- *     is read), or PCI_RAMAlloc memory.
+ *     is read), or PCI_RAMAlloc memory;
+ *   - (0.1.7) as Linux's driver, zero copy: every buffer imported through
+ *     the VideoCore's shared memory service (vcdec's), MMAL_PARAMETER_
+ *     ZERO_COPY set on both ports, and each buffer given by its VideoCore
+ *     handle: the encoder reads the pictures and writes the packets itself,
+ *     no bulk transfers. A packet back without is_zero_copy is received as
+ *     before. Without the service, an import or the parameter, a port goes
+ *     by bulk transfer as before (VCENC_NO_DIRECT: both, always).
  *
  * Message layouts and parameter numbers (no code copied): Raspberry Pi
  * userland's MMAL headers (Broadcom, BSD-3-Clause) and Linux's vchiq-mmal
@@ -64,7 +71,8 @@ enum { OB_FREE, OB_VC, OB_HELD };
 
 typedef struct {                           /* an output buffer back with data (or the EOS), in order */
     int buf;
-    uint32_t seq;                          /* its receive (0: the data came in the message) */
+    uint32_t seq;                          /* its receive (0: the data came in the message, or direct) */
+    int direct;                            /* (0.1.7) written straight into the buffer (zero copy) */
     uint32_t length, flags;
     uint64_t pts;
     uint8_t short_data[SHORT_DATA];
@@ -84,6 +92,8 @@ struct vcenc {
     int use_pool;
     int nin;
     mem_t in[MAX_IN];
+    uint32_t in_vch[MAX_IN], out_vch[OUT_BUFS];   /* (0.1.7) each buffer's VideoCore handle (imported), or 0 */
+    int direct_in, direct_out;             /* (0.1.7) zero copy set on that port */
     int in_busy[MAX_IN];
     uint32_t in_size, stride_y, stride_c, rows_y, rows_c;
     mem_t out[OUT_BUFS];
@@ -156,11 +166,31 @@ static void cache_cci(vcenc *e, const mem_t *m, uint32_t n)
     if (m->pool) vcm_cache_cci(&e->m, m->p, n);
 }
 
+/* (0.1.7) a buffer imported for the encoder to reach itself: its handle, or 0 (why in e->m.why) */
+static uint32_t mem_import(vcenc *e, const mem_t *m, const char *name)
+{
+    cache_cci(e, m, m->cap);               /* (no dirty lines to land on what the encoder writes) */
+    return vcm_smem_import(&e->m, m->p, m->cap, name);
+}
+
+/* (0.1.7) a port's imports freed: it goes by bulk transfer (why NULL: not said) */
+static void unimport(vcenc *e, int out, const char *why)
+{
+    uint32_t *h = out ? e->out_vch : e->in_vch;
+    int n = out ? OUT_BUFS : MAX_IN;
+    for (int i = 0; i < n; i++) { vcm_smem_free(&e->m, h[i]); h[i] = 0; }
+    if (why) vcm_logf(&e->m, "No direct %s (%s): %s by bulk transfer", out ? "output" : "input", why,
+                             out ? "the packets come" : "the pictures go");
+}
+
 /* ---- messages ---- */
 
 static int buffer_to_vc(vcenc *e, port_info_t *pi, int idx, const mem_t *m, uint32_t len, uint32_t flags,
                         uint64_t pts)
 {
+    if (pi == &e->in_info ? e->direct_in : e->direct_out)   /* (0.1.7) by handle: no bulk transfer */
+        return vcm_buffer_to_vc_handle(&e->m, pi, pi == &e->in_info ? "input" : "output", idx,
+                                       pi == &e->in_info ? e->in_vch[idx] : e->out_vch[idx], m->cap, len, flags, pts, pts);
     return vcm_buffer_to_vc(&e->m, pi, pi == &e->in_info ? "input" : "output", idx, m->p, m->cap, len, flags, pts, pts);
 }
 
@@ -209,6 +239,9 @@ static void handle_msg(vcenc *e, uint32_t got)
                 if (b->length > SHORT_DATA) { vcm_fail(&e->m, VCENC_ERROR, "A %u byte packet in a message", (unsigned)b->length); return; }
                 memcpy(p->short_data, b->short_data, b->length);
                 p->seq = 0;
+            } else if (b->is_zero_copy && e->direct_out) {   /* (0.1.7) written straight into ours */
+                p->direct = 1;
+                if (b->length) e->stats.direct++;
             } else if (vcm_queue_receive(&e->m, e->out[k].p, b->length ? b->length : 8, &p->seq)) {
                 return;                    /* (the bytes, or an empty EOS's 8, as Linux's driver: in order) */
             }
@@ -322,6 +355,17 @@ static int create_component(vcenc *e, uint32_t rc_before, int rc_after)
           (unsigned)e->out_info.port.buffer_num_recommended, (unsigned)e->out_info.port.buffer_size_recommended,
           (unsigned)e->out_info.port.buffer_num_min, (unsigned)e->out_info.port.buffer_size_min);
     bool_set(e, &e->ctl_info, P_MINIMISE_FRAGMENTATION, 1, "Minimise fragmentation");   /* (as Linux) */
+    /* (0.1.7) zero copy on each port whose buffers are imported (as Linux: both); refused: by bulk */
+    e->direct_in = e->direct_out = 0;
+    for (int out = 0; out < 2; out++)
+        if (out ? e->out_vch[0] : e->in_vch[0]) {
+            if (!bool_set(e, out ? &e->out_info : &e->in_info, P_ZERO_COPY, 1, out ? "Zero copy on the output" : "Zero copy on the input")) {
+                if (out) e->direct_out = 1; else e->direct_in = 1;
+            } else {
+                if (e->m.failed) return -1;
+                unimport(e, out, "the encoder refused zero copy");
+            }
+        }
     /* the input: I420, whole rows (32) and macroblock rows (16) */
     e->in_info.format.type = ES_VIDEO;
     e->in_info.format.encoding = ENC_I420;
@@ -355,7 +399,12 @@ static int create_component(vcenc *e, uint32_t rc_before, int rc_after)
     if (e->out_info.port.buffer_size_min > e->out_size) {   /* (larger buffers, then the port told again) */
         e->out_size = (e->out_info.port.buffer_size_min + 4095) & ~4095u;
         vcm_logf(&e->m, "The encoder wants %u byte output buffers", (unsigned)e->out_info.port.buffer_size_min);
-        for (int i = 0; i < OUT_BUFS; i++) if (mem_alloc(e, &e->out[i], e->out_size, "the output")) return -1;
+        for (int i = 0; i < OUT_BUFS; i++) {
+            if (e->out_vch[i]) { vcm_smem_free(&e->m, e->out_vch[i]); e->out_vch[i] = 0; }
+            if (mem_alloc(e, &e->out[i], e->out_size, "the output")) return -1;
+            if (e->direct_out && !(e->out_vch[i] = mem_import(e, &e->out[i], "vcenc output")))
+                return vcm_fail(&e->m, VCENC_ERROR, "No direct output for a larger buffer (%s)", e->m.why);
+        }
         e->out_info.port.buffer_size = e->out_size;
         if (vcm_port_set(&e->m, PORT_OUTPUT, &e->out_info, "Output format")) return -1;
     }
@@ -420,6 +469,8 @@ void vcenc_get_stats(const vcenc *e, vcenc_stats *s)
     s->in_size = e->in_size;
     s->out_size = e->out_size;
     s->out_buffers = OUT_BUFS;
+    s->direct_in = (unsigned)e->direct_in;
+    s->direct_out = (unsigned)e->direct_out;
 }
 
 int vcenc_open(vcenc **out, const vcenc_config *c)
@@ -488,12 +539,26 @@ int vcenc_open(vcenc **out, const vcenc_config *c)
     for (int i = 0; i < OUT_BUFS; i++) if (mem_alloc(e, &e->out[i], e->out_size, "the output")) goto bad;
     if (!(e->row = malloc(e->stride_y))) { vcm_fail(&e->m, VCENC_ERROR, "Out of memory"); goto bad; }
     if (vcm_connect(&e->m)) goto bad;
+    if (!(c->flags & VCENC_NO_DIRECT)) {   /* (0.1.7) every buffer imported, for zero copy */
+        if (vcm_smem_open(&e->m)) vcm_logf(&e->m, "No direct input or output (%s): by bulk transfer", e->m.why);
+        else {
+            for (int i = 0; i < e->nin; i++)
+                if (!(e->in_vch[i] = mem_import(e, &e->in[i], "vcenc input"))) { unimport(e, 0, e->m.why); break; }
+            for (int i = 0; i < OUT_BUFS; i++)
+                if (!(e->out_vch[i] = mem_import(e, &e->out[i], "vcenc output"))) { unimport(e, 1, e->m.why); break; }
+        }
+    }
     /* constant bit rate: variable at the enables, then constant (2, else 4)
        on the running encoder. (The Pi 4's firmware refused 2 and 4 at the
        input's enable, after which it refused every enable on that
        encoder, and refused them while running too, VCEncTest 0.1.2: so
        vcenc 0.1.3 no longer makes three encoders to find that out.) */
     if (create_component(e, 1, (c->flags & VCENC_CBR) != 0)) goto bad;
+    if (e->direct_in || e->direct_out)
+        vcm_logf(&e->m, "Direct %s: the encoder %s straight %s vcenc's buffers", e->direct_in && e->direct_out ? "input and output" :
+                 e->direct_in ? "input" : "output", e->direct_in && e->direct_out ? "reads the pictures and writes the packets" :
+                 e->direct_in ? "reads the pictures" : "writes the packets", e->direct_in && e->direct_out ? "from and into" :
+                 e->direct_in ? "from" : "into");
     *out = e;
     return VCENC_OK;
 bad:
@@ -514,6 +579,28 @@ void vcenc_close(vcenc *e)
         for (int i = 0; i < e->nheld; i++) if (e->held[i].seq) last = e->held[i].seq;
         if (last) vcm_wait_received(&e->m, last);
     }
+    if (e->m.created && (e->direct_in || e->direct_out)) {   /* (0.1.7) not destroyed: it may still write into its buffers */
+        int kept = 0;
+        for (int i = 0; i < OUT_BUFS; i++)
+            if (e->direct_out && e->out_state[i] == OB_VC && e->out[i].p) {
+                if (e->out[i].pool) e->m.pool_stuck = 1;
+                memset(&e->out[i], 0, sizeof e->out[i]);
+                e->out_vch[i] = 0;
+                kept++;
+            }
+        for (int i = 0; i < e->nin; i++)   /* (it reads these: left too, unchanged) */
+            if (e->direct_in && e->in_busy[i] && e->in[i].p) {
+                if (e->in[i].pool) e->m.pool_stuck = 1;
+                memset(&e->in[i], 0, sizeof e->in[i]);
+                e->in_vch[i] = 0;
+                kept++;
+            }
+        if (kept) vcm_logf(&e->m, "%d buffers left to the encoder that stopped answering (it reaches them itself): their "
+                           "memory stays taken", kept);
+    }
+    unimport(e, 0, NULL);
+    unimport(e, 1, NULL);
+    vcm_smem_close(&e->m);
     if (vcm_service_close(&e->m, "the callback and buffers are left")) {
         free(e);                           /* (the memory the VideoCore may still reach is kept) */
         return;
@@ -661,7 +748,7 @@ static int pkt_add(vcenc *e, const held_t *p)
         e->pkt = n;
         e->pkt_cap = cap;
     }
-    if (!p->seq) memcpy(e->pkt + e->pkt_len, p->short_data, p->length);
+    if (!p->seq && !p->direct) memcpy(e->pkt + e->pkt_len, p->short_data, p->length);
     else if (m->pool) {
         cache_cci(e, m, p->length);        /* (written behind the cache: lines of before may be in it) */
         memcpy(e->pkt + e->pkt_len, m->p, p->length);
@@ -742,7 +829,7 @@ const char *vcenc_state(const vcenc *e, char *buf, size_t n)
     snprintf(buf, n, "%u pictures sent, %u packets out; input [%s], output [%s], %d back waiting (the first's receive %s); "
              "bulk receives %u queued, %u done, %u aborted; last heard from %u cs ago; %u keyframes asked for; end %s%s",
              e->stats.pictures, e->stats.packets, in, out, e->nheld,
-             !e->nheld ? "-" : !e->held[0].seq ? "in the message" : (int32_t)(done - e->held[0].seq) >= 0 ? "done" : "not done",
+             !e->nheld ? "-" : e->held[0].direct ? "direct" : !e->held[0].seq ? "in the message" : (int32_t)(done - e->held[0].seq) >= 0 ? "done" : "not done",
              (unsigned)e->m.rx_queued, (unsigned)done, (unsigned)aborted, (unsigned)(vcm_now_cs() - e->m.last_heard),
              e->stats.keys_asked, e->eos_sent ? "sent" : "not sent", e->eos_seen ? ", back" : "");
     return buf;

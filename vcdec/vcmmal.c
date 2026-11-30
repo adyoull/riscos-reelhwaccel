@@ -429,6 +429,28 @@ int vcm_wait_received(vcm *m, uint32_t seq)
     return 0;
 }
 
+int vcm_buffer_to_vc_handle(vcm *m, const port_info_t *pi, const char *port_name, int idx, uint32_t handle,
+                            uint32_t alloc, uint32_t len, uint32_t flags, uint64_t pts, uint64_t dts)
+{
+    buffer_msg_t b;
+    memset(&b, 0, sizeof b);
+    b.drvbuf.magic = MMAL_MAGIC;
+    b.drvbuf.component_handle = m->comp;
+    b.drvbuf.port_handle = pi->port_handle;
+    b.drvbuf.client_context = (uint32_t)idx + CTX_BASE;
+    b.data = handle;
+    b.alloc_size = alloc;
+    b.length = len;
+    b.flags = flags;
+    b.pts = pts;
+    b.dts = dts;
+    if (vcm_send(m, T_BUFFER_FROM_HOST, &b, sizeof b)) return -1;
+    if (m->log_messages)
+        vcm_logf(m, "tx: %s buffer %d (handle &%X, direct), %u bytes, flags &%X, pts %lld", port_name, idx, (unsigned)handle,
+                 (unsigned)len, (unsigned)flags, (long long)pts);
+    return 0;
+}
+
 int vcm_buffer_to_vc(vcm *m, const port_info_t *pi, const char *port_name, int idx, const void *data, uint32_t alloc,
                      uint32_t len, uint32_t flags, uint64_t pts, uint64_t dts)
 {

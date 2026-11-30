@@ -28,6 +28,15 @@ The clips (in clips; each has its MP4 file, mp4, and its trace):
   and 4K (new in 0.1.8): uhd and uhd10, 3840x2160, 30 pictures, 8-bit and
   10-bit
 
+New in 0.1.17 (RISC OS on Linux): each picture's slices now go to
+Linux's rpivid together, in one request, as Linux's own programs give
+them, rather than one request a slice. That's one job a picture for the
+driver instead of four in the slices clips, and no copying of the slices
+inside it. Slices (new) checks the four-slice clips that way and the old
+way (-S), and times the 1080p clip both ways: please send ResultS, with
+Result and ResultT. Every Result now says how many pictures went each
+way. On native RISC OS nothing has changed.
+
 New in 0.1.15: RISC OS on Linux. There the block belongs to Linux, which
 drives it with its own rpivid driver (in ROL's kernel from 6.6.78-17),
 so hevcdec does too: the same pictures go to Linux's driver instead,

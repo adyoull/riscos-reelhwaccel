@@ -54,7 +54,7 @@ static void logcb(void *h, const char *t)
 /* (0.1.6) an encoder that stops part way (ReelEdit's stall on the Pi): sends and receives until
    nothing has moved for a while, then vcenc_state; lost: bulk receives queued and never done
    (then the close must leave the output buffers to the VideoCore, not give them back) */
-static void stall_test(const char *name, int lost)
+static void stall_test(const char *name, int lost, unsigned flags)
 {
     vcenc *e = NULL;
     vcenc_config c;
@@ -62,7 +62,7 @@ static void stall_test(const char *name, int lost)
     char st[320];
     int sent = 0, got = 0, idle = 0;
     vcenc_config_init(&c);
-    c.width = 70; c.height = 38; c.fps_num = 25; c.fps_den = 1; c.log = logcb;
+    c.width = 70; c.height = 38; c.fps_num = 25; c.fps_den = 1; c.log = logcb; c.flags = flags;
     logged[0] = 0;
     CHECK(vcenc_open(&e, &c) == VCENC_OK, "%s: open: %s", name, vcenc_open_error());
     if (!e) return;
@@ -109,7 +109,7 @@ typedef struct {
     int expect_rc_running;
 } run_t;
 
-static int run(const char *name, run_t t)
+static int run1(const char *name, run_t t)
 {
     vcenc *e = NULL;
     vcenc_config c;
@@ -122,6 +122,7 @@ static int run(const char *name, run_t t)
     c.fps_num = 25; c.fps_den = 1; c.bitrate = t.bitrate; c.flags = (unsigned)t.flags | VCENC_LOG_MESSAGES;
     c.in_buffers = t.in_buffers; c.gop = t.gop; c.profile = t.profile; c.level = t.level; c.qp_min = t.qp_min; c.qp_max = t.qp_max;
     c.log = logcb;
+    logged[0] = 0;
     r = vcenc_open(&e, &c);
     if (r != t.expect_open) {
         CHECK(0, "%s: open gave %d (%s), expected %d", name, r, vcenc_open_error(), t.expect_open);
@@ -213,11 +214,47 @@ static int run(const char *name, run_t t)
               name, s.headers_repeated);
         CHECK(!e_pad_bad, "%s: %d rows' padding not the edge repeated", name, e_pad_bad);
         CHECK(!(t.flags & VCENC_PCI) || !pmp_invalidates, "%s: cache maintenance on PCI memory", name);
-        printf("%s: %d pictures, %d keyframes, %d receives, %d times input full\n", name, got, keys, e_receives, againsend);
+        {   /* (0.1.7) zero copy both ways unless asked not to: no transmits, no receives */
+            int direct = !(t.flags & VCENC_NO_DIRECT);
+            CHECK(s.direct_in == (unsigned)direct && s.direct_out == (unsigned)direct && e_zc_in == direct && e_zc_out == direct,
+                  "%s: direct input %u output %u (the fake's %d %d)", name, s.direct_in, s.direct_out, e_zc_in, e_zc_out);
+            CHECK(direct ? e_zc_reads == t.frames && s.direct == (unsigned)e_zc_pieces && (e_zc_bulk_every || !e_receives)
+                         : !e_zc_reads && !s.direct && !e_zc_pieces && e_receives > 0,
+                  "%s: %d pictures read from memory, %u packets direct (%d), %d receives", name, e_zc_reads, s.direct,
+                  e_zc_pieces, e_receives);
+            CHECK(!direct || (strstr(logged, "Direct input and output: the encoder reads the pictures and writes the packets "
+                                     "straight from and into vcenc's buffers")), "%s: direct not said:\n%s", name, logged);
+        }
+        printf("%s: %d pictures, %d keyframes, %d receives, %d direct, %d times input full\n", name, got, keys, e_receives,
+               e_zc_pieces, againsend);
     }
     vcenc_close(e);
     closed_ok(name);
     return fails == f0;
+}
+
+/* (0.1.7) each scenario twice: zero copy (the default), then by bulk transfer (VCENC_NO_DIRECT), the
+   fake's switches as they were set for it */
+#define KNOBS X(e_hold_in) X(e_slow) X(e_quiet) X(e_error_at) X(e_pim) X(e_rx_late) X(e_refuse_rc4) \
+    X(e_refuse_rc_running) X(e_big_at) X(pts_late) X(e_stall_at) X(e_rx_lost) X(e_zc_refuse) X(e_zc_bulk_every)
+static int run(const char *name, run_t t)
+{
+    char n2[100];
+    int ok;
+    uint32_t refuse_id = e_refuse_id, out_min = e_out_min;
+#define X(v) int v##_was = v;
+    KNOBS
+#undef X
+    if (t.expect_open || (t.flags & VCENC_NO_DIRECT)) return run1(name, t);
+    ok = run1(name, t);
+    enc_reset();
+#define X(v) v = v##_was;
+    KNOBS
+#undef X
+    e_refuse_id = refuse_id; e_out_min = out_min;
+    snprintf(n2, sizeof n2, "%s, bulk transfers", name);
+    t.flags |= VCENC_NO_DIRECT;
+    return run1(n2, t) && ok;
 }
 
 static void params_check(const char *name, uint32_t profile, uint32_t level, uint32_t bitrate, uint32_t rc, int gop, int qmin,
@@ -301,7 +338,7 @@ int main(int argc, char **argv)
     CHECK(e_in_stride == 64 && e_in_rows == 32, "held: input %ux%u", e_in_stride, e_in_rows);
 
     /* an encoder that wants bigger output buffers than 512 KB */
-    enc_reset(); e_out_min = 700000;
+    enc_reset(); e_out_min = 700000; e_pim = 0;   /* ((0.1.7) the packets written into the new buffers) */
     memset(&t, 0, sizeof t); t.frames = 3; t.w = 2; t.h = 2;
     run("bigger output", t);
     CHECK(e_out_size_set >= 700000, "bigger output: %u", e_out_size_set);
@@ -324,9 +361,89 @@ int main(int argc, char **argv)
 
     /* (0.1.6) stopping part way: the state said; receives still queued at the close: buffers left */
     enc_reset(); e_stall_at = 10;
-    stall_test("stops part way", 0);
+    stall_test("stops part way", 0, 0);
+    enc_reset(); e_stall_at = 10;
+    stall_test("stops part way, bulk transfers", 0, VCENC_NO_DIRECT);
     enc_reset(); e_rx_lost = 1; e_pim = 0;
-    stall_test("receives never done", 1);
+    stall_test("receives never done", 1, VCENC_NO_DIRECT);
+
+    /* (0.1.7) zero copy refused on a port, or the imports, or no SMEM service: that way by bulk, said */
+    {
+        static const struct { const char *name; int refuse, imports, nosmem, nth, din, dout; const char *log; } z[] = {
+            { "input zero copy refused", 1, 0, 0, 0, 0, 1, "No direct input (the encoder refused zero copy)" },
+            { "output zero copy refused", 2, 0, 0, 0, 1, 0, "No direct output (the encoder refused zero copy)" },
+            { "zero copy refused", 3, 0, 0, 0, 0, 0, "No direct output (the encoder refused zero copy)" },
+            { "imports refused", 0, 1, 0, 0, 0, 0, "No direct output (SMEM: the import of " },
+            { "the second input import refused", 0, 0, 0, 2, 0, 1, "No direct input (SMEM: the import of " },
+            { "the first output import refused", 0, 0, 0, 3, 1, 0, "No direct output (SMEM: the import of " },
+            { "no SMEM service", 0, 0, 1, 0, 0, 0, "No direct input or output (VCHIQ_ServiceOpen \"SMEM\"" },
+        };
+        for (size_t i = 0; i < sizeof z / sizeof z[0]; i++) {
+            vcenc_stats s;
+            enc_reset(); e_zc_refuse = z[i].refuse; smem_refuse_import = z[i].imports; smem_present = !z[i].nosmem;
+            smem_refuse_nth = z[i].nth; e_big_at = 4; e_pim = 0;
+            memset(&t, 0, sizeof t); t.frames = 6;
+            {
+                vcenc *e = NULL; vcenc_config c; vcenc_packet pk; int sent = 0, got = 0, r = 0, guard = 0;
+                vcenc_config_init(&c);
+                c.width = 70; c.height = 38; c.fps_num = 25; c.fps_den = 1; c.log = logcb;
+                logged[0] = 0;
+                CHECK(vcenc_open(&e, &c) == VCENC_OK, "%s: open: %s", z[i].name, vcenc_open_error());
+                if (!e) continue;
+                while (r != VCENC_EOF && guard++ < 2000) {
+                    if (sent < 6) { make_picture(sent, 70, 38); if (vcenc_send(e, src, src_stride, 40 * sent, 0) == VCENC_OK) sent++; }
+                    else if (sent == 6 && vcenc_send_eos(e) == VCENC_OK) sent++;
+                    while ((r = vcenc_receive(e, &pk)) == VCENC_OK) got++;
+                    CHECK(r == VCENC_AGAIN || r == VCENC_EOF, "%s: receive %d: %s", z[i].name, r, vcenc_error(e));
+                    if (r < 0) break;
+                }
+                vcenc_get_stats(e, &s);
+                CHECK(r == VCENC_EOF && got == 7 && e_frames == 6, "%s: %d packets", z[i].name, got);
+                CHECK((int)s.direct_in == z[i].din && (int)s.direct_out == z[i].dout && e_zc_in == z[i].din && e_zc_out == z[i].dout &&
+                      (z[i].din ? e_zc_reads == 6 : !e_zc_reads) && (z[i].dout ? !e_receives && s.direct > 0 : e_receives > 0 && !s.direct),
+                      "%s: direct input %u output %u, %d read, %u direct, %d receives", z[i].name, s.direct_in, s.direct_out,
+                      e_zc_reads, s.direct, e_receives);
+                CHECK(strstr(logged, z[i].log) != NULL, "%s: not said:\n%s", z[i].name, logged);
+                CHECK(smem_live() == (z[i].din ? 2 : 0) + (z[i].dout ? 3 : 0), "%s: %d imports live", z[i].name, smem_live());
+                vcenc_close(e);
+                closed_ok(z[i].name);
+                printf("%s: %d packets, input %s, output %s\n", z[i].name, got, z[i].din ? "direct" : "by bulk",
+                       z[i].dout ? "direct" : "by bulk");
+            }
+        }
+    }
+    /* (0.1.7) some packets by bulk all the same (no is_zero_copy): received as before */
+    enc_reset(); e_zc_bulk_every = 2; e_big_at = 5; e_pim = 0;
+    memset(&t, 0, sizeof t); t.frames = 8; t.flags = 0;
+    run1("zero copy, some by bulk", t);
+    CHECK(e_receives > 0 && e_zc_pieces > 0, "zero copy, some by bulk: %d receives, %d direct", e_receives, e_zc_pieces);
+    /* (0.1.7) an encoder that stops answering at the close: the buffers it has left to it */
+    {
+        vcenc *e = NULL; vcenc_config c;
+        enc_reset(); e_stall_at = 3;
+        vcenc_config_init(&c);
+        c.width = 70; c.height = 38; c.fps_num = 25; c.fps_den = 1; c.log = logcb;
+        logged[0] = 0;
+        CHECK(vcenc_open(&e, &c) == VCENC_OK, "deaf at the close: open: %s", vcenc_open_error());
+        for (int k = 0; k < 5 && e; k++) {
+            vcenc_packet pk;
+            make_picture(k, 70, 38);
+            vcenc_send(e, src, src_stride, 40 * k, 0);
+            while (vcenc_receive(e, &pk) == VCENC_OK) {}
+        }
+        e_deaf = 1;
+        vcenc_close(e);
+        CHECK(strstr(logged, "5 buffers left to the encoder that stopped answering") && pmp_live == 5,
+              "deaf at the close: %d pools left:\n%s", pmp_live, logged);
+        CHECK(closes == opens && !freed, "deaf at the close: service %d/%d, stub %s", closes, opens, freed ? "freed" : "kept");
+        for (int b = 0; b < NBLOCKS; b++)     /* (the fake's machine restarted: the pools left go) */
+            if (pmp_block[b]) {
+                munmap((void *)(uintptr_t)pci_lo[b], pci_hi[b] - pci_lo[b]);
+                free(pmp_shadow[b]); free(pmp_synced[b]);
+                pci_lo[b] = 0; pmp_block[b] = 0; pmp_live--;
+            }
+        printf("deaf at the close: the 5 buffers it has left to it\n");
+    }
 
     /* refusals before anything's made */
     enc_reset();

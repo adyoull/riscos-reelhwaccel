@@ -169,26 +169,65 @@ static void lx_cleaned(const char *what)
 }
 
 /* hevcdec on Linux's rpivid (the fake), on a trace: as on the block, every
-   picture exactly FFmpeg's, references found by timestamp, each picture's
-   slices one request each (all but the last holding the frame); pipelined
-   (pictures queued ahead), frames given back, pictures failed, a driver
-   that stops, slices too big or refused */
+   picture exactly FFmpeg's, references found by timestamp, (0.1.17) each
+   picture's slices in one request (the slice parameters an array), or one
+   request each (all but the last holding the frame) when they don't fit,
+   the driver's control isn't an array, or -S; pipelined (pictures queued
+   ahead), frames given back, pictures failed, a driver that stops, slices
+   too big or refused */
 static void linux_tests(const char *trace, int w)
 {
-    int ret, nsl;
-    char *o;
+    int ret, nsl, multi = strstr(trace, "slices") != NULL, biggest_slice = 0;
+    char *o, line[120];
     lx_reset();
     o = run_app(&ret, trace, w >= 3840 ? "-f 6" : NULL);
     nsl = fake_rpivid.slices;
+    snprintf(line, sizeof line, "hevcdec: %d pictures given to Linux's rpivid whole (all their slices in one request), 0 slice "
+             "by slice\n", nmap);
     CHECK(ret == 0 && strstr(o, "Result: OK - every picture exactly") && strstr(o, "decoding with Linux's rpivid driver") &&
-          strstr(o, "not cacheable (Linux's, write-combined)") && !strstr(o, "phase 1 ran") &&
+          strstr(o, "not cacheable (Linux's, write-combined)") && !strstr(o, "phase 1 ran") && strstr(o, line) &&
           fake_rpivid.pictures == nmap && !fake_rpivid.ref_errors && !fake_rpivid.unknown_pictures &&
-          fake_rpivid.held == nsl - nmap && fake_rpivid.max_ahead == 1 && fake_rpivid.scaling_sent == nsl &&
+          fake_rpivid.requests == nmap && !fake_rpivid.held && fake_rpivid.multi_requests == (multi ? nmap : 0) &&
+          (!multi || (nsl == 4 * nmap && fake_rpivid.max_request_slices == 4)) &&
+          fake_rpivid.max_ahead == 1 && fake_rpivid.scaling_sent == nmap &&
           (strstr(trace, "nowpp") || !fake_rpivid.scaling_not_flat) && fake_rpivid.streamons == 2,
-          "Linux: hevctest %s (%d): %d pictures, %d slices (%d held), %d references wrong, %d unknown, %d ahead, %d scaling "
-          "(%d not flat):\n%s", trace, ret, fake_rpivid.pictures, nsl, fake_rpivid.held, fake_rpivid.ref_errors,
-          fake_rpivid.unknown_pictures, fake_rpivid.max_ahead, fake_rpivid.scaling_sent, fake_rpivid.scaling_not_flat, o);
+          "Linux: hevctest %s (%d): %d pictures, %d slices in %d requests (%d of several, %d held), %d references wrong, "
+          "%d unknown, %d ahead, %d scaling (%d not flat):\n%s", trace, ret, fake_rpivid.pictures, nsl, fake_rpivid.requests,
+          fake_rpivid.multi_requests, fake_rpivid.held, fake_rpivid.ref_errors, fake_rpivid.unknown_pictures,
+          fake_rpivid.max_ahead, fake_rpivid.scaling_sent, fake_rpivid.scaling_not_flat, o);
     lx_cleaned("Linux");
+    {   /* (0.1.17) one slice a request: -S, or a driver whose slice parameters aren't an array; the same
+           pictures, every slice but each picture's last holding its frame */
+        for (int k = 0; k < 2; k++) {
+            lx_reset();
+            fake_rpivid.no_array = k;
+            fake_rpivid.ticks = 3;
+            o = run_app(&ret, trace, k ? (w >= 3840 ? "-p -f 6" : "-p") : (w >= 3840 ? "-S -f 6" : "-S"));
+            snprintf(line, sizeof line, "hevcdec: %d pictures given to Linux's rpivid whole (all their slices in one request), "
+                     "%d slice by slice%s\n", multi ? 0 : nmap, multi ? nmap : 0, k ? "" : " (-S)");   /* (one slice: whole) */
+            CHECK(ret == 0 && strstr(o, "Result: OK - every picture exactly") && strstr(o, line) && fake_rpivid.pictures == nmap &&
+                  !fake_rpivid.ref_errors && fake_rpivid.requests == fake_rpivid.slices && !fake_rpivid.multi_requests &&
+                  fake_rpivid.held == fake_rpivid.slices - nmap && (!multi || fake_rpivid.slices == 4 * nmap) &&
+                  fake_rpivid.scaling_sent == fake_rpivid.slices,
+                  "Linux, one slice a request (%s), hevctest %s (%d): %d slices, %d requests, %d held:\n%s",
+                  k ? "no array" : "-S", trace, ret, fake_rpivid.slices, fake_rpivid.requests, fake_rpivid.held, o);
+            if (!k) biggest_slice = (int)fake_rpivid.max_bytesused;
+            lx_cleaned("Linux, one slice a request");
+        }
+        lx_reset();                             /* (an upstream driver: no HOLD, no array: nothing it can take) */
+        fake_rpivid.no_array = fake_rpivid.no_hold = 1;
+        o = run_app(&ret, trace, NULL);
+        CHECK(ret == 1 && strstr(o, "taking a picture's slices (neither in one request nor one at a time)") && !fake_rpivid.slices,
+              "Linux, no array and no HOLD (%d):\n%s", ret, o);
+        lx_cleaned("Linux, no array and no HOLD");
+        lx_reset();                             /* (no HOLD: whole pictures only, as upstream's driver) */
+        fake_rpivid.no_hold = 1;
+        o = run_app(&ret, trace, w >= 3840 ? "-f 6" : NULL);
+        CHECK(ret == 0 && strstr(o, "Result: OK - every picture exactly") && !fake_rpivid.holds_ignored &&
+              fake_rpivid.requests == nmap, "Linux, no HOLD (%d): %d requests, %d holds ignored:\n%s", ret,
+              fake_rpivid.requests, fake_rpivid.holds_ignored, o);
+        lx_cleaned("Linux, no HOLD");
+    }
     {   /* (0.1.16) a driver allowing cache hints: frames cacheable, each invalidated as it comes back
            (the fake's CPU sees only what DQBUF brought back), never cleaned; -u: not asked for */
         static const char *const copts[3] = { "", "-p", "-u" };
@@ -254,15 +293,42 @@ static void linux_tests(const char *trace, int w)
           "Linux: slices too big (%d):\n%s", ret, o);
     lx_cleaned("Linux, slices too big");
     if (strstr(trace, "slices")) {
-        lx_reset();                             /* a picture's first slice refused: that picture fails, the rest go on */
-        fake_rpivid.refuse_slice = 5;           /* (picture 2's first: 4 slices a picture) */
+        lx_reset();                             /* (0.1.17) a picture's request refused: that picture fails, the rest go on */
+        fake_rpivid.refuse_slice = 2;           /* (picture 2's: its 4 slices) */
         fake_rpivid.quiet = 1;                  /* (later pictures refer to it: those fail too, as the driver's would) */
+        o = run_app(&ret, trace, "-n");
+        CHECK(ret == 1 && strstr(o, "Slices 0-3: Linux's rpivid refused them") && !strstr(o, "decoder stopped") &&
+              strstr(o, "11 checked against FFmpeg") && fake_rpivid.pictures == 11,
+              "Linux: a picture's slices refused (%d):\n%s", ret, o);
+        lx_cleaned("Linux, a picture's slices refused");
+        lx_reset();                             /* (0.1.17) the slices too big for one buffer together: one a request */
+        fake_rpivid.out_size = 0;
+        fake_rpivid.out_size = (unsigned)biggest_slice + 1;   /* (just bigger than the largest slice: no picture's 4 fit) */
+        o = run_app(&ret, trace, NULL);
+        CHECK(ret == 0 && strstr(o, "Result: OK - every picture exactly") && fake_rpivid.held > 0 &&
+              fake_rpivid.held == fake_rpivid.requests - nmap && fake_rpivid.requests < fake_rpivid.slices,   /* (the small ones fit) */
+              "Linux: slices not fitting together (%d): %d requests, %d slices, %d held:\n%s", ret, fake_rpivid.requests,
+              fake_rpivid.slices, fake_rpivid.held, o);
+        lx_cleaned("Linux, slices not fitting together");
+        lx_reset();                             /* ... and no HOLD either: said */
+        fake_rpivid.out_size = 0;
+        fake_rpivid.out_size = (unsigned)biggest_slice + 1;
+        fake_rpivid.no_hold = 1;
+        o = run_app(&ret, trace, NULL);
+        CHECK(ret == 1 && strstr(o, "and it can't take them one at a time") && !fake_rpivid.holds_ignored,
+              "Linux: slices not fitting together, no HOLD (%d):\n%s", ret, o);
+        lx_cleaned("Linux, slices not fitting together, no HOLD");
+        lx_reset();                             /* one a request: a picture's first slice refused: that picture fails */
+        fake_rpivid.no_array = 1;
+        fake_rpivid.refuse_slice = 5;           /* (picture 2's first: 4 slices a picture) */
+        fake_rpivid.quiet = 1;
         o = run_app(&ret, trace, "-n");
         CHECK(ret == 1 && strstr(o, "Slice 0: Linux's rpivid refused it") && !strstr(o, "decoder stopped") &&
               strstr(o, "11 checked against FFmpeg") && fake_rpivid.pictures == 11,
               "Linux: a first slice refused (%d):\n%s", ret, o);
         lx_cleaned("Linux, a first slice refused");
         lx_reset();                             /* a later slice refused: the frame is the driver's, so the decoder stops */
+        fake_rpivid.no_array = 1;
         fake_rpivid.refuse_slice = 6;
         o = run_app(&ret, trace, "-n");
         CHECK(ret == 1 && strstr(o, "Slice 1: Linux's rpivid refused it") && strstr(o, "decoder stopped") &&
