@@ -38,6 +38,8 @@ const char *hevcdec_hw_why(void *hw);
 /* allocations whose claim moved the program's page at &8000 to another
    physical page (ARMEABISupport finds programs by it): should be 0 */
 unsigned hevcdec_hw_app_page_moves(void *hw);
+/* (0.1.19) the physical range of every buffer made so far (0, 0 before any) */
+void hevcdec_hw_phys_range(void *hw, uint32_t *low, uint32_t *high);
 int hevcdec_hw_can_cache(void *hw);
 /* cached memory from p for n bytes: written back and dropped from the
    caches (whole 64-byte lines) */

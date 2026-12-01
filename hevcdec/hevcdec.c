@@ -234,6 +234,8 @@ void hevcdec_get_stats(const hevcdec *d, hevcdec_stats *s)
     s->overrun_what = d->overrun_what;
     s->app_page_moves = d->hw ? hevcdec_hw_app_page_moves(d->hw) : 0;
     s->backend = d->lx ? HEVCDEC_BACKEND_LINUX : HEVCDEC_BACKEND_BLOCK;
+    s->phys_low = s->phys_high = 0;
+    if (d->hw) hevcdec_hw_phys_range(d->hw, &s->phys_low, &s->phys_high);   /* (0.1.19) */
     s->frames = 0;
     s->frames_bytes = 0;
     for (int i = 0; i < MAX_FRAMES; i++)

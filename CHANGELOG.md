@@ -1,5 +1,40 @@
 # Changes
 
+## devkit 0.2.27, hevcdec 0.1.19, HEVCTest 0.1.19: frames kept, and what making them costs (2026-12-01)
+
+riscos-ffmpeg passed on Multicore's measurements
+(FFmpeg/handoffs/2026-12-01-reelhwaccel-hevc-pagesunsafe-spare-frames.md,
+…-hevc-open-pagesunsafe.md). 4K HEVC in Reel ran at about 10 a second,
+with thousands of Service_PagesUnsafe a second. Reel now passes its own
+`spare_frames`, which brought 4K 8-bit back to 30 a second, but the start
+of a clip still took 2-3 s.
+
+- **hevc_hwdec (patch 0002): `spare_frames` defaults to 8, not 2.**
+  - **Why 2 hurt:** a player that keeps pictures decoded ahead lets one go
+    as each is shown. With 2 spare, nearly every picture gave a frame back
+    and made one again, and making a 4K frame costs about 0.2 s.
+  - **What 8 costs:** frames are only kept up to what the player already
+    held at once, so nothing more is claimed.
+  - **Who gains:** ffmpeg, ffplay and Strada, which don't set it.
+- **What making frames costs, measured on the Pi 4 (HEVCTest 0.1.19's new
+  Frames Obey file and its "frames made in" line):**
+
+  | Size | Ten frames | Per frame | hevcdec_open's own buffers |
+  |---|---|---|---|
+  | 4K | 2.2-3.4 s | 0.22-0.34 s | 0.85 s |
+  | 4K 10-bit | 3.0 s | 0.30 s | 0.85 s |
+  | 1080p (17 frames) | 0.95-1.4 s | | 0.2-0.3 s |
+
+  That's about 65-100 µs a page.
+- **Not changed: where the pages come from.** Claiming them from the top
+  of memory down was tried. The frames landed at &6C000000 and up instead
+  of &02800000, but took exactly as long, so the cost is per page claimed
+  wherever the pages are, and the search stays as it was.
+- **hevcdec 0.1.19:** `stats.phys_low` and `phys_high` give where the
+  block's buffers are.
+- **HEVCTest 0.1.19:** reports how long its frames took to make, and where
+  they are. The new Frames Obey file times 4K, 4K 10-bit and 1080p.
+
 ## hevcdec 0.1.18, devkit 0.2.26, HEVCTest 0.1.18: converting on another thread (2026-12-01)
 
 riscos-ffmpeg (FFmpeg/handoffs/2026-12-01-reelhwaccel-hevcdec-convert-off-main-thread.md)

@@ -588,6 +588,7 @@ int probe_main(int argc, char **argv)
     int uncached = 0;                      /* -u: output frames not cacheable (as before 0.1.4) */
     int by_slice = 0;                      /* (0.1.17) -S: one slice a request (Linux's rpivid) */
     int threaded = 0;                      /* (0.1.18) -T: each picture checked on another thread */
+    uint32_t t_frames;
     int quick = 0;                         /* -q: start, write a line, stop (no decoding: the hardware untouched) */
     int pipelined = 0;                     /* -p: pictures given to the block without waiting; each checked
                                               while the block decodes the next */
@@ -703,6 +704,7 @@ int probe_main(int argc, char **argv)
     hevcdec_get_stats(d, &st);                 /* (0.1.15) which way: the block, or Linux's driver for it */
     say("hevcdec: decoding with %s\n", st.backend == HEVCDEC_BACKEND_LINUX ? "Linux's rpivid driver (RISC OS on Linux)"
                                                                           : "the HEVC block, driven directly");
+    t_frames = now_cs();
     for (i = 0; i < nframes; i++) {
         if (!(frames[i] = hevcdec_frame_new(d))) {
             say("Frame %d: %s\n", i, hevcdec_error(d));
@@ -710,6 +712,12 @@ int probe_main(int argc, char **argv)
         }
         holds[i] = 0;
     }
+    t_frames = now_cs() - t_frames;
+    hevcdec_get_stats(d, &st);                 /* (0.1.19) where their pages came from, and how long it took */
+    say("hevcdec: %d frames made in %u cs", nframes, (unsigned)t_frames);
+    if (st.backend == HEVCDEC_BACKEND_BLOCK)
+        say("; the buffers so far at physical &%08X-&%08X", (unsigned)st.phys_low, (unsigned)st.phys_high);
+    say("\n");
     {
         int bps = c.bit_depth > 8 ? 2 : 1;
         strides[0] = c.width * bps;

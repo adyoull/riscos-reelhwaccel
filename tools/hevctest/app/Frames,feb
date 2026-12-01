@@ -1,0 +1,13 @@
+| Frames: (0.1.19) how long the block's frames take to make (claiming
+| their pages), and where they are: 4K, 4K 10-bit and 1080p, timed decodes.
+| Reports to ResultF.
+| (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
+RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error This needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
+RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it with PackMan.
+WimpSlot -min 98304K -max 98304K
+Remove <Obey$Dir>.ResultF
+Run <Obey$Dir>.hevctest -t -f 10 -o <Obey$Dir>.ResultF <Obey$Dir>.clips.uhd.trace
+Run <Obey$Dir>.hevctest -t -f 10 -o <Obey$Dir>.ResultF <Obey$Dir>.clips.uhd10.trace
+Run <Obey$Dir>.hevctest -t -o <Obey$Dir>.ResultF <Obey$Dir>.clips.hd.trace

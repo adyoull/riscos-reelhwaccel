@@ -496,6 +496,7 @@ static void evict_dirty(void)                            /* (lines the program w
 
 const char *hevcdec_hw_why(void *hw) { (void)hw; return "the fake's memory is used up"; }
 unsigned hevcdec_hw_app_page_moves(void *hw) { (void)hw; return 0; }
+void hevcdec_hw_phys_range(void *hw, uint32_t *low, uint32_t *high) { (void)hw; *low = 0x40000000u; *high = 0x50000000u; }
 
 void hevcdec_hw_free(void *hw, void *p)
 {

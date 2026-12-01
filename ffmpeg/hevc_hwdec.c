@@ -541,7 +541,11 @@ static int hwaccel_init(AVCodecContext *inner)
 /* a frame of FFmpeg's freed: its hevcdec frame free again, and given back
    to RISC OS (hevcdec_frame_free) if more than spare_frames are free: a 4K
    10-bit frame is 16.6 MB of memory and logical address space, and the
-   pool otherwise stays at the most a player ever held */
+   pool otherwise stays at the most a player ever held. (devkit 0.2.27)
+   The default is 8, not 2: a player that keeps pictures decoded ahead
+   lets one go as each is shown, so with 2 a frame was given back and made
+   again for almost every picture, and making one costs about 0.2 s at 4K
+   (claiming its pages: Multicore counted a Service_PagesUnsafe a page) */
 static void pool_release(void *opaque, uint8_t *data)
 {
     HWDecShared *sh = opaque;
@@ -965,7 +969,7 @@ static void hwdec_flush(AVCodecContext *avctx)
 #define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
 static const AVOption options[] = {
     { "spare_frames", "free frames kept for reuse; more are given back to RISC OS (32: keep them all)",
-      OFFSET(spare_frames), AV_OPT_TYPE_INT, { .i64 = 2 }, 0, 32, VD },
+      OFFSET(spare_frames), AV_OPT_TYPE_INT, { .i64 = 8 }, 0, 32, VD },
     { "pipelined", "give pictures to the block without waiting for each", OFFSET(pipelined), AV_OPT_TYPE_BOOL,
       { .i64 = 1 }, 0, 1, VD },
     { "cached_frames", "the block's frames cacheable (much quicker to convert)", OFFSET(cached_frames),

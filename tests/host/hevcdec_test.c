@@ -413,6 +413,11 @@ static void trace_tests(const char *trace, const char *rawname, const char *size
         }
         cleaned(trace);
     }
+    fake_hevc_reset();                          /* (0.1.19) the frames' making timed, and where they are */
+    o = run_app(&ret, trace, "-c 2");
+    CHECK(ret == 0 && strstr(o, " frames made in ") && strstr(o, "the buffers so far at physical &40000000-&50000000"),
+          "hevctest -c 2 %s (%d): no frames line:\n%s", trace, ret, o);
+    cleaned(trace);
     fake_hevc_reset();                          /* the fewest frames: a reference would be overwritten */
     fake_hevc.quiet = 1;
     o = run_app(&ret, trace, "-f 2 -n");

@@ -67,6 +67,7 @@ struct hevcdec_hw {
     int stuck;                        /* a pool wouldn't go: the handler stays */
     uint32_t armop_cci;               /* Cache_CleanInvalidateRange (0: none) */
     unsigned app_page_moves;          /* claims that moved the page at &8000 (should be none) */
+    uint32_t phys_low, phys_high;     /* (0.1.19) the lowest and highest physical address of any buffer made */
     char why[320];                    /* why the last hevcdec_hw_alloc gave NULL */
 };
 
@@ -264,6 +265,8 @@ void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
         phys[k] = blk[2];
     }
     if (phys[1] != phys[0] + ((pages - 1) << 12) || phys[1] > PHYS_TOP - 4096) { pool_free(hw, p); return NULL; }
+    if (!hw->phys_high || phys[0] < hw->phys_low) hw->phys_low = phys[0];
+    if (phys[1] + 4095 > hw->phys_high) hw->phys_high = phys[1] + 4095;
     {                                                  /* readable in USR mode? (OS_Memory 24: flags in R1) */
         memset(&r, 0, sizeof r);
         r.r[0] = 24; r.r[1] = (int)(uintptr_t)p->base; r.r[2] = (int)((uintptr_t)p->base + (pages << 12));
@@ -277,6 +280,11 @@ void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
 
 const char *hevcdec_hw_why(void *h) { return ((hevcdec_hw *)h)->why; }
 unsigned hevcdec_hw_app_page_moves(void *h) { return ((hevcdec_hw *)h)->app_page_moves; }
+void hevcdec_hw_phys_range(void *h, uint32_t *low, uint32_t *high)
+{
+    *low = ((hevcdec_hw *)h)->phys_low;
+    *high = ((hevcdec_hw *)h)->phys_high;
+}
 
 void hevcdec_hw_free(void *h, void *ptr)
 {

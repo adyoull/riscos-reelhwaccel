@@ -8,7 +8,7 @@
  * freed context (hevcdec closes with the last frame, and says so).
  * (0.2.15) At the end of the stream all but one queued frame are shown and
  * freed with the decoder still open: hevcdec's frames then drop to that one
- * and spare_frames (2), however many the queue held (hevcdec_frame_free).
+ * and spare_frames (set to 2 here), however many the queue held (hevcdec_frame_free).
  *
  *   hevc_hw_test IN.mp4 OUT.yuv HALF.yuv [queue [drop_before [noref_from]]]
  * (noref_from: skip_frame AVDISCARD_NONREF set from that packet on, as a
@@ -96,6 +96,14 @@ int main(int argc, char **argv)
     depth = av_pix_fmt_desc_get(fc->streams[vs]->codecpar->format) ?
             av_pix_fmt_desc_get(fc->streams[vs]->codecpar->format)->comp[0].depth : 8;
     av_opt_set_int(c->priv_data, "output_hw", 1, 0);
+    {   /* (devkit 0.2.27) the default: 8 */
+        int64_t sp = -1;
+        if (av_opt_get_int(c->priv_data, "spare_frames", 0, &sp) < 0 || sp != 8) {
+            fprintf(stderr, "FAIL: spare_frames defaults to %lld, not 8\n", (long long)sp);
+            return 1;
+        }
+    }
+    av_opt_set_int(c->priv_data, "spare_frames", 2, 0);   /* (2: the default before devkit 0.2.27, so frames go back) */
     if (argc > 5 && strcmp(argv[5], "-")) av_opt_set_int(c->priv_data, "drop_before", strtoll(argv[5], NULL, 10), 0);
     if ((ret = avcodec_open2(c, codec, NULL)) < 0) { fprintf(stderr, "FAIL: open: %d\n", ret); return 1; }
     if (c->pix_fmt != AV_PIX_FMT_HEVCDEC) { fprintf(stderr, "FAIL: pix_fmt %d after open\n", c->pix_fmt); return 1; }
