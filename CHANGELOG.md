@@ -1,5 +1,25 @@
 # Changes
 
+## devkit 0.2.28: hevc_hwdec `prealloc_frames` (2026-12-01)
+
+riscos-ffmpeg asked for it (FFmpeg/handoffs/2026-12-01-ffmpeg-reelhwaccel-devkit-0.2.27-adopted.md).
+
+- **What it does:** `prealloc_frames N` (default 0) makes N of the block's
+  frames as hevcdec opens, rather than as the first pictures need them.
+  - **When that is:** at `avcodec_open2` when the stream's SPS is in the
+    extradata (MP4, Matroska), otherwise at the first picture.
+  - **Why it helps:** each frame claims its pages, about 0.2-0.3 s at 4K. So
+    a player can pay the 2-3 s before it starts playing, not in its first
+    seconds.
+  - **Afterwards:** the frames are kept as `spare_frames` are (the larger of
+    the two is used).
+  - **If a frame can't be made:** it's said, and the rest are made as needed.
+  - **The log** says how many were made and how long that took (verbose).
+- **Patch 0002 regenerated;** hevcdec and the other libraries are unchanged.
+- **Tests:** the FFmpeg tests decode small and 4K 10-bit with
+  `-prealloc_frames 12`. Every picture is FFmpeg's, the line is logged, and
+  the frames needed come from those 12 (no more than 12 extra allocations).
+
 ## devkit 0.2.27, hevcdec 0.1.19, HEVCTest 0.1.19: frames kept, and what making them costs (2026-12-01)
 
 riscos-ffmpeg passed on Multicore's measurements

@@ -65,6 +65,7 @@
 
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
+#include "libavutil/time.h"
 #include "avcodec.h"
 #include "codec_internal.h"
 #include "decode.h"
@@ -131,6 +132,7 @@ typedef struct HWDecContext {
     int64_t drop_before;        /* pictures with an earlier pts (pkt_timebase) are decoded but not converted or given out */
     int output_hw;              /* frames given out unconverted (AV_PIX_FMT_HEVCDEC): the caller converts them */
     int spare_frames;           /* hevcdec frames kept free for reuse (32: all, as before 0.2.15) */
+    int prealloc_frames;        /* (devkit 0.2.28) frames made as hevcdec opens, not as pictures need them */
     unsigned dropped;
     int64_t skipped;            /* non-reference pictures not given to the block (skip_frame >= AVDISCARD_NONREF) */
 } HWDecContext;
@@ -196,6 +198,25 @@ static int ensure_open(HWDecContext *w, int width, int height, int depth)
     w->d_depth = depth;
     av_log(w->avctx, AV_LOG_VERBOSE, "hevcdec %s open, frames %dx%d %d-bit%s\n", HEVCDEC_VERSION, width, height, depth,
            w->pipelined ? ", pipelined" : "");
+    if (w->prealloc_frames > 0) {            /* (devkit 0.2.28) the frames made now: each claims its pages (about
+                                                0.2 s at 4K), so not in the first pictures' time */
+        int64_t t0 = av_gettime_relative();
+        int n = 0;
+        while (n < w->prealloc_frames && w->sh->npool < MAX_POOL) {
+            PoolEntry *e = &w->sh->pool[w->sh->npool];
+            if (!(e->f = hevcdec_frame_new(w->sh->d))) {
+                av_log(w->avctx, AV_LOG_WARNING, "Frame %d of %d not made at open: %s (made as needed instead)\n",
+                       n + 1, w->prealloc_frames, hevcdec_error(w->sh->d));
+                break;
+            }
+            e->in_use = 0;
+            e->failed = 0;
+            w->sh->npool++;
+            n++;
+        }
+        av_log(w->avctx, AV_LOG_VERBOSE, "%d frames made at open, in %d ms\n", n,
+               (int)((av_gettime_relative() - t0) / 1000));
+    }
     return 0;
 }
 
@@ -766,7 +787,7 @@ static av_cold int hwdec_init(AVCodecContext *avctx)
     if (!(w->sh = av_mallocz(sizeof(*w->sh)))) return AVERROR(ENOMEM);
     w->sh->refs = 1;
     w->sh->log = avctx;
-    w->sh->spare = w->spare_frames;
+    w->sh->spare = FFMAX(w->spare_frames, w->prealloc_frames);   /* (those made at open aren't given back) */
     if (!(w->pkt = av_packet_alloc()) || !(w->hwf = av_frame_alloc()) || !(w->held = av_frame_alloc()))
         return AVERROR(ENOMEM);
     if (!(w->inner = avcodec_alloc_context3(&ff_hevc_decoder.p))) return AVERROR(ENOMEM);
@@ -970,6 +991,8 @@ static void hwdec_flush(AVCodecContext *avctx)
 static const AVOption options[] = {
     { "spare_frames", "free frames kept for reuse; more are given back to RISC OS (32: keep them all)",
       OFFSET(spare_frames), AV_OPT_TYPE_INT, { .i64 = 8 }, 0, 32, VD },
+    { "prealloc_frames", "frames made as the block's decoder opens (each takes a while at 4K), not as pictures "
+      "need them; kept, as spare_frames", OFFSET(prealloc_frames), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 32, VD },
     { "pipelined", "give pictures to the block without waiting for each", OFFSET(pipelined), AV_OPT_TYPE_BOOL,
       { .i64 = 1 }, 0, 1, VD },
     { "cached_frames", "the block's frames cacheable (much quicker to convert)", OFFSET(cached_frames),

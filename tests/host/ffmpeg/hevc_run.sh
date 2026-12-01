@@ -127,6 +127,29 @@ for n in small slices odd10 uhd10; do
   fi
 done
 
+# (0.2.28) -prealloc_frames: the frames made as the decoder opens (at avcodec_open2 for an MP4: its SPS
+# is in the extradata), said, and used: every picture FFmpeg's, and no more frames made than those
+for n in small uhd10; do
+  case $n in small) sz=352x288; pf=yuv420p ;; uhd10) sz=3840x2160; pf=yuv420p10le ;; esac
+  export HEVC_FAKE_TRACE=$C/$n.trace HEVC_FAKE_YUV=$C/$n.yuv HEVC_FAKE_SIZE=$sz
+  HEVC_FAKE_P2=4 "$Q" "$FF" -nostdin -loglevel verbose -c:v hevc_hwdec -spare_frames 32 -i "$C/$n.mp4" -f rawvideo \
+    -pix_fmt $pf -y "$O/pre0.yuv" 2> "$O/pre0.err" || { echo "FAIL: (before -prealloc_frames) $n:"; cat "$O/pre0.err"; bad=1; }
+  HEVC_FAKE_P2=4 "$Q" "$FF" -nostdin -loglevel verbose -c:v hevc_hwdec -prealloc_frames 12 -i "$C/$n.mp4" -f rawvideo \
+    -pix_fmt $pf -y "$O/pre12.yuv" 2> "$O/pre12.err" || { echo "FAIL: -prealloc_frames 12 $n:"; cat "$O/pre12.err"; bad=1; }
+  cmp -s "$O/pre12.yuv" "$C/$n.yuv" || { echo "FAIL: -prealloc_frames 12 $n: not FFmpeg's pictures"; bad=1; }
+  clean "$O/pre12.err" || { echo "FAIL: the fake after -prealloc_frames 12 $n:"; cat "$O/pre12.err"; bad=1; }
+  grep -q "12 frames made at open, in [0-9]* ms" "$O/pre12.err" || { echo "FAIL: -prealloc_frames 12 $n: not said"; bad=1; }
+  p0=$(sed -n 's/.* \([0-9]*\) allocations, peak .*/\1/p' "$O/pre0.err")
+  p12=$(sed -n 's/.* \([0-9]*\) allocations, peak .*/\1/p' "$O/pre12.err")
+  # (the frames needed were among the 12: the same allocations as without, or more if 12 is more than needed,
+  # but never the needed ones on top of the 12)
+  if [ -z "$p0" ] || [ -z "$p12" ] || [ "$p12" -lt "$p0" ] || [ "$p12" -gt $((p0 + 12)) ]; then
+    echo "FAIL: -prealloc_frames 12 $n: $p12 allocations (without: $p0)"; bad=1
+  else
+    echo "  $n: -prealloc_frames 12: $p12 allocations (without: $p0)"
+  fi
+done
+
 # a raw stream (no extradata: hevcdec opened at the first picture)
 export HEVC_FAKE_TRACE=$C/small.trace HEVC_FAKE_YUV=$C/small.yuv HEVC_FAKE_SIZE=352x288
 ffmpeg -v error -y -i "$C/small.mp4" -c copy -bsf:v hevc_mp4toannexb -f hevc "$O/small.hevc" || bad=1
