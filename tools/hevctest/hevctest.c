@@ -13,6 +13,10 @@
  *      -f frames output frames to use (default 17: the largest DPB, 16, + 1)
  *      -S        (0.1.17, Linux's rpivid) one slice a request, as before
  *                hevcdec 0.1.17, not a picture's slices in one
+ *      -T        (0.1.18) each picture checked on another thread (a
+ *                pthread: one of MWC's worker cores if UnixLib gives it
+ *                one), with hevcdec_frame_prepare and the _only
+ *                conversions, while this thread keeps the decoder going
  *
  * The trace format: tools/hevctrace/README.md (hevc_trace.c).
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
@@ -23,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 #include "hwhevcdec.h"
 #ifndef PROBE_TEST
 #include "kernel.h"
@@ -162,6 +167,23 @@ static int strides8[3];
 static uint8_t *planesh[3];                /* (0.1.10) the halved conversion, checked against the 1:1 one's 2x2 means */
 static int stridesh[3];
 
+/* (0.1.18) -T: the conversions on another thread, through the _only calls */
+static volatile int use_only;
+static int cv8(hevcdec *d, const hevcdec_frame *f, uint8_t *const pl[3], const int st[3], int x, int y, int w, int h)
+{
+    return use_only ? hevcdec_frame_to_i420_only(f, pl, st, x, y, w, h) : hevcdec_frame_to_i420(d, f, pl, st, x, y, w, h);
+}
+static int cv16(hevcdec *d, const hevcdec_frame *f, uint16_t *const pl[3], const int st[3], int x, int y, int w, int h)
+{
+    return use_only ? hevcdec_frame_to_i420_16_only(f, pl, st, x, y, w, h)
+                    : hevcdec_frame_to_i420_16(d, f, pl, st, x, y, w, h);
+}
+static int cvh(hevcdec *d, const hevcdec_frame *f, uint8_t *const pl[3], const int st[3], int x, int y, int w, int h)
+{
+    return use_only ? hevcdec_frame_to_i420_half_only(f, pl, st, x, y, w, h)
+                    : hevcdec_frame_to_i420_half(d, f, pl, st, x, y, w, h);
+}
+
 /* the halved conversion of f (window w x h from x, y: w/2 x h/2) against
    the 2x2 means of the 1:1 conversion in planes (bps bytes a sample): 0 if
    every sample is right */
@@ -170,7 +192,7 @@ static int check_half(hevcdec *d, const hevcdec_frame *f, int x, int y, int w, i
 {
     int ow = w / 2, oh = h / 2, bad = 0;
     if (ow < 1 || oh < 1 || (x & 3) || !planesh[0]) return 0;
-    if (hevcdec_frame_to_i420_half(d, f, planesh, stridesh, x, y, ow, oh) != HEVCDEC_OK) return 1;
+    if (cvh(d, f, planesh, stridesh, x, y, ow, oh) != HEVCDEC_OK) return 1;
     for (int k = 0; k < 3 && !bad; k++) {
         int pw = k ? (ow + 1) / 2 : ow, ph = k ? (oh + 1) / 2 : oh, sw = k ? (w + 1) / 2 : w, sh = k ? (h + 1) / 2 : h;
         for (int r = 0; r < ph && !bad; r++)
@@ -201,14 +223,18 @@ static int check_one(hevcdec *d, const pic_t *p, hevcdec_frame *f, uint8_t *cons
     uint32_t t0 = now_cs(), a[3];
     if (bps == 2) {
         uint16_t *p16[3] = { (uint16_t *)(void *)planes[0], (uint16_t *)(void *)planes[1], (uint16_t *)(void *)planes[2] };
-        hevcdec_frame_to_i420_16(d, f, p16, strides, (int)p->left, (int)p->top, (int)p->out_w, (int)p->out_h);
-    } else {
-        hevcdec_frame_to_i420(d, f, planes, strides, (int)p->left, (int)p->top, (int)p->out_w, (int)p->out_h);
+        if (cv16(d, f, p16, strides, (int)p->left, (int)p->top, (int)p->out_w, (int)p->out_h) != HEVCDEC_OK) {
+            if (++shown <= 10) say("Picture %u (poc %d): not converted\n", (unsigned)p->number, (int)p->poc);
+            return 1;
+        }
+    } else if (cv8(d, f, planes, strides, (int)p->left, (int)p->top, (int)p->out_w, (int)p->out_h) != HEVCDEC_OK) {
+        if (++shown <= 10) say("Picture %u (poc %d): not converted\n", (unsigned)p->number, (int)p->poc);
+        return 1;
     }
     *t_conv += now_cs() - t0;
     if (bps == 2) {                            /* (the 8-bit conversion of the same frame: the top 8 bits) */
         int bad8 = 0;
-        hevcdec_frame_to_i420(d, f, planes8, strides8, (int)p->left, (int)p->top, (int)p->out_w, (int)p->out_h);
+        cv8(d, f, planes8, strides8, (int)p->left, (int)p->top, (int)p->out_w, (int)p->out_h);
         for (int k = 0; k < 3 && !bad8; k++) {
             int pw = k ? cw : (int)p->out_w, ph = k ? ch : (int)p->out_h;
             for (int y = 0; y < ph && !bad8; y++) {
@@ -246,6 +272,63 @@ static int check_one(hevcdec *d, const pic_t *p, hevcdec_frame *f, uint8_t *cons
     }
     if (verbose) say("Picture %u (poc %d): right\n", (unsigned)p->number, (int)p->poc);
     return 0;
+}
+
+/* (0.1.18) -T: check_one on a pthread, with the frame prepared first on this thread; meanwhile
+   this thread keeps the decoder going (hevcdec_frame_done on the other frames: phases seen,
+   the next started) until the check is back */
+typedef struct {
+    hevcdec *d; const pic_t *p; hevcdec_frame *f; uint8_t *const *planes; const int *strides; FILE *dump; int verbose;
+    uint32_t *t_conv; int r; volatile int done;
+} tjob_t;
+static unsigned t_checked, t_polls, t_prepare_spins, t_selfbad;
+static void *tcheck(void *a)
+{
+    tjob_t *j = a;
+    j->r = check_one(j->d, j->p, j->f, j->planes, j->strides, j->dump, j->verbose, j->t_conv);
+    __sync_synchronize();
+    j->done = 1;
+    return NULL;
+}
+static int check_threaded(hevcdec *d, const pic_t *p, hevcdec_frame *f, uint8_t *const planes[3], const int strides[3],
+                          FILE *dump, int verbose, uint32_t *t_conv, hevcdec_frame *const *frames, int nframes)
+{
+    tjob_t j = { d, p, f, planes, strides, dump, verbose, t_conv, 1, 0 };
+    pthread_t t;
+    int r;
+#ifdef PROBE_TEST
+    if (hevcdec_frame_to_i420_only(f, planes, strides, (int)p->left, (int)p->top, (int)p->out_w, (int)p->out_h) !=
+        HEVCDEC_ERROR) t_selfbad++;          /* (not prepared yet: refused) */
+#endif
+    while ((r = hevcdec_frame_prepare(d, f)) == 0) t_prepare_spins++;
+    if (r < 0) {
+        if (++shown <= 10) say("Picture %u (poc %d): not prepared: %s\n", (unsigned)p->number, (int)p->poc, hevcdec_error(d));
+        return 1;
+    }
+#ifdef PROBE_TEST
+    {   /* (refusals: an odd x, a window past the edge, 16-bit from an 8-bit decoder, no frame) */
+        uint16_t *p16[3] = { (uint16_t *)(void *)planes[0], (uint16_t *)(void *)planes[1], (uint16_t *)(void *)planes[2] };
+        if (hevcdec_frame_to_i420_only(f, planes, strides, (int)p->left + 1, (int)p->top, 2, 2) != HEVCDEC_UNSUPPORTED ||
+            hevcdec_frame_to_i420_half_only(f, planes, strides, 0, 0, 1 << 14, 2) != HEVCDEC_UNSUPPORTED ||
+            (p->depth == 8 && hevcdec_frame_to_i420_16_only(f, p16, strides, 0, 0, 2, 2) != HEVCDEC_UNSUPPORTED) ||
+            hevcdec_frame_to_i420_only(NULL, planes, strides, 0, 0, 2, 2) != HEVCDEC_ERROR)
+            t_selfbad++;
+    }
+#endif
+    use_only = 1;
+    if (pthread_create(&t, NULL, tcheck, &j)) {
+        use_only = 0;
+        say("-T: no thread (pthread_create): checked here\n");
+        return check_one(d, p, f, planes, strides, dump, verbose, t_conv);
+    }
+    while (!j.done) {
+        for (int i = 0; i < nframes; i++) if (frames[i] && frames[i] != f) { hevcdec_frame_done(d, frames[i]); t_polls++; }
+        sched_yield();
+    }
+    pthread_join(t, NULL);
+    use_only = 0;
+    t_checked++;
+    return j.r;
 }
 
 /* -K: picture p (in frame f) converted each way, BENCH_N times, timed, and
@@ -504,6 +587,7 @@ int probe_main(int argc, char **argv)
     int overran = 0;                       /* the block wrote past a buffer's end */
     int uncached = 0;                      /* -u: output frames not cacheable (as before 0.1.4) */
     int by_slice = 0;                      /* (0.1.17) -S: one slice a request (Linux's rpivid) */
+    int threaded = 0;                      /* (0.1.18) -T: each picture checked on another thread */
     int quick = 0;                         /* -q: start, write a line, stop (no decoding: the hardware untouched) */
     int pipelined = 0;                     /* -p: pictures given to the block without waiting; each checked
                                               while the block decodes the next */
@@ -535,6 +619,7 @@ int probe_main(int argc, char **argv)
 #endif
 
     out2 = NULL; pics = NULL; npics = 0; shown = 0;
+    t_checked = t_polls = t_prepare_spins = t_selfbad = 0;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out2 = fopen(argv[++i], "a");
         else if (!strcmp(argv[i], "-v")) verbose = 1;
@@ -545,6 +630,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(argv[i], "-s")) flat = 1;
         else if (!strcmp(argv[i], "-u")) uncached = 1;
         else if (!strcmp(argv[i], "-S")) by_slice = 1;
+        else if (!strcmp(argv[i], "-T")) threaded = 1;
         else if (!strcmp(argv[i], "-q")) quick = 1;
         else if (!strcmp(argv[i], "-K")) bench = 1;
         else if (!strcmp(argv[i], "-O")) obench = 1;
@@ -699,7 +785,8 @@ int probe_main(int argc, char **argv)
             } else if (!pipelined) {
                 done++;
                 last_fs = slot; last_p = p;
-                if (!timing && check_one(d, p, frames[slot], planes, strides, dump, verbose, &t_conv)) {
+                if (!timing && (threaded ? check_threaded(d, p, frames[slot], planes, strides, dump, verbose, &t_conv, frames, nframes)
+                                       : check_one(d, p, frames[slot], planes, strides, dump, verbose, &t_conv))) {
                     wrong++;
                     if (!keep_going) fatal = 1;
                 }
@@ -720,7 +807,7 @@ int probe_main(int argc, char **argv)
                 if (!is_done) not_done++;
                 if (check_done) hevcdec_get_stats(d, &s0);
                 t0 = now_cs();
-                r = no_wait ? HEVCDEC_OK : hevcdec_frame_wait(d, frames[fs]);
+                r = no_wait || threaded ? HEVCDEC_OK : hevcdec_frame_wait(d, frames[fs]);   /* (-T: prepare polls) */
                 t_dec += now_cs() - t0;
                 if (check_done) {
                     hevcdec_get_stats(d, &s1);
@@ -735,7 +822,8 @@ int probe_main(int argc, char **argv)
             } else {
                 done++;
                 last_fs = fs; last_p = p;
-                if (!timing && check_one(d, p, frames[fs], planes, strides, dump, verbose, &t_conv)) {
+                if (!timing && (threaded ? check_threaded(d, p, frames[fs], planes, strides, dump, verbose, &t_conv, frames, nframes)
+                                       : check_one(d, p, frames[fs], planes, strides, dump, verbose, &t_conv))) {
                     wrong++;
                     if (!keep_going) fatal = 1;
                 }
@@ -761,6 +849,11 @@ int probe_main(int argc, char **argv)
         say(" (Linux's, with cache hints: the kernel invalidates each as it comes back)\n");
     else if (st.cached_frames)
         say(" (cleaning and invalidating them before converting: %u cs of that, %u times)\n", st.cs_cache, st.cache_cleans);
+    if (threaded) say("-T: %u pictures checked on another thread (prepared here first: %u polls waiting for them to "
+                      "finish); this thread polled the decoder %u times meanwhile\n", t_checked, t_prepare_spins, t_polls);
+#ifdef PROBE_TEST
+    if (threaded) { say("-T: %u self-checks wrong\n", t_selfbad); if (t_selfbad) wrong++; }
+#endif
     if (st.backend == HEVCDEC_BACKEND_LINUX)   /* (0.1.17) */
         say("hevcdec: %u pictures given to Linux's rpivid whole (all their slices in one request), %u slice by slice%s\n",
             st.lx_whole, st.lx_by_slice, by_slice ? " (-S)" : "");

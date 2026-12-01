@@ -716,6 +716,7 @@ int hevcdec_lx_decode(hevcdec *d, const hevcdec_picture *pic, const struct v4l2_
     f->used = 1;
     f->submitted = 0;
     f->clean = 0;
+    f->clean_all_cores = 0;
     f->err[0] = 0;
     f->vb.timestamp = number;
     f->vb.state = 0;

@@ -103,6 +103,12 @@ cropping applied. Ask for it by name (`-c:v hevc_hwdec`, or
   - Weighted prediction uses all 16 references (it stopped at 15).
   - `hevcdec_frame_to_i420_half`: 10-bit samples averaging 1022 or more stay 255 (they wrapped to 0, black), and halving to the frame's last chroma row with an odd height doesn't read below it.
   - **API:** `hevcdec_frame_to_i420` now returns an int, like `_16` and `_half`: HEVCDEC_OK, HEVCDEC_UNSUPPORTED for a window outside the frame (or an odd x or y), HEVCDEC_ERROR if the picture can't be finished. Code that ignores the result still compiles and works.
+- **Converting on another thread (devkit 0.2.26, hevcdec 0.1.18):** every hevcdec call, the ordinary conversions included, belongs to one thread at a time, since they poll the block and start its next phase. For MWC's worker cores:
+  - `hevcdec_frame_prepare(d, f)`, on the decoder's thread, never waits. It returns 1 once the picture is decoded and the frame is ready, 0 while the block is still at it, or HEVCDEC_ERROR. It cleans and invalidates the frame's cache by address, which on a multicore Pi reaches every core's caches.
+  - `hevcdec_frame_to_i420_only`, `_16_only` and `_half_only` (no decoder argument) then convert it on any thread, while the decoder's thread goes on. They read only the frame's memory: no SWIs, no cache maintenance, nothing of the decoder's. They return HEVCDEC_OK, HEVCDEC_UNSUPPORTED (bad window) or HEVCDEC_ERROR (not prepared).
+  - The decoder's thread has to keep calling hevcdec meanwhile (`hevcdec_frame_done` will do), since the _only calls don't poll the block.
+  - Don't give the frame to `hevcdec_decode` or `hevcdec_frame_free`, or close the decoder, while another thread is converting it.
+  - On RISC OS on Linux the frames are Linux's: the kernel invalidates each as it comes back, at the DQBUF hevcdec does on the decoder's thread, so prepare has no cache work to do there.
 - **Once per picture, and without waiting (devkit 0.2.10, hevcdec 0.1.11):**
   - A frame is cleaned and invalidated once after the block writes it, not on every conversion call: sub-window, halved, history or sprite copies of the same picture pay for it once (about 1.3 ms for a 4K 10-bit frame on a Pi 4).
   - `hevcdec_frame_done(d, f)` says, without waiting, whether a picture is decoded (1) or still in the block (0). It also sees finished phases and starts the next. A player that has fallen behind can show a picture that's done and keep the one on screen rather than wait for one that isn't.

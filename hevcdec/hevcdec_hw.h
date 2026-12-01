@@ -42,6 +42,9 @@ int hevcdec_hw_can_cache(void *hw);
 /* cached memory from p for n bytes: written back and dropped from the
    caches (whole 64-byte lines) */
 void hevcdec_hw_cache_clean_inv(void *hw, const void *p, size_t n);
+/* (0.1.18) the same by address (DCCIMVAC), which reaches every core's caches on a
+   multicore CPU: for a frame another core will read */
+void hevcdec_hw_cache_clean_inv_all_cores(void *hw, const void *p, size_t n);
 
 uint32_t hevcdec_hw_now_cs(void);
 

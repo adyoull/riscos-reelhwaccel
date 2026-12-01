@@ -374,6 +374,7 @@ int hevcdec_frame_free(hevcdec *d, hevcdec_frame *f)
     for (i = 0; i < MAX_FRAMES && d->frames[i] != f; i++) {}
     if (i == MAX_FRAMES || f->free_pending) return fail(d, "hevcdec_frame_free: not one of this decoder's frames, or freed already");
     f->free_pending = 1;
+    f->prepared = 0;                         /* (0.1.18) */
     f->free_after = d->pics_given;
     d->frees_pending++;
     reap(d);
@@ -571,6 +572,7 @@ int hevcdec_decode(hevcdec *d, const hevcdec_picture *pic, hevcdec_frame *f, uin
         sps = &d->sps_flat;
         scaling = &d->flat;
     }
+    f->prepared = 0;                         /* (0.1.18: given to be decoded again: not for the _only conversions) */
     if (d->lx) return hevcdec_lx_decode(d, pic, sps, scaling, f, number);   /* (0.1.15) */
     /* the frame finished with (if it was being decoded), and room for one
        more picture (as Linux's driver: each of rpivid's bitstream copies,
@@ -598,6 +600,7 @@ int hevcdec_decode(hevcdec *d, const hevcdec_picture *pic, hevcdec_frame *f, uin
     f->used = 1;
     f->submitted = 0;
     f->clean = 0;                            /* (the block writes it again: invalidated before it's next read) */
+    f->clean_all_cores = 0;
     f->err[0] = 0;
     f->vb.timestamp = number;
     f->vb.state = 0;
@@ -658,7 +661,7 @@ int hevcdec_decode(hevcdec *d, const hevcdec_picture *pic, hevcdec_frame *f, uin
    which may hold lines of what was there before (read, or fetched
    ahead). The copying is hevcdec_conv.c's (NEON). */
 /* the frame ready to read: its picture decoded, the caches cleaned and invalidated */
-static const uint8_t *frame_ready(hevcdec *d, const hevcdec_frame *f)
+static const uint8_t *frame_ready_(hevcdec *d, const hevcdec_frame *f, int all_cores)
 {
     const uint8_t *b = f->vb.vaddr;
     hevcdec_frame *fw = (hevcdec_frame *)f;
@@ -674,7 +677,8 @@ static const uint8_t *frame_ready(hevcdec *d, const hevcdec_frame *f)
     }
     if (f->cached && !f->clean) {            /* (0.1.11) once after the block wrote it, not every conversion: the */
         uint32_t t0 = hevcdec_hw_now_cs();   /* program only reads the frame, so nothing it caches goes stale */
-        hevcdec_hw_cache_clean_inv(d->hw, b, f->vb.planes[0].length);
+        if (all_cores) hevcdec_hw_cache_clean_inv_all_cores(d->hw, b, f->vb.planes[0].length);
+        else hevcdec_hw_cache_clean_inv(d->hw, b, f->vb.planes[0].length);
         d->stats.cs_cache += hevcdec_hw_now_cs() - t0;
         d->stats.cache_cleans++;
         fw->clean = 1;
@@ -682,10 +686,75 @@ static const uint8_t *frame_ready(hevcdec *d, const hevcdec_frame *f)
     return b;
 }
 
+static const uint8_t *frame_ready(hevcdec *d, const hevcdec_frame *f) { return frame_ready_(d, f, 0); }
+
 int hevcdec_frame_done(hevcdec *d, const hevcdec_frame *f)
 {
     if (!d->dead) { poll_any(d); reap(d); }
     return !f->submitted || f->vb.state != 0 || d->dead;
+}
+
+/* (0.1.18) for converting on another thread: on the decoder's own thread, f's picture finished
+   (without waiting), the cache cleaned and invalidated, and the geometry kept in the frame */
+int hevcdec_frame_prepare(hevcdec *d, const hevcdec_frame *f)
+{
+    hevcdec_frame *fw = (hevcdec_frame *)f;
+    if (!d || !f || f->d != d || f->free_pending) return fail(d, "hevcdec_frame_prepare: not one of this decoder's frames"),
+                                                         HEVCDEC_ERROR;
+    if (!f->used) return fail(d, "hevcdec_frame_prepare: nothing decoded into this frame"), HEVCDEC_ERROR;
+    if (!hevcdec_frame_done(d, f)) return 0;
+    if (f->vb.state == VB2_BUF_STATE_ERROR) return fail(d, "%s", f->err[0] ? f->err : "The block failed the picture"),
+                                                   HEVCDEC_ERROR;
+    /* (done, so no wait. The clean by address: another core may read it. One already cleaned the
+       ordinary way (a conversion here first) is cleaned again, as another core may hold old lines) */
+    if (f->cached && f->clean && !f->clean_all_cores) fw->clean = 0;
+    if (!frame_ready_(d, f, 1)) return HEVCDEC_ERROR;
+    fw->clean_all_cores = 1;
+    fw->p_col = (size_t)d->ctx.dst_fmt.plane_fmt[0].bytesperline * 128;
+    fw->p_coff = (size_t)d->ctx.dst_fmt.height * 128;
+    fw->p_ten = d->cfg.bit_depth == 10;
+    fw->p_w = (int)d->ctx.dst_fmt.width;
+    fw->p_h = (int)d->ctx.dst_fmt.height;
+    __sync_synchronize();                    /* (all of that seen before prepared is) */
+    fw->prepared = 1;
+    return 1;
+}
+
+/* (0.1.18) the conversions for any thread: a prepared frame, nothing of the decoder touched */
+static int only(const hevcdec_frame *f, void *const planes[3], const int strides[3], int bits, int x0, int y0, int w,
+                int h, int halved)
+{
+    const long long k = halved ? 2 : 1;
+    if (!f || !f->prepared) return HEVCDEC_ERROR;
+    __sync_synchronize();
+    if (x0 < 0 || y0 < 0 || w < 1 || h < 1 || (x0 & (halved ? 3 : 1)) || (y0 & 1) || x0 + k * w > f->p_w ||
+        y0 + k * h > f->p_h || (bits == 16 && !f->p_ten))
+        return HEVCDEC_UNSUPPORTED;
+    if (halved) hevcdec_conv_half(f->vb.vaddr, f->p_col, f->p_coff, f->p_ten, (uint8_t *const *)planes, strides, x0, y0, w,
+                                  h, NULL);
+    else hevcdec_conv(f->vb.vaddr, f->p_col, f->p_coff, f->p_ten, planes, strides, bits, x0, y0, w, h, NULL);
+    return HEVCDEC_OK;
+}
+
+int hevcdec_frame_to_i420_only(const hevcdec_frame *f, uint8_t *const planes[3], const int strides[3], int x, int y, int w,
+                               int h)
+{
+    void *p[3] = { planes[0], planes[1], planes[2] };
+    return only(f, p, strides, 8, x, y, w, h, 0);
+}
+
+int hevcdec_frame_to_i420_16_only(const hevcdec_frame *f, uint16_t *const planes[3], const int strides[3], int x, int y,
+                                  int w, int h)
+{
+    void *p[3] = { planes[0], planes[1], planes[2] };
+    return only(f, p, strides, 16, x, y, w, h, 0);
+}
+
+int hevcdec_frame_to_i420_half_only(const hevcdec_frame *f, uint8_t *const planes[3], const int strides[3], int x, int y,
+                                    int w, int h)
+{
+    void *p[3] = { planes[0], planes[1], planes[2] };
+    return only(f, p, strides, 8, x, y, w, h, 1);
 }
 
 /* (between columns of a conversion: a phase that has finished is seen, and

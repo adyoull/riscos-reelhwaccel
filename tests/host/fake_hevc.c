@@ -455,6 +455,13 @@ void *hevcdec_hw_alloc(void *hw, size_t size, uint64_t *bus, int cached)
 
 int hevcdec_hw_can_cache(void *hw) { (void)hw; return !fake_hevc.no_cache; }
 
+/* (0.1.18) by address, every core's caches: the same here, counted */
+void hevcdec_hw_cache_clean_inv_all_cores(void *hw, const void *p, size_t n)
+{
+    fake_hevc.cache_ops_mva++;
+    hevcdec_hw_cache_clean_inv(hw, p, n);
+}
+
 void hevcdec_hw_cache_clean_inv(void *hw, const void *p, size_t n)
 {
     (void)hw;

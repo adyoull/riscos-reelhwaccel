@@ -1,0 +1,16 @@
+| Threads: (0.1.18) each picture checked on another thread (a pthread), as
+| a player with MWC's worker cores would convert: hevcdec_frame_prepare here,
+| the _only conversions there, while this thread keeps the block going.
+| hd, hd10, slices and the 4K clips, four pictures ahead. Reports to ResultTh.
+| (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
+RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error This needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
+RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it with PackMan.
+WimpSlot -min 98304K -max 98304K
+Remove <Obey$Dir>.ResultTh
+Run <Obey$Dir>.hevctest -T -P 4 -o <Obey$Dir>.ResultTh <Obey$Dir>.clips.hd.trace
+Run <Obey$Dir>.hevctest -T -P 4 -o <Obey$Dir>.ResultTh <Obey$Dir>.clips.hd10.trace
+Run <Obey$Dir>.hevctest -T -P 4 -o <Obey$Dir>.ResultTh <Obey$Dir>.clips.slices.trace
+Run <Obey$Dir>.hevctest -T -P 4 -f 10 -o <Obey$Dir>.ResultTh <Obey$Dir>.clips.uhd.trace
+Run <Obey$Dir>.hevctest -T -P 4 -f 10 -o <Obey$Dir>.ResultTh <Obey$Dir>.clips.uhd10.trace

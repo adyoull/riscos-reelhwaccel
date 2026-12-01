@@ -54,6 +54,7 @@
 void hevcdec_svc_writes(uint32_t base, const uint32_t *pairs, int n);
 uint32_t hevcdec_svc_read(uint32_t addr);
 void hevcdec_svc_call(uint32_t fn, uint32_t r0, uint32_t r1);
+void hevcdec_svc_cci_mva(uint32_t start, uint32_t end);
 
 typedef struct { void *base; uint32_t area, pages; } pool_t;
 
@@ -153,6 +154,13 @@ void hevcdec_hw_cache_clean_inv(void *h, const void *p, size_t n)
     hevcdec_hw *hw = h;
     uint32_t a = (uint32_t)(uintptr_t)p;
     if (hw->armop_cci && n) hevcdec_svc_call(hw->armop_cci, a & ~63u, (uint32_t)(a + n + 63) & ~63u);
+}
+
+void hevcdec_hw_cache_clean_inv_all_cores(void *h, const void *p, size_t n)
+{
+    hevcdec_hw *hw = h;
+    uint32_t a = (uint32_t)(uintptr_t)p;
+    if (hw->armop_cci && n) hevcdec_svc_cci_mva(a, a + (uint32_t)n);   /* (armop_cci: the frames are cacheable) */
 }
 
 void hevcdec_hw_write(void *h, unsigned int offset, uint32_t value)

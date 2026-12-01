@@ -1,5 +1,38 @@
 # Changes
 
+## hevcdec 0.1.18, devkit 0.2.26, HEVCTest 0.1.18: converting on another thread (2026-12-01)
+
+riscos-ffmpeg (FFmpeg/handoffs/2026-12-01-reelhwaccel-hevcdec-convert-off-main-thread.md)
+asked for a way to convert the HEVC block's pictures on MWC's worker cores,
+off Reel's main thread. hevcdec's conversions poll the block and start its
+next phase, and change the decoder's state, so they weren't safe there.
+
+- **hevcdec 0.1.18:**
+  - `hevcdec_frame_prepare(d, f)`, on the decoder's thread and without
+    waiting, returns 1 once f's picture is decoded and the frame is ready, 0
+    while the block is still at it, or HEVCDEC_ERROR. It cleans and
+    invalidates the frame's cache by address (DCCIMVAC, to the point of
+    coherency), not through the kernel's ARMop: on a multicore Pi that
+    reaches every core's caches, whereas an ARMop may clean whole caches by
+    set/way for a big range, which reaches only its own core's.
+  - `hevcdec_frame_to_i420_only`, `_16_only` and `_half_only` convert a
+    prepared frame from any thread while the decoder's thread goes on.
+    They read only the frame: no SWIs, no cache maintenance, nothing of the
+    decoder's.
+  - A frame stops being prepared when it's given to `hevcdec_decode` or
+    `hevcdec_frame_free`.
+- **HEVCTest 0.1.18:** `-T` checks every picture on a pthread that way, and
+  the new Threads Obey file runs it on hd, hd10, slices and 4K.
+- **Tests:**
+  - hevcdec_test runs `-T` on the fake block (four pictures ahead, the block
+    slow, every frame cleaned by address once) and on the fake rpivid. Under
+    qemu the pthread is a real host thread, so the conversions run alongside
+    the decoding.
+  - `-T -p` checks that prepare says "not yet" rather than waiting.
+  - HEVCTest's self-checks: refused before prepare and after the frame is
+    decoded again, bad windows, 16-bit from an 8-bit decoder.
+  - Mutation-checked.
+
 ## vcdec 0.4.12, vcenc 0.1.7, hevcdec 0.1.17, devkit 0.2.25: as Linux's drivers do it (2026-11-30)
 
 A look at what Linux's bcm2835-codec and rpivid drivers do that vcdec,

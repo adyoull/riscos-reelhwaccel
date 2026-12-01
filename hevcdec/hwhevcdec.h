@@ -15,6 +15,9 @@
  *     hevcdec_frame_to_i420(d, f, planes, strides)
  *   hevcdec_close(d);
  *
+ * 0.1.18: converting on another thread (MWC's worker cores, say):
+ * hevcdec_frame_prepare on the decoder's thread, then the _only
+ * conversions anywhere.
  * 0.1.17: on RISC OS on Linux, a picture's slices go to Linux's rpivid in
  * one request (one buffer, the slice parameters as an array), as Linux's
  * own programs give them: one job a picture. One slice a request only
@@ -63,7 +66,7 @@
 #include <stdint.h>
 #include "hevc_ctrls.h"
 
-#define HEVCDEC_VERSION "0.1.17"
+#define HEVCDEC_VERSION "0.1.18"
 
 #define HEVCDEC_OK           0
 #define HEVCDEC_ERROR       -1   /* hevcdec_error says why */
@@ -226,6 +229,34 @@ hevcdec *hevcdec_frame_decoder(const hevcdec_frame *f);
    even. HEVCDEC_OK, or HEVCDEC_UNSUPPORTED (outside the frame). */
 int hevcdec_frame_to_i420_half(hevcdec *d, const hevcdec_frame *f, uint8_t *const planes[3], const int strides[3], int x,
                                int y, int w, int h);
+/* (0.1.18) Converting on another thread. Every other call, the conversions above
+   included, belongs to one thread at a time: they poll the block and start its
+   next phase, and change the decoder's state. These don't:
+   - hevcdec_frame_prepare(d, f), on the decoder's own thread, without waiting:
+     1 if f's picture is decoded and f is now ready (its cache cleaned and
+     invalidated, once, as the conversions above do it); 0 while the block is
+     still at it (call again later); HEVCDEC_ERROR if the block failed the
+     picture or the decoder stopped (hevcdec_error says why).
+   - hevcdec_frame_to_i420_only, _16_only, _half_only: as hevcdec_frame_to_i420,
+     _16 and _half, for a prepared frame, from any thread, at the same time as
+     the decoder's thread goes on decoding (or converting other frames). They
+     read only the frame's memory and what prepare kept in it: no SWIs, no cache
+     maintenance, nothing of the decoder's, no error text (HEVCDEC_OK;
+     HEVCDEC_UNSUPPORTED for a bad window, or 16-bit from an 8-bit decoder;
+     HEVCDEC_ERROR if f isn't prepared). They don't poll the block, so it's the
+     decoder's thread that keeps it going meanwhile.
+   The frame stays prepared until it's given to hevcdec_decode or
+   hevcdec_frame_free: don't do either while another thread is converting it,
+   and don't close the decoder then. (The cache maintenance at prepare is done
+   by address to the point of coherency, which on a multicore Pi reaches every
+   core's caches, since RISC OS maps memory shareable there.) */
+int hevcdec_frame_prepare(hevcdec *d, const hevcdec_frame *f);
+int hevcdec_frame_to_i420_only(const hevcdec_frame *f, uint8_t *const planes[3], const int strides[3], int x, int y, int w,
+                               int h);
+int hevcdec_frame_to_i420_16_only(const hevcdec_frame *f, uint16_t *const planes[3], const int strides[3], int x, int y,
+                                  int w, int h);
+int hevcdec_frame_to_i420_half_only(const hevcdec_frame *f, uint8_t *const planes[3], const int strides[3], int x, int y,
+                                    int w, int h);
 #define HEVCDEC_CONVERT_WAYS 4
 int hevcdec_convert_benchmark(hevcdec *d, const hevcdec_frame *f, void *const planes[3], const int strides[3], int bits,
                               int x, int y, int w, int h, int way, int n, unsigned *cs);

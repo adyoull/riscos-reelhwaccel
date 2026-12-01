@@ -31,6 +31,13 @@ struct hevcdec_frame {
     /* (0.1.15) Linux's rpivid: its CAPTURE buffer (vb.vaddr maps it), queued
        to the driver and not yet back */
     int cap, lx_queued;
+    /* (0.1.18) hevcdec_frame_prepare'd: ready for the _only conversions on any thread, and
+       the geometry they need (so they read nothing of the decoder's). Cleared when the frame
+       is given to hevcdec_decode or hevcdec_frame_free */
+    volatile int prepared;
+    int clean_all_cores;                 /* (0.1.18) the clean since the block wrote it was by address (every core) */
+    size_t p_col, p_coff;
+    int p_ten, p_w, p_h;
 };
 
 struct hevcdec {

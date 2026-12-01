@@ -65,4 +65,34 @@ hevcdec_svc_call:
         pop     {r4-r6, pc}
         .size   hevcdec_svc_call, . - hevcdec_svc_call
 
+/* (0.1.18) void hevcdec_svc_cci_mva(uint32_t start, uint32_t end): every data cache
+   line of [start, end) cleaned and invalidated to the point of coherency by address
+   (DCCIMVAC), the line size from CTR. Done by address, not set/way, because on a
+   multicore CPU that reaches the other cores' caches too (shareable memory), so a
+   frame can be read on another core afterwards: kernel ARMops may clean whole caches
+   by set/way for a big range, which reaches only this core's own. */
+        .global hevcdec_svc_cci_mva
+        .type   hevcdec_svc_cci_mva, %function
+hevcdec_svc_cci_mva:
+        push    {r4-r6, lr}
+        mov     r4, r0
+        mov     r5, r1
+        swi     0x16                            @ OS_EnterOS
+        mrc     p15, 0, r6, c0, c0, 1           @ CTR: DminLine, log2 words, in bits 16-19
+        ubfx    r6, r6, #16, #4
+        mov     r0, #4
+        lsl     r6, r0, r6                      @ the smallest line, in bytes
+        sub     r0, r6, #1
+        bic     r4, r4, r0
+        dsb
+1:      cmp     r4, r5
+        bhs     2f
+        mcr     p15, 0, r4, c7, c14, 1          @ DCCIMVAC
+        add     r4, r4, r6
+        b       1b
+2:      dsb
+        swi     0x7C                            @ OS_LeaveOS
+        pop     {r4-r6, pc}
+        .size   hevcdec_svc_cci_mva, . - hevcdec_svc_cci_mva
+
         .section .note.GNU-stack, "", %progbits

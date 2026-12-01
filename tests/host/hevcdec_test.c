@@ -249,6 +249,14 @@ static void linux_tests(const char *trace, int w)
             lx_cleaned("Linux, cache hints");
         }
     }
+    lx_reset();                                 /* (0.1.18) each picture checked on another thread (-T) */
+    fake_rpivid.ticks = 7;
+    o = run_app(&ret, trace, w >= 3840 ? "-T -P 3 -f 6" : "-T -P 4");
+    snprintf(line, sizeof line, "-T: %d pictures checked on another thread", nmap);
+    CHECK(ret == 0 && strstr(o, "Result: OK - every picture exactly") && strstr(o, line) &&
+          strstr(o, "-T: 0 self-checks wrong") && !fake_rpivid.ref_errors,
+          "Linux -T, hevctest %s (%d):\n%s", trace, ret, o);
+    lx_cleaned("Linux -T");
     lx_reset();                                 /* pipelined, the driver slow: pictures queued ahead */
     fake_rpivid.ticks = 40;
     o = run_app(&ret, trace, w >= 3840 ? "-p -f 6" : "-p");
@@ -380,6 +388,31 @@ static void trace_tests(const char *trace, const char *rawname, const char *size
           fake_hevc.unknown_pictures, fake_hevc.phase2s);
     cleaned(trace);
 
+    {   /* (0.1.18) each picture checked on another thread (-T): prepared here, converted there with the
+           _only calls, while this thread keeps the block going; the cached frames cleaned once each */
+        char line[96];
+        fake_hevc_reset();
+        fake_hevc.p2_ticks = 6;
+        o = run_app(&ret, trace, "-T -P 4");
+        snprintf(line, sizeof line, "-T: %d pictures checked on another thread", nmap);
+        CHECK(ret == 0 && strstr(o, "Result: OK - every picture exactly") && strstr(o, line) &&
+              strstr(o, "-T: 0 self-checks wrong") && !fake_hevc.ref_errors && !fake_hevc.evictions &&
+              fake_hevc.phase2s == nmap && fake_hevc.cache_ops_mva == nmap,
+              "hevctest -T %s (%d): %d references wrong, %d phase 2s, %d cleans (%d by address):\n%s", trace, ret,
+              fake_hevc.ref_errors, fake_hevc.phase2s, fake_hevc.cache_ops, fake_hevc.cache_ops_mva, o);
+        cleaned(trace);
+        fake_hevc_reset();                      /* (prepare doesn't wait: one ahead, the block slow, it's polled */
+        fake_hevc.p2_ticks = 6;                 /* until the picture is done) */
+        o = run_app(&ret, trace, "-T -p");
+        {
+            const char *at = strstr(o, "(prepared here first: ");
+            unsigned spins = 0;
+            if (at) sscanf(at, "(prepared here first: %u", &spins);
+            CHECK(ret == 0 && strstr(o, "Result: OK - every picture exactly") && strstr(o, line) && spins > 0,
+                  "hevctest -T -p %s (%d): hevcdec_frame_prepare said \"not yet\" %u times:\n%s", trace, ret, spins, o);
+        }
+        cleaned(trace);
+    }
     fake_hevc_reset();                          /* the fewest frames: a reference would be overwritten */
     fake_hevc.quiet = 1;
     o = run_app(&ret, trace, "-f 2 -n");
