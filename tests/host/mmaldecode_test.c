@@ -699,6 +699,7 @@ static int npci_blocks, pci_live, no_pci_mem;
    output buffers by bus address: SMEM; before, 16 MB apart, blocks after
    the 32nd were above it) */
 static uint32_t pci_phys[NBLOCKS], pci_phys_next;
+static int pci_high, pci_allocs;            /* (vcdec 0.4.14) from the pci_high'th PCI_RAMAlloc on, memory above 1 GB (as a Pi with more might give) */
 static void block_made(int b)
 {
     if (!b) pci_phys_next = 0x20000000u;
@@ -1318,8 +1319,9 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
         p = mmap(NULL, (R[0] + 4095) & ~4095u, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         pci_lo[npci_blocks] = (uint32_t)(uintptr_t)p; pci_hi[npci_blocks] = (uint32_t)(uintptr_t)p + R[0];
         block_made(npci_blocks++);
+        if (pci_high && ++pci_allocs >= pci_high) pci_phys[npci_blocks - 1] = 0x48000000u + ((uint32_t)pci_allocs << 20);
         pci_live++;
-        R[0] = (uint32_t)(uintptr_t)p; R[1] = 0x01000000;
+        R[0] = (uint32_t)(uintptr_t)p; R[1] = pci_phys[npci_blocks - 1];
         return NULL;
     }
     case 0x50101:
@@ -1436,7 +1438,7 @@ static void reset_fake(void)
     zc_out = zc_refuse = bb_zc = zc_bulk_every = zc_this = zc_eos_early = zc_last_due = 0;
     zc_in = zc_in_refuse = zc_in_reads = vt_off = vt_refuse = par_stop = par_refuse = params_other = 0;
     zc_stale_after_flush = stale_due = 0; memset(out_data, 0, sizeof out_data);
-    smem_refuse_nth = smem_asked = 0;
+    smem_refuse_nth = smem_asked = 0; pci_high = pci_allocs = 0;
     smem_present = 1; smem_refuse_import = smem_chatty = smem_is_open = smem_imports = smem_frees = smem_dropped = 0;
     nsmem_imp = 0; smem_next_h = 0; memset(smem_slot, 0, sizeof smem_slot);
     smem_stub = 0; smem_stubs_claimed = smem_stubs_freed = 0;

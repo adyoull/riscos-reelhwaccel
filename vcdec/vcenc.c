@@ -565,6 +565,8 @@ int vcenc_open(vcenc **out, const vcenc_config *c)
                  e->direct_in ? "input" : "output", e->direct_in && e->direct_out ? "reads the pictures and writes the packets" :
                  e->direct_in ? "reads the pictures" : "writes the packets", e->direct_in && e->direct_out ? "from and into" :
                  e->direct_in ? "from" : "into");
+    if (e->m.smem_hi)                      /* (0.1.9) where they are, for a report */
+        vcm_logf(&e->m, "Imported for the VideoCore: physical &%08X..&%08X", (unsigned)e->m.smem_lo, (unsigned)e->m.smem_hi);
     *out = e;
     return VCENC_OK;
 bad:

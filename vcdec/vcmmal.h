@@ -157,6 +157,7 @@ typedef struct vcm {
     int smem_open;
     uint32_t smem_handle;
     int no_reply;                          /* (0.4.10) a reply never came: the component has stopped answering */
+    uint32_t smem_lo, smem_hi;             /* (0.4.14) the physical range of this connection's imports (hi 0: none) */
 } vcm;
 
 /* SWIs (the host tests' fake under VCDEC_HOST) */

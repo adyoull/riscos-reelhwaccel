@@ -410,6 +410,10 @@ static void direct_tests(void)
                    "No direct input (Zero copy on the input: ");
     direct_in_case("the 5th input import refused", &smem_refuse_nth, 5, 0, 0, 1, 1, "No direct input (SMEM: the import of 65536 bytes");
     direct_in_case("VCDEC_NO_DIRECT_IN", NULL, 0, VCDEC_NO_DIRECT_IN, 0, 1, 1, "Direct output: ");
+    /* (0.4.14) PCI memory above the VideoCore's first 1 GB: not imported, the stream by bulk */
+    direct_in_case("the 3rd input buffer above 1 GB", &pci_high, 3, 0, 0, 1, 1,
+                   "No direct input (SMEM: 65536 bytes at physical &48300000..&4830FFFF: above the VideoCore's first 1 GB)");
+    direct_in_case("direct input, the range said", NULL, 0, 0, 1, 1, 1, "Imported for the VideoCore: physical &2");
     direct_in_case("VCDEC_NO_DIRECT (none imported)", NULL, 0, VCDEC_NO_DIRECT, 0, 1, 1, NULL);
     direct_in_case("output zero copy refused (the input's kept)", &zc_refuse, 1, 0, 1, 1, 1, "No direct output (Zero copy on the output: ");
     out_buffers = 8;                          /* (bulk transfers after all: 4 at most) */

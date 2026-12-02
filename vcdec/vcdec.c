@@ -633,6 +633,8 @@ int vcdec_open(vcdec **out, const vcdec_config *c)
     if (create_component(d)) goto bad;
     if (d->direct_port) vcm_logf(&d->m, "Direct output: the decoder writes its pictures straight into vcdec's buffers");
     if (d->in_direct) vcm_logf(&d->m, "Direct input: the decoder reads the stream straight from vcdec's buffers");
+    if (d->m.smem_hi)                      /* (0.4.14) where they are, for a report */
+        vcm_logf(&d->m, "Imported for the VideoCore: physical &%08X..&%08X", (unsigned)d->m.smem_lo, (unsigned)d->m.smem_hi);
     *out = d;
     return VCDEC_OK;
 bad:

@@ -438,6 +438,9 @@ int vcm_buffer_to_vc_handle(vcm *m, const port_info_t *pi, const char *port_name
                             uint32_t alloc, uint32_t len, uint32_t flags, uint64_t pts, uint64_t dts)
 {
     buffer_msg_t b;
+    /* (0.4.14) the VideoCore reads this buffer itself: every write to it (PCI memory is
+       bufferable) done before it's told (PRM, PCI_RAMAlloc) */
+    __asm__ volatile("dsb" ::: "memory");
     memset(&b, 0, sizeof b);
     b.drvbuf.magic = MMAL_MAGIC;
     b.drvbuf.component_handle = m->comp;
@@ -740,12 +743,26 @@ int vcm_smem_open(vcm *m)
 
 uint32_t vcm_smem_import(vcm *m, const void *p, uint32_t size, const char *name)
 {
-    uint32_t b[5 + 8], blk[3], t0, got;
+    uint32_t b[5 + 8], blk[6], t0, got;
     _kernel_oserror *e;
     if (!m->smem_open) { vcm_why(m, "the SMEM service isn't open"); return 0; }
+    if (!size) { vcm_why(m, "SMEM: an import of 0 bytes"); return 0; }
     blk[0] = 0; blk[1] = (uint32_t)(uintptr_t)p; blk[2] = 0;
-    if ((e = vcm_swi4(OS_Memory, 0x2200, (uint32_t)(uintptr_t)blk, 1, 0, NULL, NULL)) != NULL) {
+    blk[3] = 0; blk[4] = (uint32_t)(uintptr_t)p + size - 1; blk[5] = 0;
+    if ((e = vcm_swi4(OS_Memory, 0x2200, (uint32_t)(uintptr_t)blk, 2, 0, NULL, NULL)) != NULL) {
         vcm_why(m, "OS_Memory 0: %s", e->errmess);
+        return 0;
+    }
+    /* (0.4.14) the VideoCore reaches only the first 1 GB, by &C0000000 + the physical address:
+       memory above it (PCI_RAMAlloc's heap may be, on a Pi with more) can't be imported */
+    if (blk[5] != blk[2] + size - 1) {
+        vcm_why(m, "SMEM: %u bytes at &%08X aren't physically contiguous (the last at &%08X)", (unsigned)size,
+                (unsigned)blk[2], (unsigned)blk[5]);
+        return 0;
+    }
+    if (blk[2] >= VC_RAM_TOP || blk[5] >= VC_RAM_TOP) {
+        vcm_why(m, "SMEM: %u bytes at physical &%08X..&%08X: above the VideoCore's first 1 GB", (unsigned)size,
+                (unsigned)blk[2], (unsigned)blk[5]);
         return 0;
     }
     memset(b, 0, sizeof b);
@@ -761,6 +778,8 @@ uint32_t vcm_smem_import(vcm *m, const void *p, uint32_t size, const char *name)
         }
         if (m->log_messages) vcm_logf(m, "SMEM: %u bytes at &%08X imported: handle &%08X", (unsigned)size,
                                       (unsigned)blk[2], (unsigned)sm.msg[1]);
+        if (!m->smem_hi || blk[2] < m->smem_lo) m->smem_lo = blk[2];
+        if (blk[5] > m->smem_hi) m->smem_hi = blk[5];
         return sm.msg[1];
     }
     vcm_why(m, "SMEM: no reply to an import in %d cs", REPLY_CS);

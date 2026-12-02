@@ -1,5 +1,16 @@
 # Changes
 
+## devkit 0.2.30: vcdec 0.4.14, vcenc 0.1.9: nothing imported above the VideoCore's 1 GB (2026-12-02)
+
+For riscos-ffmpeg (FFmpeg/handoffs/2026-12-02-ffmpeg-reelhwaccel-direct-input-no-pictures.md): with direct input, Reel's 1080p H.264 stopped after the format change with no pictures, on three builds; vcdec 0.4.11 (direct output only) worked on the same boot.
+
+- **The input buffers are PCI_RAMAlloc memory,** and nothing checked where that is. The VideoCore reaches memory at &C0000000 + the physical address, so only the first 1 GB. The output pools were always taken below 1 GB, but the PCI heap wasn't checked. In a large program like Reel, on a Pi with more memory, it may be higher. Bulk transfers go through VCHIQ, so they didn't depend on it.
+- **`vcm_smem_import` now checks** the first and last byte's physical addresses. It refuses memory that isn't contiguous or reaches above 1 GB, and says so ("…above the VideoCore's first 1 GB"). vcdec then sends the stream by bulk transfer, as for any refused import, and vcenc does the same for its pictures.
+- **A barrier (DSB) before each buffer is handed over by handle.** PCI memory is bufferable, and the PRM says writes must be complete before another bus master reads it.
+- **Logged at open:** "Imported for the VideoCore: physical &…..&…", from vcdec and vcenc, so a report shows where the buffers were.
+- **Tests:** the fake's PCI_RAMAlloc can give memory above 1 GB from the n'th call (and returns the physical address in R1, as the PRM says). The 3rd input buffer above 1 GB means no direct input, and the decode is right by bulk. The range is logged. Mutants caught. (The contiguity check has no fake case: PCI memory is contiguous by definition.)
+- No patch changes. 0001–0003 are as in 0.2.29.
+
 ## devkit 0.2.29: vcdec 0.4.13, vcenc 0.1.8: the SMEM service watched (2026-12-02)
 
 For ReelEdit (ReelEdit/handoffs/2026-12-02-reeledit-reelhwaccel-zero-copy-still-stalls.md): with zero copy, the decoder and encoder in one export went quiet together, and a new program stopped sooner.
