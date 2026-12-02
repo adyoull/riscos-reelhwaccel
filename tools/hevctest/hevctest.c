@@ -13,6 +13,7 @@
  *      -f frames output frames to use (default 17: the largest DPB, 16, + 1)
  *      -S        (0.1.17, Linux's rpivid) one slice a request, as before
  *                hevcdec 0.1.17, not a picture's slices in one
+ *      -C        (0.1.20) output frames not cleared when made (no_clear_frames)
  *      -T        (0.1.18) each picture checked on another thread (a
  *                pthread: one of MWC's worker cores if UnixLib gives it
  *                one), with hevcdec_frame_prepare and the _only
@@ -585,7 +586,7 @@ int probe_main(int argc, char **argv)
     int verbose = 0, keep_going = 0, timing = 0, count = 0, nframes = 17, r, i, wrong = 0, done = 0, fatal = 0;
     int flat = 0;                          /* -s: flat scaling lists given where the stream has none */
     int overran = 0;                       /* the block wrote past a buffer's end */
-    int uncached = 0;                      /* -u: output frames not cacheable (as before 0.1.4) */
+    int uncached = 0, no_clear = 0;                      /* -u: output frames not cacheable (as before 0.1.4) */
     int by_slice = 0;                      /* (0.1.17) -S: one slice a request (Linux's rpivid) */
     int threaded = 0;                      /* (0.1.18) -T: each picture checked on another thread */
     uint32_t t_frames;
@@ -630,6 +631,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(argv[i], "-f") && i + 1 < argc) nframes = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-s")) flat = 1;
         else if (!strcmp(argv[i], "-u")) uncached = 1;
+        else if (!strcmp(argv[i], "-C")) no_clear = 1;
         else if (!strcmp(argv[i], "-S")) by_slice = 1;
         else if (!strcmp(argv[i], "-T")) threaded = 1;
         else if (!strcmp(argv[i], "-q")) quick = 1;
@@ -689,6 +691,7 @@ int probe_main(int argc, char **argv)
     }
     c.bit_depth = force_depth ? force_depth : (int)pics[0].depth;
     if (uncached) c.cached_frames = 0;
+    if (no_clear) c.no_clear_frames = 1;
     if (by_slice) c.slice_by_slice = 1;
     c.pipelined = pipelined;
     if (verbose) c.log = log_line;
@@ -714,7 +717,7 @@ int probe_main(int argc, char **argv)
     }
     t_frames = now_cs() - t_frames;
     hevcdec_get_stats(d, &st);                 /* (0.1.19) where their pages came from, and how long it took */
-    say("hevcdec: %d frames made in %u cs", nframes, (unsigned)t_frames);
+    say("hevcdec: %d frames made in %u cs%s", nframes, (unsigned)t_frames, no_clear ? " (not cleared: -C)" : "");
     if (st.backend == HEVCDEC_BACKEND_BLOCK)
         say("; the buffers so far at physical &%08X-&%08X", (unsigned)st.phys_low, (unsigned)st.phys_high);
     say("\n");

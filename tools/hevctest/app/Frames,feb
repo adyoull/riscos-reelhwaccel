@@ -1,6 +1,7 @@
 | Frames: (0.1.19) how long the block's frames take to make (claiming
 | their pages), and where they are: 4K, 4K 10-bit and 1080p, timed decodes.
-| Reports to ResultF.
+| (0.1.20) Then 4K and 4K 10-bit again with -C, frames not cleared when
+| made. Reports to ResultF.
 | (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
 RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
 RMEnsure SharedUnixLibrary 1.16 Error This needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
@@ -11,3 +12,5 @@ Remove <Obey$Dir>.ResultF
 Run <Obey$Dir>.hevctest -t -f 10 -o <Obey$Dir>.ResultF <Obey$Dir>.clips.uhd.trace
 Run <Obey$Dir>.hevctest -t -f 10 -o <Obey$Dir>.ResultF <Obey$Dir>.clips.uhd10.trace
 Run <Obey$Dir>.hevctest -t -o <Obey$Dir>.ResultF <Obey$Dir>.clips.hd.trace
+Run <Obey$Dir>.hevctest -t -f 10 -C -o <Obey$Dir>.ResultF <Obey$Dir>.clips.uhd.trace
+Run <Obey$Dir>.hevctest -t -f 10 -C -o <Obey$Dir>.ResultF <Obey$Dir>.clips.uhd10.trace

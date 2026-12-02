@@ -139,6 +139,12 @@ for n in small uhd10; do
   cmp -s "$O/pre12.yuv" "$C/$n.yuv" || { echo "FAIL: -prealloc_frames 12 $n: not FFmpeg's pictures"; bad=1; }
   clean "$O/pre12.err" || { echo "FAIL: the fake after -prealloc_frames 12 $n:"; cat "$O/pre12.err"; bad=1; }
   grep -q "12 frames made at open, in [0-9]* ms" "$O/pre12.err" || { echo "FAIL: -prealloc_frames 12 $n: not said"; bad=1; }
+  # (devkit 0.2.32) frames not cleared when made: the same pictures
+  HEVC_FAKE_P2=4 "$Q" "$FF" -nostdin -loglevel verbose -c:v hevc_hwdec -prealloc_frames 12 -clear_frames 0 -i "$C/$n.mp4" -f rawvideo \
+    -pix_fmt $pf -y "$O/nc.yuv" 2> "$O/nc.err" || { echo "FAIL: -clear_frames 0 $n:"; cat "$O/nc.err"; bad=1; }
+  cmp -s "$O/nc.yuv" "$C/$n.yuv" || { echo "FAIL: -clear_frames 0 $n: not FFmpeg's pictures"; bad=1; }
+  clean "$O/nc.err" || { echo "FAIL: the fake after -clear_frames 0 $n:"; cat "$O/nc.err"; bad=1; }
+  grep -q "not cleared when made" "$O/nc.err" || { echo "FAIL: -clear_frames 0 $n: not said"; bad=1; }
   p0=$(sed -n 's/.* \([0-9]*\) allocations, peak .*/\1/p' "$O/pre0.err")
   p12=$(sed -n 's/.* \([0-9]*\) allocations, peak .*/\1/p' "$O/pre12.err")
   # (the frames needed were among the 12: the same allocations as without, or more if 12 is more than needed,

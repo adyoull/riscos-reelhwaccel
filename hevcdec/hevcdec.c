@@ -121,14 +121,14 @@ static void *dma_get(hevcdec *d, size_t size, uint64_t *bus, const char *what, i
     for (k = 0; k < MAX_GUARDED && d->guarded[k].p; k++) {}
     if (k == MAX_GUARDED) return NULL;
     size = (size + 63) & ~(size_t)63;
-    if (!(p = hevcdec_hw_alloc(d->hw, size + GUARD, bus, cached))) {
+    if (!(p = hevcdec_hw_alloc(d->hw, size + GUARD, bus, cached))) {   /* (0.1.20: cached may carry HEVCDEC_HW_NO_CLEAR) */
         logf_(d, "No contiguous memory for %s (%u bytes): %s", what, (unsigned)size, hevcdec_hw_why(d->hw));
         return NULL;
     }
     memset((uint8_t *)p + size, GUARD_BYTE, GUARD);
-    if (cached) hevcdec_hw_cache_clean_inv(d->hw, (uint8_t *)p + size, GUARD);   /* (out to memory) */
+    if (cached & HEVCDEC_HW_CACHED) hevcdec_hw_cache_clean_inv(d->hw, (uint8_t *)p + size, GUARD);   /* (out to memory) */
     d->guarded[k].p = p; d->guarded[k].size = size; d->guarded[k].what = what; d->guarded[k].reported = 0;
-    d->guarded[k].cached = cached;
+    d->guarded[k].cached = cached & HEVCDEC_HW_CACHED;
     return p;
 }
 
@@ -313,9 +313,10 @@ int hevcdec_open(hevcdec **out, const hevcdec_config *c)
     }
     d->started = 1;
     d->cached_frames = c->cached_frames && hevcdec_hw_can_cache(d->hw);
-    logf_(d, "hevcdec %s: frames %ux%u (%s, 128-byte columns of %u lines), %u bytes each, %s", HEVCDEC_VERSION,
+    logf_(d, "hevcdec %s: frames %ux%u (%s, 128-byte columns of %u lines), %u bytes each, %s%s", HEVCDEC_VERSION,
           f->width, f->height, c->bit_depth == 10 ? "10-bit NV12, 3 samples a word" : "NV12", f->plane_fmt[0].bytesperline, f->plane_fmt[0].sizeimage,
-          d->cached_frames ? "cacheable" : c->cached_frames ? "not cacheable (no cache maintenance)" : "not cacheable");
+          d->cached_frames ? "cacheable" : c->cached_frames ? "not cacheable (no cache maintenance)" : "not cacheable",
+          c->no_clear_frames ? ", not cleared when made" : "");
     *out = d;
     return HEVCDEC_OK;
 }
@@ -339,7 +340,8 @@ hevcdec_frame *hevcdec_frame_new(hevcdec *d)
         d->frames[i] = fr;
         return fr;
     }
-    if (!(fr->vb.vaddr = dma_get(d, fr->vb.planes[0].length, &fr->vb.addr, "an output frame", fr->cached))) {
+    if (!(fr->vb.vaddr = dma_get(d, fr->vb.planes[0].length, &fr->vb.addr, "an output frame",
+                                 (fr->cached ? HEVCDEC_HW_CACHED : 0) | (d->cfg.no_clear_frames ? HEVCDEC_HW_NO_CLEAR : 0)))) {
         free(fr);
         fail(d, "No contiguous memory for a %u byte frame", (unsigned)d->ctx.dst_fmt.plane_fmt[0].sizeimage);
         return NULL;

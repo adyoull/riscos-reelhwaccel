@@ -1,5 +1,20 @@
 # Changes
 
+## devkit 0.2.32: hevcdec 0.1.20, HEVCTest 0.1.20: frames without the clear, and what making them costs (2026-12-02)
+
+For riscos-ffmpeg (FFmpeg/handoffs/2026-12-02-ffmpeg-reelhwaccel-hw-alloc-memset-holds-core0.md): MWC 0.13's sampler put Reel's 1 s+ hold at a 4K open in the `memset` after each frame's pages are claimed.
+
+- **`hevcdec_config.no_clear_frames`** (appended; 0 by default, so a frame is cleared as before). The block writes every sample of a picture it decodes, so only a failed picture would show the memory's old contents. Other buffers are still cleared. Cacheable frames are still cleaned and invalidated once, so no stale lines lie over them.
+- **hevc_hwdec `clear_frames`** (bool, default 1). With 0, hevcdec is opened that way and the open line says "frames not cleared when made". Patch 0002 regenerated.
+- **HEVCTest `-C`.** The Frames Obey times 4K and 4K 10-bit both ways.
+- **On the owner's Pi 4** (native, 10 frames each), clearing isn't where the time goes:
+  - 4K: 230 cs cleared, 210 cs not;
+  - 4K 10-bit: 286 cs cleared, 278 cs not;
+  - not cacheable (`-u`), 4K: 214 cs cleared, 285 cs not (noise).
+  - Pictures were exact with `-C` (4K 10-bit, and 1080p pipelined).
+  - So making a frame is about 0.2–0.3 s at 4K, almost all of it claiming its pages in the kernel (SVC mode). The clear is a few ms.
+- **Tests:** the fake fills uncleared memory with &A5, as memory another program left. Every picture stays exact with `-C`, pipelined too, and in FFmpeg with `-clear_frames 0`. Nothing is left uncleared without it. Both mutants are caught.
+
 ## devkit 0.2.31: vcdec 0.4.15: the cause of Reel's "no pictures" (2026-12-02)
 
 riscos-ffmpeg bisected it (FFmpeg/handoffs/2026-12-02-ffmpeg-reelhwaccel-direct-input-no-pictures.md, update 21:58): Reel's 1080p H.264 got the format change and then no pictures with every vcdec from 0.4.12, with direct input on or off; 0.4.11 worked.

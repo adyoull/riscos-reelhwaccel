@@ -31,6 +31,8 @@ void hevcdec_hw_ictrl_write(void *hw, uint32_t value);
    write), or with cached set (only if hevcdec_hw_can_cache) cacheable:
    then what the program writes must be cleaned out to memory, and what
    the block writes invalidated, with hevcdec_hw_cache_clean_inv. */
+#define HEVCDEC_HW_CACHED   1   /* (0.1.20: cached is these bits) */
+#define HEVCDEC_HW_NO_CLEAR 2   /* (0.1.20) not cleared: what the memory held stays */
 void *hevcdec_hw_alloc(void *hw, size_t size, uint64_t *bus, int cached);
 void hevcdec_hw_free(void *hw, void *p);
 /* why the last hevcdec_hw_alloc gave NULL */

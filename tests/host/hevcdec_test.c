@@ -497,6 +497,20 @@ static void trace_tests(const char *trace, const char *rawname, const char *size
     CHECK(ret == 0 && strstr(o, "Result: OK - every picture exactly") && strstr(o, "output frames not cacheable (-u)") &&
           fake_hevc.cached_allocs == 0, "hevctest -u (%d, %d cached):\n%s", ret, fake_hevc.cached_allocs, o);
     cleaned("-u");
+    fake_hevc_reset();                          /* (0.1.20) frames not cleared: memory as another program left it */
+    o = run_app(&ret, trace, "-C");
+    CHECK(ret == 0 && strstr(o, "Result: OK - every picture exactly") && strstr(o, "(not cleared: -C)") &&
+          fake_hevc.not_cleared > 0, "hevctest -C (%d, %d not cleared):\n%s", ret, fake_hevc.not_cleared, o);
+    cleaned("-C");
+    fake_hevc_reset();
+    o = run_app(&ret, trace, "-C -p");
+    CHECK(ret == 0 && strstr(o, "Result: OK - every picture exactly") && fake_hevc.not_cleared > 0,
+          "hevctest -C -p (%d, %d not cleared):\n%s", ret, fake_hevc.not_cleared, o);
+    cleaned("-C -p");
+    fake_hevc_reset();
+    o = run_app(&ret, trace, "");
+    CHECK(fake_hevc.not_cleared == 0, "hevctest: %d allocations not cleared without -C", fake_hevc.not_cleared);
+    cleaned("cleared");
     fake_hevc_reset();
     fake_hevc.no_cache = 1;
     o = run_app(&ret, trace, "");

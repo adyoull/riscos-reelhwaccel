@@ -1,4 +1,4 @@
-From f0163cc5696a3c054d1373dd1a53ed6b3c066e92 Mon Sep 17 00:00:00 2001
+From 28f7083fe89559a0ed307426c440e24dd89c1bc4 Mon Sep 17 00:00:00 2001
 From: Andrew Youll <andrewyoull86@gmail.com>
 Date: Sat, 3 Oct 2026 08:43:26 +0100
 Subject: [PATCH] avcodec: hevc_hwdec, HEVC on the Raspberry Pi 4's HEVC block
@@ -14,12 +14,12 @@ given out as YUV420P frames (YUV420P10 for 10-bit streams).
  configure               |    8 +
  libavcodec/Makefile     |    1 +
  libavcodec/allcodecs.c  |    1 +
- libavcodec/hevc_hwdec.c | 1036 +++++++++++++++++++++++++++++++++++++++
+ libavcodec/hevc_hwdec.c | 1041 +++++++++++++++++++++++++++++++++++++++
  libavcodec/hevcdec.c    |   10 +
  libavcodec/hwaccels.h   |    1 +
  libavutil/pixdesc.c     |    4 +
  libavutil/pixfmt.h      |    6 +
- 8 files changed, 1067 insertions(+)
+ 8 files changed, 1072 insertions(+)
  create mode 100644 libavcodec/hevc_hwdec.c
 
 diff --git a/configure b/configure
@@ -95,10 +95,10 @@ index 5014510..8c7dd31 100644
  extern const FFCodec ff_hevc_v4l2m2m_decoder;
 diff --git a/libavcodec/hevc_hwdec.c b/libavcodec/hevc_hwdec.c
 new file mode 100644
-index 0000000..7a8f986
+index 0000000..602bfec
 --- /dev/null
 +++ b/libavcodec/hevc_hwdec.c
-@@ -0,0 +1,1036 @@
+@@ -0,0 +1,1041 @@
 +/*
 + * hevc_hwdec: HEVC decoded by the Raspberry Pi 4's HEVC block on RISC OS
 + * (hevcdec, from riscos-reelhwaccel), as two parts:
@@ -234,6 +234,7 @@ index 0000000..7a8f986
 +    int output_hw;              /* frames given out unconverted (AV_PIX_FMT_HEVCDEC): the caller converts them */
 +    int spare_frames;           /* hevcdec frames kept free for reuse (32: all, as before 0.2.15) */
 +    int prealloc_frames;        /* (devkit 0.2.28) frames made as hevcdec opens, not as pictures need them */
++    int clear_frames;           /* (devkit 0.2.32) 0: the block's frames not cleared when made (quicker at 4K) */
 +    unsigned dropped;
 +    int64_t skipped;            /* non-reference pictures not given to the block (skip_frame >= AVDISCARD_NONREF) */
 +} HWDecContext;
@@ -287,6 +288,7 @@ index 0000000..7a8f986
 +    c.bit_depth = depth;
 +    c.pipelined = w->pipelined;
 +    c.cached_frames = w->cached_frames;
++    c.no_clear_frames = !w->clear_frames;
 +    c.log = hevcdec_log;
 +    c.log_handle = w->sh;
 +    if ((r = hevcdec_open(&w->sh->d, &c)) != HEVCDEC_OK) {
@@ -297,8 +299,8 @@ index 0000000..7a8f986
 +    w->d_w = width;
 +    w->d_h = height;
 +    w->d_depth = depth;
-+    av_log(w->avctx, AV_LOG_VERBOSE, "hevcdec %s open, frames %dx%d %d-bit%s\n", HEVCDEC_VERSION, width, height, depth,
-+           w->pipelined ? ", pipelined" : "");
++    av_log(w->avctx, AV_LOG_VERBOSE, "hevcdec %s open, frames %dx%d %d-bit%s%s\n", HEVCDEC_VERSION, width, height, depth,
++           w->pipelined ? ", pipelined" : "", w->clear_frames ? "" : ", frames not cleared when made");
 +    if (w->prealloc_frames > 0) {            /* (devkit 0.2.28) the frames made now: each claims its pages (about
 +                                                0.2 s at 4K), so not in the first pictures' time */
 +        int64_t t0 = av_gettime_relative();
@@ -1096,6 +1098,9 @@ index 0000000..7a8f986
 +      "need them; kept, as spare_frames", OFFSET(prealloc_frames), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 32, VD },
 +    { "pipelined", "give pictures to the block without waiting for each", OFFSET(pipelined), AV_OPT_TYPE_BOOL,
 +      { .i64 = 1 }, 0, 1, VD },
++    { "clear_frames", "the block's frames cleared when made; 0 is quicker at 4K (the block writes every sample of "
++      "a picture it decodes: only a failed one would show the memory's old contents)", OFFSET(clear_frames),
++      AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
 +    { "cached_frames", "the block's frames cacheable (much quicker to convert)", OFFSET(cached_frames),
 +      AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
 +    { "output_8bit", "10-bit streams given out as 8-bit YUV420P (each sample's top 8 bits)", OFFSET(output_8bit),

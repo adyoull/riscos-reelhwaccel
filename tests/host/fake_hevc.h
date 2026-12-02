@@ -20,6 +20,7 @@ typedef struct {
     int no_cache;                     /* no cache maintenance: frames must be uncached */
     int p1_fail;                      /* this phase 1 (counting from 1) fails: CFSTATUS short, no status */
     int cached_allocs, cache_ops, evictions;
+    int not_cleared;                   /* (hevcdec 0.1.20) allocations asked for without the clear (filled with &A5 here) */
     int cache_ops_mva;                 /* (0.1.18) of those, by address for every core (hevcdec_frame_prepare) */
     int frees;                       /* buffers freed (hevcdec_hw_free) */
     unsigned long long live_bytes, peak_bytes;   /* the block's memory now, and at most (logical address space) */

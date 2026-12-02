@@ -221,6 +221,8 @@ void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
     hevcdec_hw *hw = h;
     _kernel_swi_regs r;
     uint32_t pages = (uint32_t)((size + 4095) >> 12), first, *l, phys[2];
+    int clear = !(cached & HEVCDEC_HW_NO_CLEAR);
+    cached &= HEVCDEC_HW_CACHED;
     pool_t *p = NULL;
     const char *no;
     contig_app_page app = contig_read_app_page(swi);
@@ -272,8 +274,12 @@ void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
         r.r[0] = 24; r.r[1] = (int)(uintptr_t)p->base; r.r[2] = (int)((uintptr_t)p->base + (pages << 12));
         if (swi(OS_Memory, &r) || !(r.r[1] & 1)) { pool_free(hw, p); return NULL; }
     }
-    memset(p->base, 0, (size_t)pages << 12);
-    if (cached) hevcdec_hw_cache_clean_inv(hw, p->base, (size_t)pages << 12);   /* (the zeros out to memory) */
+    if (clear) {
+        memset(p->base, 0, (size_t)pages << 12);
+        if (cached) hevcdec_hw_cache_clean_inv(hw, p->base, (size_t)pages << 12);   /* (the zeros out to memory) */
+    } else if (cached) {
+        hevcdec_hw_cache_clean_inv(hw, p->base, (size_t)pages << 12);   /* (0.1.20: no stale lines over it) */
+    }
     *bus = phys[0];
     return p->base;
 }

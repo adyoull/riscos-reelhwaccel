@@ -425,22 +425,25 @@ void hevcdec_hw_ictrl_write(void *hw, uint32_t v)
 
 void *hevcdec_hw_alloc(void *hw, size_t size, uint64_t *bus, int cached)
 {
+    int fill = cached & 2 ? 0xA5 : 0;          /* (hevcdec 0.1.20: not cleared: as memory another program had) */
     (void)hw;
+    cached &= 1;
+    if (fill) fake_hevc.not_cleared++;
     if (fake_hevc.no_memory || (fake_hevc.memory_left && size > fake_hevc.memory_left)) return NULL;
     CHECK(!cached || !fake_hevc.no_cache, "cacheable memory asked for without cache maintenance");
     for (int i = 0; i < NALLOC; i++)
         if (!allocs[i].p) {
             size_t n = (size + 4095) & ~(size_t)4095;
             if (!(allocs[i].p = aligned_alloc(4096, n))) return NULL;
-            memset(allocs[i].p, 0, n);                   /* (zeroed, and for cacheable memory cleaned: as hevcdec_hw.c) */
+            memset(allocs[i].p, fill, n);                /* (zeroed, and for cacheable memory cleaned: as hevcdec_hw.c) */
             allocs[i].n = n;
             allocs[i].cached = cached;
             allocs[i].ram = allocs[i].p;
             if (cached) {
                 allocs[i].ram = aligned_alloc(4096, n);
                 allocs[i].synced = malloc(n);
-                memset(allocs[i].ram, 0, n);
-                memset(allocs[i].synced, 0, n);
+                memset(allocs[i].ram, fill, n);
+                memset(allocs[i].synced, fill, n);
                 fake_hevc.cached_allocs++;
             }
             if (fake_hevc.memory_left) fake_hevc.memory_left -= size;

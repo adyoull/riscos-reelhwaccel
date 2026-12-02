@@ -133,6 +133,7 @@ typedef struct HWDecContext {
     int output_hw;              /* frames given out unconverted (AV_PIX_FMT_HEVCDEC): the caller converts them */
     int spare_frames;           /* hevcdec frames kept free for reuse (32: all, as before 0.2.15) */
     int prealloc_frames;        /* (devkit 0.2.28) frames made as hevcdec opens, not as pictures need them */
+    int clear_frames;           /* (devkit 0.2.32) 0: the block's frames not cleared when made (quicker at 4K) */
     unsigned dropped;
     int64_t skipped;            /* non-reference pictures not given to the block (skip_frame >= AVDISCARD_NONREF) */
 } HWDecContext;
@@ -186,6 +187,7 @@ static int ensure_open(HWDecContext *w, int width, int height, int depth)
     c.bit_depth = depth;
     c.pipelined = w->pipelined;
     c.cached_frames = w->cached_frames;
+    c.no_clear_frames = !w->clear_frames;
     c.log = hevcdec_log;
     c.log_handle = w->sh;
     if ((r = hevcdec_open(&w->sh->d, &c)) != HEVCDEC_OK) {
@@ -196,8 +198,8 @@ static int ensure_open(HWDecContext *w, int width, int height, int depth)
     w->d_w = width;
     w->d_h = height;
     w->d_depth = depth;
-    av_log(w->avctx, AV_LOG_VERBOSE, "hevcdec %s open, frames %dx%d %d-bit%s\n", HEVCDEC_VERSION, width, height, depth,
-           w->pipelined ? ", pipelined" : "");
+    av_log(w->avctx, AV_LOG_VERBOSE, "hevcdec %s open, frames %dx%d %d-bit%s%s\n", HEVCDEC_VERSION, width, height, depth,
+           w->pipelined ? ", pipelined" : "", w->clear_frames ? "" : ", frames not cleared when made");
     if (w->prealloc_frames > 0) {            /* (devkit 0.2.28) the frames made now: each claims its pages (about
                                                 0.2 s at 4K), so not in the first pictures' time */
         int64_t t0 = av_gettime_relative();
@@ -995,6 +997,9 @@ static const AVOption options[] = {
       "need them; kept, as spare_frames", OFFSET(prealloc_frames), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 32, VD },
     { "pipelined", "give pictures to the block without waiting for each", OFFSET(pipelined), AV_OPT_TYPE_BOOL,
       { .i64 = 1 }, 0, 1, VD },
+    { "clear_frames", "the block's frames cleared when made; 0 is quicker at 4K (the block writes every sample of "
+      "a picture it decodes: only a failed one would show the memory's old contents)", OFFSET(clear_frames),
+      AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
     { "cached_frames", "the block's frames cacheable (much quicker to convert)", OFFSET(cached_frames),
       AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
     { "output_8bit", "10-bit streams given out as 8-bit YUV420P (each sample's top 8 bits)", OFFSET(output_8bit),
