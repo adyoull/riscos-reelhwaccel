@@ -18,6 +18,21 @@ For ReelEdit (ReelEdit/handoffs/2026-11-28-reeledit-reelhwaccel-encoder-state-li
   or finishes; none made without a stop) and with `-y`: every picture the
   encoder got is the file's, in turn; `-y` with `-d`, and a short file,
   are refused. Mutants caught.
+- **On the owner's Pi 4** (native RISC OS 5.31, gpu_mem 128, 2 Dec), 640x360,
+  24 a second, 1442 pictures at 850 kbit/s:
+  - **BBB's real pictures as fast as they go:** 15 runs (10 zero copy, 5 by
+    bulk transfer) all finished. In every one the firmware dropped picture
+    240 (an empty buffer, no packet), and 1 or 2 pictures in all.
+  - **Real pictures sent a little slower (`-W 1`):** 2 finished; the third
+    stopped at 410 sent, 408 out, `input [BB], output [VVV]`, no receives
+    queued: the state ReelEdit saw. The encoder was destroyed normally.
+  - **The pattern:** 8 of 8 finished. **Noise:** 8 of 8 finished (about
+    655 pictures dropped each). **Noise sent slower:** 2 finished, 2
+    stopped (at 1066 sent, 577 out; 421 sent, 220 out), same state.
+  - Each new program after a stop worked (18 runs in a row after the
+    first stop).
+  - During the first `-A` runs (real pictures sent slower), the Pi stopped
+    answering. The cause isn't known yet.
 - vcenc and the devkit are unchanged.
 
 ## devkit 0.2.28: hevc_hwdec `prealloc_frames` (2026-12-01)
