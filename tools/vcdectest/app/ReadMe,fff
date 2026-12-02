@@ -10,6 +10,11 @@ same picture, matched by its time (pts). The VideoCore's pictures can differ
 from FFmpeg's by 1 in a few values (rounding), so each is also compared by
 block averages: "within rounding" is fine, anything more is a fault.
 
+New in 0.3.13 (vcdec 0.4.15): -P tells the decoder to stop at a change of
+aspect or colour, as vcdec 0.4.12-0.4.14 always did. A clip whose SPS
+gives its colours then stops after its format change with no pictures
+(Reel's did). Without -P (now the default) it decodes.
+
 New in 0.3.12 (vcdec 0.4.12): vcdec now sets the decoder up as Linux's
 driver does. The decoder reads the stream straight from vcdec's buffers
 (no bulk transfer for the input either); its timestamps are kept as

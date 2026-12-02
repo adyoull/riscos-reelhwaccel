@@ -26,6 +26,8 @@
  *                buffers only after the decoder's first format change
  *      -D        (0.3.5) no direct output (VCDEC_NO_DIRECT): every picture by
  *                bulk transfer, as before vcdec 0.4.5 (and the stream too)
+ *      -P        (0.3.13) the decoder told to stop at a change of aspect or
+ *                colour (VCDEC_STOP_ON_PAR, as vcdec 0.4.12-0.4.14 always did)
  *      -I        (0.3.12) no direct input (VCDEC_NO_DIRECT_IN): the stream by
  *                bulk transfer, as before vcdec 0.4.12
  *      -g        open even if gpu_mem looks too small
@@ -827,7 +829,7 @@ int probe_main(int argc, char **argv)
     const char *stream_name = NULL, *crc_name = NULL, *sig_name = NULL, *x_out = NULL;
     uint8_t *stream = NULL;
     uint32_t file_len = 0, t_start, t_end = 0, recv_cs = 0, send_cs = 0, last_picture, ticks = 0, again_in = 0;
-    int no_direct_in = 0;
+    int no_direct_in = 0, stop_on_par = 0;
     int verbose = 0, sync = 0, no_direct = 0, early_out = 0, wait_efch = 0, reverse_n = 0, gpu_any = 0, seek_after = 0, seek_end = 0, seek_s = -1, seeked = 0;
     int multi_n = 0, exit_after = 0, out_buffers = 0, bench = 0, zero = 0, hold_n = 1, read_all = 0, nholds = 0, unholdable = 0;
     vcdec_hold *holds[16];
@@ -854,6 +856,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(argv[i], "-S")) sync = 1;
         else if (!strcmp(argv[i], "-D")) no_direct = 1;
         else if (!strcmp(argv[i], "-I")) no_direct_in = 1;
+        else if (!strcmp(argv[i], "-P")) stop_on_par = 1;
         else if (!strcmp(argv[i], "-G")) early_out = 1;
         else if (!strcmp(argv[i], "-W")) wait_efch = 1;
         else if (!strcmp(argv[i], "-L") && i + 1 < argc) reverse_n = atoi(argv[++i]);
@@ -934,7 +937,7 @@ int probe_main(int argc, char **argv)
     cfg.width = (int)mp4_w;
     cfg.height = (int)mp4_h;
     cfg.flags = (sync ? VCDEC_SYNC_RECEIVE : 0) | (gpu_any ? VCDEC_NO_GPU_MEM_CHECK : 0) | (verbose ? VCDEC_LOG_MESSAGES : 0) |
-                (no_direct ? VCDEC_NO_DIRECT : 0) | (no_direct_in ? VCDEC_NO_DIRECT_IN : 0) | (early_out ? VCDEC_OUT_EARLY : 0) |
+                (no_direct ? VCDEC_NO_DIRECT : 0) | (no_direct_in ? VCDEC_NO_DIRECT_IN : 0) | (stop_on_par ? VCDEC_STOP_ON_PAR : 0) | (early_out ? VCDEC_OUT_EARLY : 0) |
                 (wait_efch ? VCDEC_OUT_AFTER_EFCH : 0) | way | memory;
     cfg.out_buffers = out_buffers;
     if (zero) say("Zero-copy: pictures held in vcdec's buffers (up to %d at a time)%s\n", hold_n,

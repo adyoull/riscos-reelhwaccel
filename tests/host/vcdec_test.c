@@ -405,25 +405,28 @@ static void direct_in_case(const char *what, int *knob, int value, unsigned flag
 
 static void direct_tests(void)
 {
-    direct_in_case("direct input", NULL, 0, 0, 1, 1, 1, "Direct input: the decoder reads the stream straight from vcdec's buffers");
-    direct_in_case("input zero copy refused", &zc_in_refuse, 1, 0, 0, 1, 1,
+    direct_in_case("direct input", NULL, 0, 0, 1, 1, 0, "Direct input: the decoder reads the stream straight from vcdec's buffers");
+    direct_in_case("input zero copy refused", &zc_in_refuse, 1, 0, 0, 1, 0,
                    "No direct input (Zero copy on the input: ");
-    direct_in_case("the 5th input import refused", &smem_refuse_nth, 5, 0, 0, 1, 1, "No direct input (SMEM: the import of 65536 bytes");
-    direct_in_case("VCDEC_NO_DIRECT_IN", NULL, 0, VCDEC_NO_DIRECT_IN, 0, 1, 1, "Direct output: ");
+    direct_in_case("the 5th input import refused", &smem_refuse_nth, 5, 0, 0, 1, 0, "No direct input (SMEM: the import of 65536 bytes");
+    direct_in_case("VCDEC_NO_DIRECT_IN", NULL, 0, VCDEC_NO_DIRECT_IN, 0, 1, 0, "Direct output: ");
     /* (0.4.14) PCI memory above the VideoCore's first 1 GB: not imported, the stream by bulk */
-    direct_in_case("the 3rd input buffer above 1 GB", &pci_high, 3, 0, 0, 1, 1,
+    direct_in_case("the 3rd input buffer above 1 GB", &pci_high, 3, 0, 0, 1, 0,
                    "No direct input (SMEM: 65536 bytes at physical &48300000..&4830FFFF: above the VideoCore's first 1 GB)");
-    direct_in_case("direct input, the range said", NULL, 0, 0, 1, 1, 1, "Imported for the VideoCore: physical &2");
-    direct_in_case("VCDEC_NO_DIRECT (none imported)", NULL, 0, VCDEC_NO_DIRECT, 0, 1, 1, NULL);
-    direct_in_case("output zero copy refused (the input's kept)", &zc_refuse, 1, 0, 1, 1, 1, "No direct output (Zero copy on the output: ");
+    direct_in_case("direct input, the range said", NULL, 0, 0, 1, 1, 0, "Imported for the VideoCore: physical &2");
+    direct_in_case("VCDEC_NO_DIRECT (none imported)", NULL, 0, VCDEC_NO_DIRECT, 0, 1, 0, NULL);
+    direct_in_case("output zero copy refused (the input's kept)", &zc_refuse, 1, 0, 1, 1, 0, "No direct output (Zero copy on the output: ");
     out_buffers = 8;                          /* (bulk transfers after all: 4 at most) */
-    direct_in_case("8 output buffers, output zero copy refused", &zc_refuse, 1, 0, 1, 1, 1, "No direct output (Zero copy on the output: ");
+    direct_in_case("8 output buffers, output zero copy refused", &zc_refuse, 1, 0, 1, 1, 0, "No direct output (Zero copy on the output: ");
     CHECK(nout_max == 4, "8 output buffers, output zero copy refused: the decoder had up to %d (4 by bulk)", nout_max);
-    direct_in_case("8 output buffers", NULL, 0, 0, 1, 1, 1, NULL);
+    direct_in_case("8 output buffers", NULL, 0, 0, 1, 1, 0, NULL);
     CHECK(nout_max == 8, "8 output buffers, direct: the decoder had up to %d", nout_max);
     out_buffers = 0;
-    direct_in_case("validate timestamps unknown (an older firmware)", &vt_refuse, 1, 0, 1, 0, 1, "Timestamps not made to increase: ");
-    direct_in_case("stop on aspect/colour unknown (an older firmware)", &par_refuse, 1, 0, 1, 1, 0,
+    direct_in_case("validate timestamps unknown (an older firmware)", &vt_refuse, 1, 0, 1, 0, 0, "Timestamps not made to increase: ");
+    /* (0.4.15) the stop on aspect/colour only when asked for (it stopped Reel's BT.709 stream on the Pi) */
+    direct_in_case("a stream giving its colours (BT.709), as Reel's", &colour_tagged, 1, 0, 1, 1, 0, NULL);
+    direct_in_case("VCDEC_STOP_ON_PAR", NULL, 0, VCDEC_STOP_ON_PAR, 1, 1, 1, NULL);
+    direct_in_case("VCDEC_STOP_ON_PAR, unknown (an older firmware)", &par_refuse, 1, VCDEC_STOP_ON_PAR, 1, 1, 0,
                    "A format change on aspect or colour: ");
     direct_case("direct output", NULL, 0, 12, "Direct output: the decoder writes its pictures straight into vcdec's buffers");
     direct_case("no SMEM service", &smem_present, 0, 0, "No direct output (VCHIQ_ServiceOpen \"SMEM\": fake error)");
@@ -542,7 +545,7 @@ static void whole1(unsigned flags, int late, int skew, int extra, const char *wh
           "%s: %u pictures direct, %d imports", what, s.direct, smem_imports);
     CHECK(s.direct_in == (unsigned)direct && zc_in_reads == (direct ? 13 : 0) && bulks_tx == (direct ? 0 : 13),
           "%s: direct input %u, %d read from memory, %d transmits", what, s.direct_in, zc_in_reads, bulks_tx);
-    CHECK(vt_off && par_stop, "%s: timestamps validated %d, a stop on aspect/colour %d", what, !vt_off, par_stop);
+    CHECK(vt_off && !par_stop, "%s: timestamps validated %d, a stop on aspect/colour %d (0.4.15: not asked)", what, !vt_off, par_stop);
     whole_nout[direct] = nout_max;
     CHECK(vcdec_receive(d, NULL, planes, strides) == VCDEC_EOF, "%s: EOF again", what);
     close70(d, what);

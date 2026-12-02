@@ -1,5 +1,22 @@
 # Changes
 
+## devkit 0.2.31: vcdec 0.4.15: the cause of Reel's "no pictures" (2026-12-02)
+
+riscos-ffmpeg bisected it (FFmpeg/handoffs/2026-12-02-ffmpeg-reelhwaccel-direct-input-no-pictures.md, update 21:58): Reel's 1080p H.264 got the format change and then no pictures with every vcdec from 0.4.12, with direct input on or off; 0.4.11 worked.
+
+- **The cause: STOP_ON_PAR_COLOUR_CHANGE,** which vcdec 0.4.12 set on the control port, as Linux's driver does.
+  - With it, the decoder stops at a format change that carries aspect or colour information, and waits for the output port to be taken down and set up again. Linux's driver does that on its source-change event. vcdec doesn't when the size fits.
+  - Reel's clip gives its colours in the SPS (BT.709); our test clips don't, so VCDecTest never saw it.
+- **On the owner's Pi 4** (VCDecTest 0.3.13, Reel's clip h264_1080p30):
+  - default (0.4.15, not set): 300 of 300 pictures, every one within rounding of FFmpeg's, with direct input and output;
+  - `-I` (no direct input): the same;
+  - **`-P` (set, as 0.4.12–0.4.14): the format change, then nothing: 92 access units sent, 0 pictures.** That's Reel's log exactly.
+  - Direct input was not the cause. The imports were at physical &02847000..&0525EFFF, well below 1 GB.
+- **vcdec 0.4.15** no longer sets it. `VCDEC_STOP_ON_PAR` (8192) sets it, for tests. VALIDATE_TIMESTAMPS 0 stays: 300 pictures with it on that clip.
+- **VCDecTest 0.3.13:** `-P`.
+- **Fake:** `colour_tagged`. With the stop set, it gives nothing after the first format change until the output port is enabled again, as the Pi. Tests: a colour-tagged stream decodes by default; `VCDEC_STOP_ON_PAR` sets it; refused, it's done without. The mutant "always set" is caught.
+- 0.2.30's 1 GB guard stays (it's right, but it wasn't this).
+
 ## devkit 0.2.30: vcdec 0.4.14, vcenc 0.1.9: nothing imported above the VideoCore's 1 GB (2026-12-02)
 
 For riscos-ffmpeg (FFmpeg/handoffs/2026-12-02-ffmpeg-reelhwaccel-direct-input-no-pictures.md): with direct input, Reel's 1080p H.264 stopped after the format change with no pictures, on three builds; vcdec 0.4.11 (direct output only) worked on the same boot.

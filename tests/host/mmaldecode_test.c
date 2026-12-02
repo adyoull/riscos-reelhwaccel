@@ -101,6 +101,8 @@ static int zc_out, zc_refuse, bb_zc;
    STOP_ON_PAR_COLOUR_CHANGE set 1 (vt_refuse, par_refuse: an older firmware
    that doesn't know them, ENOSYS) */
 static int zc_in, zc_in_refuse, zc_in_reads, vt_off, vt_refuse, par_stop, par_refuse, params_other;
+static int colour_tagged;                    /* (vcdec 0.4.15) the stream's SPS gives its colours (BT.709): with par_stop,
+                                                as the Pi 4, nothing after the first format change until the port is set up again */
 static void zc_read(uint32_t handle, void *dst, uint32_t n);
 static int zc_bulk_every;                    /* (vcdec 0.4.5) every n'th picture by bulk all the same */
 static int zc_this;                          /* the picture being sent comes zero copy */
@@ -341,6 +343,7 @@ static void produce(void)
         efch_sent = midway ? 2 : 1;
         efch_ever = 1;
         if (big_efch || midway) { awaiting_reformat = 1; return; }   /* nothing more until the port is re-enabled */
+        if (colour_tagged && par_stop && !midway) { awaiting_reformat = 1; return; }   /* (the Pi 4, Reel's clip) */
     }
     if (!nout) return;
     if (long_event == 1) {                   /* an event whose data comes by bulk transfer */
@@ -1436,7 +1439,7 @@ static void reset_fake(void)
     inst_reset();
     multi = 0; multi_room = 99; multi_full_way = 0; vc_full = 0; fake_gpu_mb = 76;
     zc_out = zc_refuse = bb_zc = zc_bulk_every = zc_this = zc_eos_early = zc_last_due = 0;
-    zc_in = zc_in_refuse = zc_in_reads = vt_off = vt_refuse = par_stop = par_refuse = params_other = 0;
+    zc_in = zc_in_refuse = zc_in_reads = vt_off = vt_refuse = par_stop = par_refuse = params_other = colour_tagged = 0;
     zc_stale_after_flush = stale_due = 0; memset(out_data, 0, sizeof out_data);
     smem_refuse_nth = smem_asked = 0; pci_high = pci_allocs = 0;
     smem_present = 1; smem_refuse_import = smem_chatty = smem_is_open = smem_imports = smem_frees = smem_dropped = 0;

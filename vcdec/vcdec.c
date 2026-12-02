@@ -468,9 +468,14 @@ static int create_component(vcdec *d)
         int r;
         if ((r = vcm_param_set(&d->m, &d->out_info, P_VALIDATE_TIMESTAMPS, 0, "Timestamps not made to increase")) < 0) return -1;
         if (r) vcm_logf(&d->m, "%s (done without)", d->m.why);
-        if ((r = vcm_param_set(&d->m, &d->ctl_info, P_STOP_ON_PAR_COLOUR_CHANGE, 1, "A format change on aspect or colour")) < 0)
-            return -1;
-        if (r) vcm_logf(&d->m, "%s (done without)", d->m.why);
+        /* (0.4.15) not by default: with it, the Pi 4's decoder stops at the first format change of a
+           stream that gives its colours and waits for the port to be set up again (Linux's driver
+           does that; vcdec doesn't) */
+        if (d->cfg.flags & VCDEC_STOP_ON_PAR) {
+            if ((r = vcm_param_set(&d->m, &d->ctl_info, P_STOP_ON_PAR_COLOUR_CHANGE, 1, "A format change on aspect or colour")) < 0)
+                return -1;
+            if (r) vcm_logf(&d->m, "%s (done without)", d->m.why);
+        }
     }
     d->in_info.format.type = ES_VIDEO;
     d->in_info.format.encoding = ENC_H264;
