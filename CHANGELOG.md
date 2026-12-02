@@ -9,9 +9,13 @@ For ReelEdit (ReelEdit/handoffs/2026-11-28-reeledit-reelhwaccel-encoder-state-li
   with `-d` (that compares against VCEncTest's own pictures). A file too
   short for one picture is refused before the encoder opens.
 - **Stall850:** ReelEdit's export (640x360, 24 a second, 1442 pictures) at
-  850 kbit/s, 20 runs: pattern, noise, and noise sent slower.
-  **StallReal FILE:** the same on real pictures, 10 runs.
-- **Tests:** VCEncTest on the fake encoder with `-y`: every picture the
+  850 kbit/s, 20 runs: pattern, noise, and noise sent slower (with `-A`).
+  **StallReal FILE:** the same on real pictures, 10 runs, 5 sent slower,
+  all with `-A`.
+- **`-A`:** after a stop, a second encoder in the same program, sent the
+  pictures again: "finished" or "STOPPED too", with its state.
+- **Tests:** VCEncTest on the fake encoder with `-A` (the second stops too,
+  or finishes; none made without a stop) and with `-y`: every picture the
   encoder got is the file's, in turn; `-y` with `-d`, and a short file,
   are refused. Mutants caught.
 - vcenc and the devkit are unchanged.

@@ -1151,6 +1151,7 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
             void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             stub = (uint32_t)(uintptr_t)p;
             R[2] = stub;
+            if (!multi) freed = 0;           /* (a new block: VCEncTest -A's second encoder after the first's went) */
             return NULL;
         }
         if (R[0] == 7) { freed++; CHECK(R[2] == stub, "freed another block"); return NULL; }

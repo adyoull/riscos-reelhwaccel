@@ -41,6 +41,9 @@
  *      -y FILE   (0.1.7) real pictures: raw planar 4:2:0 (I420) of the -s
  *                size, one after another, read as they're sent (from the
  *                start again if there are fewer than -n); not with -d
+ *      -A        (0.1.7) if the encoder stops part way, open a second one in
+ *                this same program and send it the pictures again: does a
+ *                new encoder work without a restart?
  *   (0.1.4) Nothing back from the encoder for 5 s while it holds every
  *   input picture: said, with vcenc_state, and the run stops (as FFmpeg's
  *   h264_encvchiq does).
@@ -226,6 +229,58 @@ static int decode_check(int frames, unsigned gpu_flag, double *avg_y, double *mi
     return bad ? -1 : 0;
 }
 
+/* (0.1.7) -A: after a stop, a second encoder in this same program, sent the
+   same pictures (no checks but order): how far it gets */
+static void second_encoder(vcenc_config *c, int frames, int wait_cs)
+{
+    vcenc *e = NULL;
+    vcenc_packet pk;
+    int sent = 0, got = 0, eos = 0, done = 0, r;
+    uint32_t t0, t_moved;
+    char stt[320];
+    say("\n-A: a second encoder in this program, after the stop:\n");
+    if ((r = vcenc_open(&e, c)) != VCENC_OK) { say("-A: vcenc_open: %s (%d)\n", vcenc_open_error(), r); return; }
+    t0 = t_moved = now_cs();
+    while (!done && now_cs() - t0 < 100 * 60 * 5) {
+        while (sent < frames) {
+            const uint8_t *src = cycle[sent % ncycle];
+            size_t psz = (size_t)W * H + 2 * (size_t)CW * CH;
+            if (yf) {
+                if (fseek(yf, (long)((sent % nyf) * (long)psz), SEEK_SET) || fread(ybuf, 1, psz, yf) != psz) { done = 2; break; }
+                src = ybuf;
+            }
+            const uint8_t *planes[3] = { src, src + (size_t)W * H, src + (size_t)W * H + (size_t)CW * CH };
+            int strides[3] = { W, CW, CW };
+            r = vcenc_send(e, planes, strides, (int64_t)sent * 1000, 0);
+            if (r == VCENC_AGAIN) break;
+            if (r != VCENC_OK) { say("-A: vcenc_send: %s (%d)\n", vcenc_error(e), r); done = 2; break; }
+            sent++;
+            t_moved = now_cs();
+            if (wait_cs > 0) {
+                uint32_t tw = now_cs();
+                while (now_cs() - tw < (uint32_t)wait_cs) {}
+                break;
+            }
+        }
+        if (done) break;
+        if (sent == frames && !eos && vcenc_send_eos(e) == VCENC_OK) eos = 1;
+        while ((r = vcenc_receive(e, &pk)) == VCENC_OK) {
+            if (!(pk.flags & VCENC_PKT_CONFIG)) got++;
+            t_moved = now_cs();
+        }
+        if (r == VCENC_EOF) done = 1;
+        else if (r != VCENC_AGAIN && now_cs() - t_moved < 500) { say("-A: vcenc_receive: %s (%d)\n", vcenc_error(e), r); done = 2; }
+        else if (now_cs() - t_moved >= 500) {   /* (vcenc's own "Nothing from the encoder" counts too) */
+            say("-A: no packet in 5 s, at picture %d of %d sent (%d packets out)\n", sent, frames, got);
+            say("-A: the encoder then: %s\n", vcenc_state(e, stt, sizeof stt));
+            done = 3;
+        }
+    }
+    vcenc_close(e);
+    say("-A: %s: %d pictures sent, %d packets out, in %u cs\n", done == 1 ? "the second encoder finished" :
+        done == 3 ? "the second encoder STOPPED too" : "the second encoder failed", sent, got, (unsigned)(now_cs() - t0));
+}
+
 static int parse_size(const char *s, int *w, int *h) { return sscanf(s, "%dx%d", w, h) == 2 ? 0 : -1; }
 
 int probe_main(int argc, char **argv)
@@ -237,7 +292,7 @@ int probe_main(int argc, char **argv)
     const char *report = NULL, *stream = NULL, *yname = NULL;
     int verbose = 0, check = 0, terse = 0, frames = 60, force_at = -1, r, sent = 0, eos_sent = 0, got = 0, again = 0;
     int keys = 0, configs = 0, wrong = 0, eof = 0, fatal = 0, first_config = -1, inline_bad = 0, moved;
-    int key_every = 0, wait_cs = 0, stalled = 0;
+    int key_every = 0, wait_cs = 0, stalled = 0, again2 = 0;
     size_t biggest = 0;
     uint32_t t_moved;
     FILE *sf = NULL;
@@ -277,6 +332,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-x") && n) { noise = atoi(n); i++; }
         else if (!strcmp(a, "-D")) c.flags |= VCENC_NO_DIRECT;
         else if (!strcmp(a, "-y") && n) { yname = n; i++; }
+        else if (!strcmp(a, "-A")) again2 = 1;
         else {
             printf("vcenctest %s: unknown or incomplete option %s (see the ReadMe)\n", VCENCTEST_VERSION, a);
             return 2;
@@ -432,6 +488,7 @@ int probe_main(int argc, char **argv)
     vcenc_close(e);
     t_close = now_cs() - t0;
     if (sf) fclose(sf);
+    if (stalled && again2) second_encoder(&c, frames, wait_cs);
     if (yf) { fclose(yf); yf = NULL; }
     free(ybuf); ybuf = NULL;
     if (!eof && !fatal) say("The encode didn't finish in 5 minutes\n");

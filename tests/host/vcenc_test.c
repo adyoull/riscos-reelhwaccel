@@ -567,6 +567,30 @@ int main(int argc, char **argv)
               strstr(rep, "The encoder then: 8 pictures sent") && strstr(rep, "input [BB]") &&
               strstr(rep, "Result: the encoder STOPPED part way"), "VCEncTest's reports:\n%s", rep);
     }
+    {   /* (VCEncTest 0.1.7) -A: after a stop, a second encoder in the same program; it stops too, or it finishes */
+        static const char *aa[] = { "vcenctest", "-s", "64x32", "-n", "30", "-A", "-t", "-o", "/tmp/vcenctest4.out", NULL };
+        static char rep[16384];
+        FILE *f;
+        size_t n;
+        int rr;
+        for (int one = 0; one < 2; one++) {
+            remove("/tmp/vcenctest4.out");
+            enc_reset(); e_stall_at = 6; e_stall_one = one;
+            rr = probe_main(9, (char **)aa);
+            f = fopen("/tmp/vcenctest4.out", "r");
+            n = f ? fread(rep, 1, sizeof rep - 1, f) : 0;
+            rep[n] = 0;
+            if (f) fclose(f);
+            CHECK(rr == 1 && e_created == 2 && strstr(rep, "-A: a second encoder in this program") &&
+                  strstr(rep, one ? "-A: the second encoder finished: 30 pictures sent, 30 packets out" : "-A: the second encoder STOPPED too") &&
+                  (one || strstr(rep, "-A: the encoder then: ")) && strstr(rep, "Result: the encoder STOPPED part way"),
+                  "VCEncTest -A (%s): %d, %d made:\n%s", one ? "a new one works" : "it stops too", rr, e_created, rep);
+            closed_ok(one ? "VCEncTest -A, the second finished" : "VCEncTest -A, both stopped");
+        }
+        enc_reset();
+        rr = probe_main(9, (char **)aa);
+        CHECK(rr == 0 && e_created == 1, "VCEncTest -A, no stop: %d, %d made", rr, e_created);
+    }
     {   /* (VCEncTest 0.1.7) -y: real pictures from a raw I420 file, used in turn; refused with -d or a short file */
         static const char *ya[] = { "vcenctest", "-s", "64x32", "-n", "7", "-y", "/tmp/vcenctest.yuv", "-t", "-o", "/tmp/vcenctest3.out", NULL };
         static const char *yd[] = { "vcenctest", "-s", "64x32", "-n", "7", "-y", "/tmp/vcenctest.yuv", "-d", "-t", "-o", "/tmp/vcenctest3.out", NULL };

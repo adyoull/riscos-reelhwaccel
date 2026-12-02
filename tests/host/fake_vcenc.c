@@ -74,6 +74,7 @@ static int e_broken;                         /* an enable was refused: every ena
 static int e_big_at = -1;                    /* this picture's unit: 100000 bytes (two pieces) */
 static int pts_late;                         /* a unit's pts on its last piece (else its first); KEYFRAME on the first */
 static int e_stall_at = -1;                  /* (vcenc 0.1.6) from this picture on, nothing comes back: inputs kept, no output */
+static int e_stall_one;                      /* (VCEncTest 0.1.7) that stop is the component's: a new one works (as new programs did on the Pi) */
 static int e_rx_lost;                        /* (vcenc 0.1.6) bulk receives queued but never finished (no callback) */
 static int e_zc_refuse;                      /* (vcenc 0.1.7) zero copy refused: 1 on the input, 2 on the output, 3 both */
 static int e_zc_bulk_every;                  /* (vcenc 0.1.7) with zero copy, every n'th long piece by bulk all the same */
@@ -252,6 +253,10 @@ static void e_firmware(const uint32_t *m, uint32_t len)
         uint32_t r[5] = { 0, 0xE1C, 3, 1, 1 };
         CHECK(!strcmp((const char *)&p[1], "ril.video_encode"), "create %s", (const char *)&p[1]);
         e_created++;
+        if (e_created > 1) {                 /* (VCEncTest -A: a second component in one program) */
+            if (e_stall_one) e_stall_at = -1;
+            e_quiet = e_hold_in = 0; e_frames = 0; e_nouts = e_nins_held = 0; e_npieces = 0; e_eos_in = e_eos_out = 0;
+        }
         e_broken = 0;                        /* (a new component: as the Pi, it enables again, and sends its CONFIG) */
         e_zc_in = e_zc_out = 0;
         e_config_out = 0;
@@ -479,7 +484,7 @@ static void enc_reset(void)
     if (!pmp_live && !pci_live) npci_blocks = 0;   /* (the fake's blocks above 32 would be above 1 GB) */
     for (int i = 0; i < e_npieces; i++) free(e_pieces[i].d);
     neparams = 0;
-    e_hold_in = e_quiet = 0; e_slow = e_slow_pending = 0; e_error_at = -1; e_pim = 1; e_rx_late = 0; e_refuse_id = 0; e_refuse_rc4 = 1; e_refuse_rc_running = 1; e_broken = 0; e_out_min = 65536; e_big_at = -1; pts_late = 0;
+    e_hold_in = e_quiet = 0; e_stall_one = 0; e_slow = e_slow_pending = 0; e_error_at = -1; e_pim = 1; e_rx_late = 0; e_refuse_id = 0; e_refuse_rc4 = 1; e_refuse_rc_running = 1; e_broken = 0; e_out_min = 65536; e_big_at = -1; pts_late = 0;
     e_stall_at = -1; e_rx_lost = 0;
     e_deaf = 0;
     e_zc_refuse = e_zc_bulk_every = e_zc_in = e_zc_out = e_zc_pieces = e_zc_reads = e_zc_long = e_post_zc = 0;
