@@ -1,5 +1,16 @@
 # Changes
 
+## devkit 0.2.29: vcdec 0.4.13, vcenc 0.1.8: the SMEM service watched (2026-12-02)
+
+For ReelEdit (ReelEdit/handoffs/2026-12-02-reeledit-reelhwaccel-zero-copy-still-stalls.md): with zero copy, the decoder and encoder in one export went quiet together, and a new program stopped sooner.
+
+- **The SMEM service is read all the time.** Before, its messages were only read just before vcdec or vcenc sent one of their own (imports, at open; frees, at close). A message the VideoCore sent on its own between those sat unread for the whole export. Now every MMAL dequeue that finds nothing also reads the SMEM service.
+- **What it finds is counted.** Messages the VideoCore sent unasked (vc-sm-cma marks them with the transaction's top bit) and replies nobody waited for: `smem_unasked` and `smem_stale` in `vcdec_stats` and `vcenc_stats` (appended; the program's totals). The first four are logged with their first words.
+- **The encoder's state line** ends with "SMEM: N messages from the VideoCore unasked (the last &... &... &...), M replies late", or "SMEM: nothing unasked", when zero copy is on.
+- Patch 0003: the state line's buffer is 512 bytes. 0001 and 0002 are unchanged.
+- **VCEncTest 0.1.8:** the same, in its reports.
+- **Tests:** the fake's SMEM service sends a message of its own during an encoder stop (counted, in the state line, logged); the chatty SMEM case counts one of its own per import and per free, and a late reply per free. Mutants caught.
+
 ## VCEncTest 0.1.7: real pictures, and ReelEdit's 850 kbit/s export (2026-12-02)
 
 For ReelEdit (ReelEdit/handoffs/2026-11-28-reeledit-reelhwaccel-encoder-state-lines.md).

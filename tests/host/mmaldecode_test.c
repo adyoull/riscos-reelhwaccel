@@ -1080,6 +1080,14 @@ static _kernel_oserror *smem_swi(int n, uint32_t *R)
     return &err;
 }
 
+/* (vcdec 0.4.13) a message the VideoCore sends on its own, on the first open SMEM service */
+__attribute__((unused)) static int smem_push_own(uint32_t w0, uint32_t w1)
+{
+    for (int k = 0; k < SMEM_SLOTS; k++)
+        if (smem_slot[k].open) { smem_reply(k, w0, w1); return 1; }
+    return 0;
+}
+
 /* every import freed, the service closed */
 __attribute__((unused)) static int smem_live(void)
 {

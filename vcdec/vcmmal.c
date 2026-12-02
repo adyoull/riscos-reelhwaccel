@@ -347,10 +347,15 @@ int vcm_send(vcm *m, uint32_t type, const void *payload, uint32_t len)
     return 0;
 }
 
+static void smem_watch(vcm *m);
+
 uint32_t vcm_dequeue(vcm *m)
 {
     uint32_t got = 0;
-    if (vcm_swi4(VCHIQ_MsgDequeue, m->handle, (uint32_t)(uintptr_t)m->msg, sizeof m->msg, 0, NULL, &got)) return 0;
+    if (vcm_swi4(VCHIQ_MsgDequeue, m->handle, (uint32_t)(uintptr_t)m->msg, sizeof m->msg, 0, NULL, &got) || !got) {
+        if (m->smem_open) smem_watch(m);   /* (0.4.13) nothing from MMAL: anything on the SMEM service is read */
+        return 0;
+    }
     if (got < sizeof(hdr_t) || ((hdr_t *)m->msg)->magic != MMAL_MAGIC) {
         vcm_logf(m, "(a %u byte message that isn't MMAL's)", (unsigned)got);
         return 0;
@@ -627,6 +632,10 @@ static struct {
     int users;
     uint32_t instance, handle, stub, trans, ids;
     uint32_t msg[16];
+    /* (0.4.13) messages the VideoCore sent on its own (vc-sm-cma marks them with
+       the transaction's top bit), and replies nobody was waiting for: counted,
+       the last kept, the first few logged */
+    uint32_t unasked, stale, last[4], last_len;
 } sm;
 
 static uint32_t smem_dequeue(void)
@@ -636,11 +645,38 @@ static uint32_t smem_dequeue(void)
     return got;
 }
 
+/* a message that isn't the reply being waited for */
+static void smem_other(vcm *m, uint32_t got)
+{
+    uint32_t w[4] = { 0, 0, 0, 0 };
+    memcpy(w, sm.msg, got < sizeof w ? got : sizeof w);
+    if (!(w[0] & 0x80000000u) && got >= 4) { sm.stale++; return; }
+    sm.unasked++;
+    memcpy(sm.last, w, sizeof w);
+    sm.last_len = got;
+    if (sm.unasked <= 4)
+        vcm_logf(m, "SMEM: a message the VideoCore sent on its own (%u so far): %u bytes, &%08X &%08X &%08X &%08X",
+                 (unsigned)sm.unasked, (unsigned)got, (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3]);
+}
+
+static void smem_watch(vcm *m)
+{
+    uint32_t got;
+    while ((got = smem_dequeue())) smem_other(m, got);
+}
+
+void vcm_smem_counts(uint32_t *unasked, uint32_t *stale, uint32_t last[4])
+{
+    *unasked = sm.unasked;
+    *stale = sm.stale;
+    if (last) memcpy(last, sm.last, sizeof sm.last);
+}
+
 static int smem_send(vcm *m, uint32_t type, const uint32_t *body, uint32_t len)
 {
     uint32_t b[2 + 13];
     _kernel_oserror *e;
-    while (smem_dequeue()) {}              /* (anything left: dropped) */
+    smem_watch(m);                         /* (anything left: counted, then dropped) */
     b[0] = type;
     b[1] = sm.trans = (sm.trans + 1) & 0x7FFFFFFFu;
     memcpy(&b[2], body, len);
@@ -718,7 +754,7 @@ uint32_t vcm_smem_import(vcm *m, const void *p, uint32_t size, const char *name)
     if (smem_send(m, SM_IMPORT, b, sizeof b)) return 0;
     for (t0 = vcm_now_cs(); vcm_now_cs() - t0 < REPLY_CS;) {
         if (!(got = smem_dequeue())) continue;
-        if (sm.msg[0] != sm.trans) continue;   /* (not this reply: dropped) */
+        if (sm.msg[0] != sm.trans) { smem_other(m, got); continue; }   /* (not this reply: counted) */
         if (got < 8 || !sm.msg[1]) {
             vcm_why(m, "SMEM: the import of %u bytes at &%08X was refused", (unsigned)size, (unsigned)blk[2]);
             return 0;
@@ -745,7 +781,7 @@ void vcm_smem_close(vcm *m)
     if (!m->smem_open) return;
     m->smem_open = 0;
     if (--sm.users) return;
-    while (smem_dequeue()) {}
+    smem_watch(m);
     if ((e = vcm_swi4(VCHIQ_ServiceClose, sm.handle, 0, 0, 0, NULL, NULL)) != NULL) {
         vcm_logf(m, "SMEM: VCHIQ_ServiceClose: %s (its RMA block is left)", e->errmess);
         sm.stub = 0;                       /* (VCHIQ may still call it) */

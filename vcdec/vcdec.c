@@ -543,6 +543,12 @@ void vcdec_get_stats(const vcdec *d, vcdec_stats *s)
 {
     *s = d->stats;
     s->app_page_moves = d->m.app_page_moves;
+    {
+        uint32_t u, st;
+        vcm_smem_counts(&u, &st, NULL);
+        s->smem_unasked = u;
+        s->smem_stale = st;
+    }
     s->held_now = (unsigned)d->nuser;
     s->pool_buffers = s->pci_buffers = 0;
     s->direct_on = d->direct_port;

@@ -244,5 +244,9 @@ int vcm_smem_open(vcm *m);                 /* 0, or -1 */
 uint32_t vcm_smem_import(vcm *m, const void *p, uint32_t size, const char *name);   /* the handle, or 0 */
 void vcm_smem_free(vcm *m, uint32_t handle);   /* (no reply waited for, as Linux) */
 void vcm_smem_close(vcm *m);
+/* (0.4.13) the SMEM service is read whenever an MMAL dequeue finds nothing:
+   messages the VideoCore sent on its own (the program's whole count, and the
+   last one's first words) and replies nobody waited for */
+void vcm_smem_counts(uint32_t *unasked, uint32_t *stale, uint32_t last[4]);
 
 #endif

@@ -73,7 +73,7 @@ static void log_cb(void *h, const char *text)
 /* (vcenc 0.1.6) what the encoder had when it stopped: into the log */
 static void log_state(AVCodecContext *avctx, VCHIQEncContext *s)
 {
-    char st[320];
+    char st[512];
     if (s->e)
         av_log(avctx, AV_LOG_ERROR, "The encoder then: %s\n", vcenc_state(s->e, st, sizeof st));
 }

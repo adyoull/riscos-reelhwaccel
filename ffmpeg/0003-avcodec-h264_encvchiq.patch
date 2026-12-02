@@ -1,6 +1,6 @@
-From 263b92dad0917987a7a99512e50a763598a7a31c Mon Sep 17 00:00:00 2001
+From 7c0b697b19c35e5504dde279c7127f8c5580668f Mon Sep 17 00:00:00 2001
 From: Andrew Youll <andrewyoull86@gmail.com>
-Date: Sat, 28 Nov 2026 09:59:01 +0000
+Date: Wed, 2 Dec 2026 17:28:15 +0000
 Subject: [PATCH] avcodec: add h264_encvchiq encoder (RISC OS, Raspberry Pi
  VideoCore)
 
@@ -59,7 +59,7 @@ index 5014510..fcdc795 100644
  extern const FFCodec ff_h264_vaapi_encoder;
 diff --git a/libavcodec/vchiqenc.c b/libavcodec/vchiqenc.c
 new file mode 100644
-index 0000000..6cf1277
+index 0000000..8261059
 --- /dev/null
 +++ b/libavcodec/vchiqenc.c
 @@ -0,0 +1,331 @@
@@ -138,7 +138,7 @@ index 0000000..6cf1277
 +/* (vcenc 0.1.6) what the encoder had when it stopped: into the log */
 +static void log_state(AVCodecContext *avctx, VCHIQEncContext *s)
 +{
-+    char st[320];
++    char st[512];
 +    if (s->e)
 +        av_log(avctx, AV_LOG_ERROR, "The encoder then: %s\n", vcenc_state(s->e, st, sizeof st));
 +}

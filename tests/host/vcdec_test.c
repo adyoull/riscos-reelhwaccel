@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include "mmaldecode_test.c"
 #include "../../vcdec/vcdec.h"
+void vcm_smem_counts(uint32_t *unasked, uint32_t *stale, uint32_t last[4]);   /* (vcmmal.h's) */
 
 void vcdec_host_enter_os(void) { pci_open(1); }
 void vcdec_host_leave_os(void) { pci_open(0); }
@@ -479,8 +480,16 @@ static void direct_tests(void)
     }
     /* the service answers each FREE, and sends a message of its own: dropped */
     big_efch_at = 3;                         /* (bigger buffers part way: three freed, three imported) */
-    direct_case("SMEM chatty", &smem_chatty, 1, 12, NULL);
-    CHECK(smem_imports > 3 && smem_frees == smem_imports, "SMEM chatty: %d imports, %d frees", smem_imports, smem_frees);
+    {   /* (vcdec 0.4.13) counted: one of its own for each import and each free, a late reply for each free */
+        uint32_t u0, s0, u1, s1, w[4];
+        vcm_smem_counts(&u0, &s0, NULL);
+        direct_case("SMEM chatty", &smem_chatty, 1, 12, NULL);
+        vcm_smem_counts(&u1, &s1, w);
+        CHECK(smem_imports > 3 && smem_frees == smem_imports, "SMEM chatty: %d imports, %d frees", smem_imports, smem_frees);
+        CHECK((int)(u1 - u0) == smem_imports + smem_frees && (int)(s1 - s0) == smem_frees && (w[0] & 0x80000000u),
+              "SMEM chatty: %u of its own (%d imports + %d frees), %u late replies", (unsigned)(u1 - u0), smem_imports,
+              smem_frees, (unsigned)(s1 - s0));
+    }
     big_efch_at = 0;
 
     /* the decoder created again (a seek after the end) refuses zero copy: bulk from then on */

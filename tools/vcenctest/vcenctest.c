@@ -61,7 +61,7 @@
 #include "vcenc.h"
 #include "vcdec.h"
 
-#define VCENCTEST_VERSION "0.1.7"
+#define VCENCTEST_VERSION "0.1.8"
 #define OS_ReadMonotonicTime 0x42
 
 static FILE *out2;
@@ -237,7 +237,7 @@ static void second_encoder(vcenc_config *c, int frames, int wait_cs)
     vcenc_packet pk;
     int sent = 0, got = 0, eos = 0, done = 0, r;
     uint32_t t0, t_moved;
-    char stt[320];
+    char stt[512];
     say("\n-A: a second encoder in this program, after the stop:\n");
     if ((r = vcenc_open(&e, c)) != VCENC_OK) { say("-A: vcenc_open: %s (%d)\n", vcenc_open_error(), r); return; }
     t0 = t_moved = now_cs();
@@ -474,7 +474,7 @@ int probe_main(int argc, char **argv)
             t_moved = now_cs();
         }
         if (r == VCENC_AGAIN && !fatal && now_cs() - t_moved > 500) {   /* (0.1.4) stopped part way */
-            char stt[320];
+            char stt[512];
             say("No packet from the encoder in 5 s, at picture %d of %d sent (%d packets out)\n", sent, frames, got);
             say("The encoder then: %s\n", vcenc_state(e, stt, sizeof stt));
             fatal = stalled = 1;

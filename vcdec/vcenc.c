@@ -463,6 +463,12 @@ void vcenc_get_stats(const vcenc *e, vcenc_stats *s)
 {
     *s = e->stats;
     s->app_page_moves = e->m.app_page_moves;
+    {
+        uint32_t u, st;
+        vcm_smem_counts(&u, &st, NULL);
+        s->smem_unasked = u;
+        s->smem_stale = st;
+    }
     s->in_pools = s->out_pools = 0;
     for (int i = 0; i < e->nin; i++) s->in_pools += e->in[i].pool;
     for (int i = 0; i < OUT_BUFS; i++) s->out_pools += e->out[i].pool;
@@ -832,6 +838,14 @@ const char *vcenc_state(const vcenc *e, char *buf, size_t n)
              !e->nheld ? "-" : e->held[0].direct ? "direct" : !e->held[0].seq ? "in the message" : (int32_t)(done - e->held[0].seq) >= 0 ? "done" : "not done",
              (unsigned)e->m.rx_queued, (unsigned)done, (unsigned)aborted, (unsigned)(vcm_now_cs() - e->m.last_heard),
              e->stats.keys_asked, e->eos_sent ? "sent" : "not sent", e->eos_seen ? ", back" : "");
+    if (e->m.smem_open) {                  /* (0.1.8) */
+        uint32_t u, st, w[4];
+        size_t k = strlen(buf);
+        vcm_smem_counts(&u, &st, w);
+        if (u) snprintf(buf + k, n - k, "; SMEM: %u messages from the VideoCore unasked (the last &%08X &%08X &%08X), %u replies late",
+                        (unsigned)u, (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)st);
+        else snprintf(buf + k, n - k, "; SMEM: nothing unasked, %u replies late", (unsigned)st);
+    }
     return buf;
 }
 

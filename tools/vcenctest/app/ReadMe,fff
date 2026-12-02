@@ -19,6 +19,10 @@ The encoder needs gpu_mem=128 or more in CONFIG/TXT for 1080p (as the
 decoder does). VCEncTest says how much the VideoCore has at the start of
 each run.
 
+New in 0.1.8 (vcenc 0.1.8): when the encoder stops part way, the line
+"The encoder then:" ends with what came on the VideoCore's shared memory
+service (SMEM) unasked. Please send it with any stop.
+
 New in 0.1.7, for ReelEdit's export that stopped at 850 kbit/s:
   - Stall850 runs that export at ReelEdit's bit rate, 850 kbit/s, 20
     times: 8 with VCEncTest's pattern (mostly flat colour, like the start

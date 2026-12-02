@@ -59,13 +59,18 @@ static void stall_test(const char *name, int lost, unsigned flags)
     vcenc *e = NULL;
     vcenc_config c;
     vcenc_packet pk;
-    char st[320];
+    char st[512];
     int sent = 0, got = 0, idle = 0;
     vcenc_config_init(&c);
     c.width = 70; c.height = 38; c.fps_num = 25; c.fps_den = 1; c.log = logcb; c.flags = flags;
+    vcenc_stats s0, s1;
+    int pushed;
     logged[0] = 0;
     CHECK(vcenc_open(&e, &c) == VCENC_OK, "%s: open: %s", name, vcenc_open_error());
     if (!e) return;
+    vcenc_get_stats(e, &s0);
+    pushed = !lost && smem_push_own(0x80000077u, 0xABCDu);   /* (vcenc 0.1.8) one of the VideoCore's own on SMEM */
+    CHECK(pushed == !(flags & VCENC_NO_DIRECT) || lost, "%s: SMEM open: %d", name, pushed);
     while (idle < 300 && sent < 40) {
         int moved = 0, r;
         make_picture(sent, c.width, c.height);
@@ -76,7 +81,14 @@ static void stall_test(const char *name, int lost, unsigned flags)
         idle = moved ? 0 : idle + 1;
     }
     vcenc_state(e, st, sizeof st);
+    vcenc_get_stats(e, &s1);
     printf("%s: stopped after %d sent, %d packets: %s\n", name, sent, got, st);
+    if (pushed)
+        CHECK(s1.smem_unasked == s0.smem_unasked + 1 && strstr(st, "messages from the VideoCore unasked (the last &80000077 &0000ABCD") &&
+              strstr(logged, "SMEM: a message the VideoCore sent on its own"), "%s: SMEM's own message: %u -> %u: %s\n%s", name,
+              s0.smem_unasked, s1.smem_unasked, st, logged);
+    else if (!lost)
+        CHECK(!strstr(st, "SMEM:"), "%s: no SMEM, but: %s", name, st);
     if (!lost)
         CHECK(sent == 12 && strstr(st, "12 pictures sent") && strstr(st, "input [BB]") && strstr(st, "output [VVV]") &&
               strstr(st, "0 back waiting") && strstr(st, "end not sent"), "%s: %d sent: %s", name, sent, st);
