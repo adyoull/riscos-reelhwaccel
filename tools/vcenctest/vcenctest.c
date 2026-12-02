@@ -38,6 +38,9 @@
  *                hard to encode as real ones (big packets, many transfers)
  *      -D        (0.1.6) no zero copy (VCENC_NO_DIRECT): pictures and packets
  *                by bulk transfer, as before vcenc 0.1.7
+ *      -y FILE   (0.1.7) real pictures: raw planar 4:2:0 (I420) of the -s
+ *                size, one after another, read as they're sent (from the
+ *                start again if there are fewer than -n); not with -d
  *   (0.1.4) Nothing back from the encoder for 5 s while it holds every
  *   input picture: said, with vcenc_state, and the run stops (as FFmpeg's
  *   h264_encvchiq does).
@@ -55,7 +58,7 @@
 #include "vcenc.h"
 #include "vcdec.h"
 
-#define VCENCTEST_VERSION "0.1.6"
+#define VCENCTEST_VERSION "0.1.7"
 #define OS_ReadMonotonicTime 0x42
 
 static FILE *out2;
@@ -98,6 +101,9 @@ static uint8_t *cycle[8];
 
 /* picture j of the cycle: gradients, a fine texture and a square, moving */
 static int noise;                           /* (0.1.5) -x: noise of this amplitude on every sample */
+static FILE *yf;                            /* (0.1.7) -y: raw I420 pictures */
+static long nyf;                            /* (its pictures) */
+static uint8_t *ybuf;
 
 static void make_picture(uint8_t *p, int j)
 {
@@ -228,7 +234,7 @@ int probe_main(int argc, char **argv)
     vcenc *e = NULL;
     vcenc_packet pk;
     vcenc_stats st;
-    const char *report = NULL, *stream = NULL;
+    const char *report = NULL, *stream = NULL, *yname = NULL;
     int verbose = 0, check = 0, terse = 0, frames = 60, force_at = -1, r, sent = 0, eos_sent = 0, got = 0, again = 0;
     int keys = 0, configs = 0, wrong = 0, eof = 0, fatal = 0, first_config = -1, inline_bad = 0, moved;
     int key_every = 0, wait_cs = 0, stalled = 0;
@@ -241,6 +247,7 @@ int probe_main(int argc, char **argv)
     vcenc_config_init(&c);
     W = 640; H = 360;
     noise = 0;
+    yf = NULL; nyf = 0; ybuf = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *n = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "-o") && n) { report = n; i++; }
@@ -269,6 +276,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-W") && n) { wait_cs = atoi(n); i++; }
         else if (!strcmp(a, "-x") && n) { noise = atoi(n); i++; }
         else if (!strcmp(a, "-D")) c.flags |= VCENC_NO_DIRECT;
+        else if (!strcmp(a, "-y") && n) { yname = n; i++; }
         else {
             printf("vcenctest %s: unknown or incomplete option %s (see the ReadMe)\n", VCENCTEST_VERSION, a);
             return 2;
@@ -295,6 +303,20 @@ int probe_main(int argc, char **argv)
     if (W < 2 || H < 2 || W > 1920 || H > 1088 || frames < 1 || frames > 100000) { say("Bad size or count\n"); return 2; }
     CW = (W + 1) / 2; CH = (H + 1) / 2;
     c.width = W; c.height = H;
+    if (yname) {                               /* (0.1.7) -y: real pictures from a file */
+        size_t psz = (size_t)W * H + 2 * (size_t)CW * CH;
+        long len;
+        if (check) { say("-y and -d: the decode checks against VCEncTest's own pictures, so not with -y\n"); return 2; }
+        if (!(yf = fopen(yname, "rb")) || fseek(yf, 0, SEEK_END) || (len = ftell(yf)) < (long)psz || fseek(yf, 0, SEEK_SET) ||
+            !(ybuf = malloc(psz))) {
+            say("Can't read pictures of %dx%d (%u bytes each) from %s\n", W, H, (unsigned)psz, yname);
+            if (yf) fclose(yf);
+            yf = NULL;
+            return 2;
+        }
+        nyf = len / (long)psz;
+        say("Pictures from %s: %ld of %dx%d\n", yname, nyf, W, H);
+    }
     ncycle = frames < 8 ? frames : (size_t)W * H > 1280 * 720 ? 4 : 8;
     for (int j = 0; j < ncycle; j++) {
         if (!(cycle[j] = malloc((size_t)W * H + 2 * (size_t)CW * CH))) { say("Out of memory for the pictures\n"); return 1; }
@@ -318,6 +340,15 @@ int probe_main(int argc, char **argv)
     while (!eof && !fatal && now_cs() - t0 < 100 * 60 * 5) {
         while (sent < frames) {              /* send until the input is full */
             const uint8_t *src = cycle[sent % ncycle];
+            if (yf) {                          /* (0.1.7) -y: the next real picture */
+                size_t psz = (size_t)W * H + 2 * (size_t)CW * CH;
+                if (fseek(yf, (long)((sent % nyf) * (long)psz), SEEK_SET) || fread(ybuf, 1, psz, yf) != psz) {
+                    say("Reading picture %d from the -y file failed\n", sent);
+                    fatal = 1;
+                    break;
+                }
+                src = ybuf;
+            }
             const uint8_t *planes[3] = { src, src + (size_t)W * H, src + (size_t)W * H + (size_t)CW * CH };
             int strides[3] = { W, CW, CW };
             int key = sent == force_at || (key_every > 0 && sent > 0 && sent % key_every == 0);
@@ -401,6 +432,8 @@ int probe_main(int argc, char **argv)
     vcenc_close(e);
     t_close = now_cs() - t0;
     if (sf) fclose(sf);
+    if (yf) { fclose(yf); yf = NULL; }
+    free(ybuf); ybuf = NULL;
     if (!eof && !fatal) say("The encode didn't finish in 5 minutes\n");
     {
         double secs = t_loop / 100.0, fps = c.fps_num ? (double)c.fps_num / (c.fps_den ? c.fps_den : 1) : 25.0;

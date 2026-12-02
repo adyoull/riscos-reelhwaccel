@@ -1,0 +1,20 @@
+| StallReal FILE: as Stall850 with real pictures, from FILE: raw I420 of
+| 640x360 (ReelEdit's BBB, 1442 pictures, 498 MB). 10 runs. Reports to
+| ResultStallReal. Run it from a command line: Obey <this>.StallReal FILE
+| (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
+RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error This needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
+RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it with PackMan.
+WimpSlot -min 40960K -max 40960K
+Remove <Obey$Dir>.ResultStallReal
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 850000 -y %0 -o <Obey$Dir>.ResultStallReal
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 850000 -y %0 -o <Obey$Dir>.ResultStallReal
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 850000 -y %0 -o <Obey$Dir>.ResultStallReal
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 850000 -y %0 -o <Obey$Dir>.ResultStallReal
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 850000 -y %0 -o <Obey$Dir>.ResultStallReal
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 850000 -y %0 -o <Obey$Dir>.ResultStallReal
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 850000 -y %0 -o <Obey$Dir>.ResultStallReal
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 850000 -y %0 -o <Obey$Dir>.ResultStallReal
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 850000 -y %0 -o <Obey$Dir>.ResultStallReal
+Run <Obey$Dir>.vcenctest -t -s 640x360 -n 1442 -r 24 -b 850000 -y %0 -o <Obey$Dir>.ResultStallReal

@@ -1,5 +1,21 @@
 # Changes
 
+## VCEncTest 0.1.7: real pictures, and ReelEdit's 850 kbit/s export (2026-12-02)
+
+For ReelEdit (ReelEdit/handoffs/2026-11-28-reeledit-reelhwaccel-encoder-state-lines.md).
+
+- **`-y FILE`:** real pictures from a raw I420 file of the `-s` size, read
+  as they're sent, from the start again if there are fewer than `-n`. Not
+  with `-d` (that compares against VCEncTest's own pictures). A file too
+  short for one picture is refused before the encoder opens.
+- **Stall850:** ReelEdit's export (640x360, 24 a second, 1442 pictures) at
+  850 kbit/s, 20 runs: pattern, noise, and noise sent slower.
+  **StallReal FILE:** the same on real pictures, 10 runs.
+- **Tests:** VCEncTest on the fake encoder with `-y`: every picture the
+  encoder got is the file's, in turn; `-y` with `-d`, and a short file,
+  are refused. Mutants caught.
+- vcenc and the devkit are unchanged.
+
 ## devkit 0.2.28: hevc_hwdec `prealloc_frames` (2026-12-01)
 
 riscos-ffmpeg asked for it (FFmpeg/handoffs/2026-12-01-ffmpeg-reelhwaccel-devkit-0.2.27-adopted.md).

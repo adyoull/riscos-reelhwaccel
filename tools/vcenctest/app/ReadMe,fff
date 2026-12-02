@@ -19,6 +19,17 @@ The encoder needs gpu_mem=128 or more in CONFIG/TXT for 1080p (as the
 decoder does). VCEncTest says how much the VideoCore has at the start of
 each run.
 
+New in 0.1.7, for ReelEdit's export that stopped at 850 kbit/s:
+  - Stall850 runs that export at ReelEdit's bit rate, 850 kbit/s, 20
+    times: 8 with VCEncTest's pattern (mostly flat colour, like the start
+    of Big Buck Bunny), 8 with noise (-x 40) and 4 with noise sent a little
+    slower (-W 1). Writes ResultStall850.
+  - -y FILE encodes real pictures from FILE: raw planar 4:2:0 (I420) of
+    the -s size, one after another (from the start again if there are
+    fewer than -n). StallReal FILE runs Stall850's export 10 times on a
+    640x360 file, from a command line: Obey <VCEncTest's directory>.StallReal FILE
+    Writes ResultStallReal.
+
 New in 0.1.6 (vcenc 0.1.7): zero copy, as Linux's driver does it. The
 encoder now reads each picture straight from vcenc's buffers and writes
 the packets straight into them (through the VideoCore's shared memory

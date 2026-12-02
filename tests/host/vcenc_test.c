@@ -567,6 +567,37 @@ int main(int argc, char **argv)
               strstr(rep, "The encoder then: 8 pictures sent") && strstr(rep, "input [BB]") &&
               strstr(rep, "Result: the encoder STOPPED part way"), "VCEncTest's reports:\n%s", rep);
     }
+    {   /* (VCEncTest 0.1.7) -y: real pictures from a raw I420 file, used in turn; refused with -d or a short file */
+        static const char *ya[] = { "vcenctest", "-s", "64x32", "-n", "7", "-y", "/tmp/vcenctest.yuv", "-t", "-o", "/tmp/vcenctest3.out", NULL };
+        static const char *yd[] = { "vcenctest", "-s", "64x32", "-n", "7", "-y", "/tmp/vcenctest.yuv", "-d", "-t", "-o", "/tmp/vcenctest3.out", NULL };
+        static const char *ys[] = { "vcenctest", "-s", "128x64", "-n", "7", "-y", "/tmp/vcenctest.yuv", "-t", "-o", "/tmp/vcenctest3.out", NULL };
+        static uint8_t yp[3][64 * 32 * 3 / 2];
+        static char rep[16384];
+        FILE *f = fopen("/tmp/vcenctest.yuv", "wb");
+        size_t n;
+        int rr, same = 0;
+        for (int k = 0; k < 3; k++)
+            for (size_t i = 0; i < sizeof yp[k]; i++) yp[k][i] = (uint8_t)(i * 7 + k * 31 + (i >> 6) * 3);
+        if (f) { fwrite(yp, 1, sizeof yp, f); fclose(f); }
+        remove("/tmp/vcenctest3.out");
+        enc_reset();
+        rr = probe_main(10, (char **)ya);
+        for (int k = 0; k < 7; k++) same += e_frame_adler[k] == adler0(0, yp[k % 3], sizeof yp[k]);
+        CHECK(rr == 0 && e_frames == 7 && same == 7, "VCEncTest -y: %d, %d pictures, %d of 7 the file's", rr, e_frames, same);
+        closed_ok("VCEncTest -y");
+        f = fopen("/tmp/vcenctest3.out", "r");
+        n = f ? fread(rep, 1, sizeof rep - 1, f) : 0;
+        rep[n] = 0;
+        if (f) fclose(f);
+        CHECK(strstr(rep, "Pictures from /tmp/vcenctest.yuv: 3 of 64x32") && strstr(rep, "Result: OK"), "VCEncTest -y's report:\n%s", rep);
+        enc_reset();
+        rr = probe_main(11, (char **)yd);
+        CHECK(rr == 2 && e_created == 0, "VCEncTest -y -d refused: %d", rr);
+        enc_reset();
+        rr = probe_main(10, (char **)ys);
+        CHECK(rr == 2 && e_created == 0, "VCEncTest -y, a file too short for one picture: %d", rr);
+        remove("/tmp/vcenctest.yuv");
+    }
 
     swi_hook = NULL;
     printf("vcenc_test: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);
