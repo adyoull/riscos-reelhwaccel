@@ -1,5 +1,18 @@
 # Changes
 
+## Built with riscos-crossdev 1.15-mwc1 (UnixLib 5.0.3.13-rc18), as a test (2026-12-03)
+
+The owner asked for a rebuild with crossdev's MWC test toolchain (Crossdev-public/handoffs/2026-12-03-mwc-ports-crossdev-1.15-mwc1.md). No source changes.
+
+- **The libraries:** libvcdec.a and libhevcdec.a have the same code as with 1.14 (objdump of every object compared). Neither uses `errno` (`nm`: no ` errno` undefined), so devkit 0.2.32 stays right for programs built with either toolchain. It isn't rebuilt.
+- **The test programs** link rc18's UnixLib. Every ELF now has `__errno_location` and no global `errno`. They are delivered as HEVCTest-0.1.20-mwc1, VCDecTest-0.3.13-mwc1 and VCEncTest-0.1.8-mwc1.
+- **Checks:** ci/build.sh with RCD_DIR at 1.15-mwc1 (check-all on all 8 ELFs and both libraries, data alignment, unaligned accesses) passes, and so does tests/host/run.sh.
+- **On the owner's Pi 4** (MWC 0.14, SharedUnixLibrary 1.16):
+  - HEVCTest `-T`: 10-bit 1080p and 4K, every picture exact, checked on another thread;
+  - VCDecTest: Reel's 1080p clip, 300 within rounding;
+  - VCEncTest: 720p `-d` OK (PSNR 43.5); 360p 850k noise as before (the firmware drops pictures).
+- `.riscos-deps` stays at v1.14. 1.15-mwc1 isn't on GitHub, so CI couldn't fetch it. Move when crossdev 1.15 is released.
+
 ## devkit 0.2.32: hevcdec 0.1.20, HEVCTest 0.1.20: frames without the clear, and what making them costs (2026-12-02)
 
 For riscos-ffmpeg (FFmpeg/handoffs/2026-12-02-ffmpeg-reelhwaccel-hw-alloc-memset-holds-core0.md): MWC 0.13's sampler put Reel's 1 s+ hold at a 4K open in the `memset` after each frame's pages are claimed.
