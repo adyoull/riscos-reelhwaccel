@@ -23,6 +23,11 @@
 - **HWVTest 0.1 (`tools/hwvtest`):** feeds an Annex B H.264 stream to hwvideo an access unit at a time, as h264_reelhw does, and checks every picture against FFmpeg's framecrc (`-H` holds frames three at a time; `-b` names a backend; `-m` stops early). It runs on any machine: the VideoCore on a Pi, the VPU on an ARMX6.
   - The kit has CODAProbe's three clips and a Test Obey file, which sets `ReelHWAccel$CODAFirmware` if `vpu_fw_imx6q` is in its directory.
   - It's run on the fake in coda_test.
+- **On the ARMX6 (TestAgent2, HWVTest 0.1 with hwvideo 0.2, 14 Dec):** every picture exactly as FFmpeg's, through the coda backend fed an access unit at a time:
+  - 640x360 Main with B frames: 60/60;
+  - 426x240 Baseline: 30/30;
+  - 1920x1080 High: 150/150 (23.2 pictures a second in receive, polled), and again with frames held three at a time.
+  - Opening takes 41–141 cs: the firmware load and the pools.
 
 ## Devkit 0.2.33: h264_reelhw, H.264 on whichever hardware decoder the machine has (2026-12-14)
 
