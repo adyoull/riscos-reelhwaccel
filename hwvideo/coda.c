@@ -142,6 +142,8 @@ struct coda {
     int display_prev;
     int run_out;                            /* (hwvideo 0.3) the output buffer of the PIC_RUN under way, or -1 */
     uint32_t run_t0;
+    /* (hwvideo 0.3.1) where the time goes, logged at close */
+    uint32_t runs, cs_running, cs_between, run_end, starved, all_held;
     uint32_t armop_cci;                     /* the cache maintenance for cached picture buffers, or 0 (uncached) */
     int w, h, w16, h16, vw, vh, left, top;  /* (w, h: the size asked for; w16, h16 the stream's) */
     void (*log)(void *, const char *);
@@ -701,6 +703,7 @@ static void pic_start(coda *c, int o)
     c->out_state[o] = 3;                       /* (the rotator's, until the run ends) */
     c->run_out = o;
     c->run_t0 = now_cs();
+    if (c->runs++ && c->run_end) c->cs_between += c->run_t0 - c->run_end;
     command_start(c, c->eos ? STREAM_END_FLAG : 0, COMMAND_PIC_RUN);
 }
 
@@ -772,18 +775,20 @@ int coda_receive(coda *c, coda_picture *p)
                     return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (PIC_RUN, PC &%X)", (unsigned)rd(c->vpu, BIT_CUR_PC));
                 return HWVIDEO_AGAIN;
             }
+            c->run_end = now_cs();
+            c->cs_running += c->run_end - c->run_t0;
             pic_finish(c);
             continue;
         }
         if (c->eof) return HWVIDEO_EOF;
-        if (!job_ready(c)) return HWVIDEO_AGAIN;
+        if (!job_ready(c)) { if (c->seq && !c->eos) c->starved++; return HWVIDEO_AGAIN; }
         if (!c->seq) {
             if ((r = seq_init(c)) != HWVIDEO_OK) return r == HWVIDEO_AGAIN ? HWVIDEO_AGAIN : r;
             if ((r = start_decoding(c)) != HWVIDEO_OK) return r;
             continue;
         }
         for (int i = 0; i < c->nout && o < 0; i++) if (!c->out_state[i]) o = i;
-        if (o < 0) return HWVIDEO_AGAIN;       /* every picture buffer held: release some */
+        if (o < 0) { c->all_held++; return HWVIDEO_AGAIN; }   /* every picture buffer held: release some */
         pic_start(c, o);                       /* (and back round: finished already?) */
     }
 }
@@ -818,6 +823,10 @@ int coda_flush(coda *c)
 void coda_close(coda *c)
 {
     if (!c) return;
+    if (c->runs)
+        coda_log(c, "coda: %u runs; the VPU running %u cs, idle between runs %u cs; no run for want of stream %u times, "
+                 "with every picture buffer held %u times", (unsigned)c->runs, (unsigned)c->cs_running, (unsigned)c->cs_between,
+                 (unsigned)c->starved, (unsigned)c->all_held);
     if (!c->dead && run_wait(c) == HWVIDEO_OK && c->run_out >= 0) { command_done(c); c->run_out = -1; }
     if (c->seq && !c->dead) command(c, 0, COMMAND_SEQ_END);
     release_hw(c);

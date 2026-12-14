@@ -24,7 +24,7 @@
 #include "kernel.h"
 #include "../../hwvideo/hwvideo.h"
 
-#define HWVTEST_VERSION "0.1.1"
+#define HWVTEST_VERSION "0.1.2"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -50,7 +50,11 @@ static uint32_t now_cs(void)
     return (uint32_t)r.r[0];
 }
 
-static void hv_log(void *h, const char *t) { (void)h; if (getenv("HWVTest$Verbose")) say("  (%s)\n", t); }
+static void hv_log(void *h, const char *t)
+{
+    (void)h;
+    if (getenv("HWVTest$Verbose") || strstr(t, " runs; the VPU running")) say("  (%s)\n", t);   /* (0.1.2: where the time went, always) */
+}
 
 static uint32_t adler(uint32_t a, const uint8_t *p, size_t n)
 {
