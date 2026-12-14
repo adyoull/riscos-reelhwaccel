@@ -5,13 +5,14 @@ The i.MX6 (as in R-Comp's ARMX6) has a hardware video unit, the VPU: a
 Chips&Media CODA960, which decodes H.264 up to 1080p, MPEG-2, MPEG-4,
 H.263, VC-1 and MJPEG, and encodes H.264, MPEG-4 and JPEG. Linux drives
 it with its "coda" driver. CODAProbe is the first step towards using it
-from RISC OS: it finds out whether it can be reached and started.
+from RISC OS: it finds out whether it can be reached, started, and made
+to decode H.264.
 
 It follows Linux's driver: the same registers, in the same order. It
 doesn't use the VPU's interrupt (it waits by reading a register, for at
 most a second) and it leaves nothing running when it ends.
 
-Run these in order, and send back Result:
+Run these in order, and send back Result (and ResultD):
 
   Look      reads only: is this an i.MX6, is the VPU's clock on, is its
             power domain (the "PU" domain, shared with the GPU) on, and
@@ -25,6 +26,13 @@ Run these in order, and send back Result:
   Firmware  loads the firmware, starts the VPU, asks the firmware its
             version (the answer should be "product &F020 (CODA960)"),
             then stops the VPU again.
+
+  Decode    (0.02) loads the firmware and decodes three short H.264 clips
+            with the VPU (in clips: 640x360 Main with B frames, 426x240
+            Baseline, 1920x1080 High), checks every picture against
+            FFmpeg's checksums, then stops the VPU again. Reports to
+            ResultD: each clip should end "every picture exactly as
+            FFmpeg's". Send back ResultD too.
 
 The firmware
 ------------
@@ -43,5 +51,14 @@ Options (codaprobe in a task window or at the command line):
   -f file   load this firmware, start, ask, stop
   -n        with -f: no reset of the VPU before and after
   -F        with -f: load even if firmware seems to be running
+  -d clip   with -f: decode this H.264 stream (Annex B, as "ffmpeg -f
+            h264" writes it; up to 1920x1088) before stopping
+  -k crc    with -d: FFmpeg's checksums of the same stream ("ffmpeg -i clip
+            -f framecrc -pix_fmt yuv420p crc"): every picture checked
+  -w out    with -d: also write the pictures to out (raw YUV 4:2:0)
+  -m n      with -d: stop after n pictures
+  -P        with -d: the big buffers from PCI_RAMAlloc only (normally
+            they're taken as contiguous pages in dynamic areas, as 1080p
+            needs about 30 MB)
 
 Part of riscos-reelhwaccel. GPL version 2.

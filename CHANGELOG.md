@@ -1,5 +1,23 @@
 # Changes
 
+## CODAProbe 0.02: H.264 decoded by the i.MX6's VPU (2026-12-14)
+
+The owner said "please" to decoding H.264 with the VPU, after CODAProbe 0.01's firmware run worked on the ARMX6 (CODA960, firmware 3.1.1).
+
+- **`-d CLIP`** (with `-f`) decodes an Annex B H.264 stream as Linux's coda-bit.c does (`__coda_decoder_seq_init`, `__coda_start_decoding`, `coda_prepare_decode`, `coda_finish_decode`):
+  - the whole clip goes into the stream buffer, with the stream-end flag;
+  - SEQ_INIT reports the size, cropping, profile, level and frames needed (at most 19);
+  - SET_FRAME_BUF: the frames' Y, Cb, Cr and motion-vector addresses in the parameter buffer, in its 64-bit word order; linear YUV 4:2:0; no on-chip RAM;
+  - PIC_RUN until the decoder has no picture left to show. Each run's rotator copies out the picture the run before chose, and that frame is freed (FRM_DIS_FLG) after it's copied;
+  - SEQ_END, then the VPU stopped.
+- **`-k CRC`** checks every picture against FFmpeg's `-f framecrc` checksums (Adler-32 of the visible picture), and says which of FFmpeg's pictures a wrong one is if it's only out of order. **`-w OUT`** writes the pictures; **`-m N`** stops after N.
+- **Memory:** the frames, stream, slice and picture buffers are Physical Memory Pools of contiguous pages, as hevcdec's (common/contig.h: never the program's page at &8000), not cacheable. 1080p needs about 30 MB, more than the ARMX6's PCI_RAMAlloc gives (the first build stopped at its sixth frame). Without pools it falls back to PCI_RAMAlloc; **`-P`** asks for that.
+- **Stopping:** as `coda_hw_reset`, the VPU's memory interface (GDI) is stopped before the SRC reset.
+- **File names are made whole at the start** (OS_FSControl 37), and the Obey files use their own `CODAProbe$Dir`. In 0.01 the Firmware Obey file failed with "Can't read the firmware <Obey$Dir>.vpu_fw_imx6q": by the time the file was opened, Obey$Dir was another Obey file's. A file that can't be read now says why.
+- **The kit** adds clips (640x360 Main with B frames, 426x240 Baseline, 1920x1080 High) with FFmpeg's checksums, and a Decode Obey file (ResultD). The firmware still isn't included.
+- **On the ARMX6 (TestAgent2):** every picture of all three clips exactly as FFmpeg's (60/60, 30/30, 150/150); 1080p at 30.1 pictures a second.
+- **Tests:** the fake CODA960 now decodes: SEQ_INIT, SET_FRAME_BUF and PIC_RUN are refused unless the registers and buffers are Linux's; a picture is shown some runs late and copied by the rotator a run later; a frame still flagged for display is never reused. Pools, OS_Memory 12 and a PCI_RAMAlloc limit are faked too. New cases: right, cropped, a wrong picture, out of order, `-m`, no SPS, 20 frames, a hang, the memory interface stuck, a failed picture, no clip, little PCI memory, `-P`, pages not contiguous, no pools. 18 mutants caught.
+
 ## CODAProbe 0.01: the i.MX6's VPU (CODA960), first look (2026-12-14)
 
 The owner asked about hardware video on the i.MX6 (R-Comp's ARMX6), and said "please" to a probe kit first.

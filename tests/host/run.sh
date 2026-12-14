@@ -85,7 +85,9 @@ grep -q "vcenc_test --exit: all passed" "$O/vcenc_exit.out" || bad=1
 arm-linux-gnueabihf-gcc -O1 -marm -mno-unaligned-access -DPROBE_TEST -I$HERE/fake -Wall -Wextra -no-pie \
   -o "$O/codaprobe_test" "$HERE/codaprobe_test.c" "$TOP/tools/codaprobe/codaprobe.c" || bad=1
 echo "== codaprobe_test (looking only, not an i.MX6, no power, the clock off and -c, firmware loaded both orders,"
-echo "   no answer, the wrong product, firmware already running, no PCI memory, not firmware)"
+echo "   no answer, the wrong product, firmware already running, no PCI memory, not firmware;"
+echo "   (0.02) decoding: right, cropped, a wrong picture, out of order, -m, no SPS, 20 frames, a hang, the bus stuck, a failed picture, no clip;"
+echo "   pools: little PCI memory, -P, pages not contiguous, no pools)"
 "$TOP/tests/qemu/aligntrap.sh" "$O/codaprobe_test" > "$O/codaprobe_test.out" || bad=1
 grep "FAIL\|codaprobe_test:" "$O/codaprobe_test.out"
 

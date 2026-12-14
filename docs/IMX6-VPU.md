@@ -34,8 +34,13 @@
 - **`-c`** turns the clock on for the probe.
 - **`-g`** asks running firmware its version.
 - **`-f FILE`** follows coda_hw_init and coda_check_firmware: load, reset, start, FIRMWARE_GET, stop, give back.
+- **(0.02) `-d CLIP -k CRC`** decodes an Annex B H.264 stream as coda-bit.c does: the whole clip in the stream buffer with the end flag, SEQ_INIT, SET_FRAME_BUF (frames in the parameter buffer, linear YUV 4:2:0, no on-chip RAM), then PIC_RUN until no picture is left; the rotator copies out the picture the run before chose, which is checked against FFmpeg's framecrc. Frames, stream, slice and picture buffers are Physical Memory Pools of contiguous pages (common/contig.h); PCI_RAMAlloc can't give the ~30 MB 1080p needs on the ARMX6. A hang stops the VPU's memory interface (GDI) before the reset, as coda_hw_reset.
+
+## ARMX6 results (14 Dec 2026)
+- **Look:** i.MX6 Quad/Dual rev 1.5; VPU clock and VDDPU on; firmware not running.
+- **Firmware:** NXP's vpu_fw_imx6q.bin (firmware-imx-8.11): CODA960 (&F020), firmware 3.1.1, revision 46076.
+- **Decode (0.02):** every picture exactly as FFmpeg's: 640x360 Main with B frames 60/60, 426x240 Baseline (cropped) 30/30, 1920x1080 High 4.1 150/150, at 30.1 pictures a second (polled, one run at a time).
 
 ## Next
-1. Look on the ARMX6. Then Firmware once NXP's file is there.
-2. One H.264 frame (SEQ_INIT, SET_FRAME_BUF, PIC_RUN, as coda-bit.c), checked against FFmpeg.
-3. Then the driver module, the front module and the FFmpeg shim.
+1. A driver module: the CODA run by interrupt (SPI 12), a stream ring buffer fed as packets arrive, several instances, and the V4L2 mem2mem interface.
+2. Then the front module and the FFmpeg shim.

@@ -1,0 +1,14 @@
+| Decode: (0.02) loads the firmware, then decodes three H.264 clips with
+| the VPU (640x360 Main with B frames, 426x240 Baseline, 1920x1080 High),
+| checks every picture against FFmpeg's, and stops the VPU again after
+| each. Reports to ResultD. Run Firmware first.
+| (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
+RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error This needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
+RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it with PackMan.
+Set CODAProbe$Dir <Obey$Dir>
+WimpSlot -min 24576K -max 24576K
+Run <CODAProbe$Dir>.codaprobe -c -f <CODAProbe$Dir>.vpu_fw_imx6q -d <CODAProbe$Dir>.clips.small.h264 -k <CODAProbe$Dir>.clips.small.crc -o <CODAProbe$Dir>.ResultD
+Run <CODAProbe$Dir>.codaprobe -c -f <CODAProbe$Dir>.vpu_fw_imx6q -d <CODAProbe$Dir>.clips.odd.h264 -k <CODAProbe$Dir>.clips.odd.crc -o <CODAProbe$Dir>.ResultD
+Run <CODAProbe$Dir>.codaprobe -c -f <CODAProbe$Dir>.vpu_fw_imx6q -d <CODAProbe$Dir>.clips.hd.h264 -k <CODAProbe$Dir>.clips.hd.crc -o <CODAProbe$Dir>.ResultD
