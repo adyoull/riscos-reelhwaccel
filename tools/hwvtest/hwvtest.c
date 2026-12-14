@@ -6,12 +6,15 @@
  * machine's own: the VideoCore on a Pi, the VPU on an ARMX6 (with NXP's
  * firmware named by ReelHWAccel$CODAFirmware).
  *
- *   hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] clip.h264 [expected.crc]
+ *   hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] clip.h264 [expected.crc]
  *      -o file   also add the report to file
  *      -m n      stop after n pictures
  *      -b name   that backend only (else this machine's)
  *      -H        hold frames: up to 3 held at once, released oldest first
  *      -n        (0.1.1) frames released unread: the decoding alone timed
+ *      -r n      (0.1.3) n rounds, each a new decoder (hwvideo 0.4's coda
+ *                keeps the firmware running between them): the time to
+ *                open and to the first picture, each round
  *
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
@@ -24,7 +27,7 @@
 #include "kernel.h"
 #include "../../hwvideo/hwvideo.h"
 
-#define HWVTEST_VERSION "0.1.2"
+#define HWVTEST_VERSION "0.1.3"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -53,7 +56,8 @@ static uint32_t now_cs(void)
 static void hv_log(void *h, const char *t)
 {
     (void)h;
-    if (getenv("HWVTest$Verbose") || strstr(t, " runs; the VPU running")) say("  (%s)\n", t);   /* (0.1.2: where the time went, always) */
+    if (getenv("HWVTest$Verbose") || strstr(t, " runs; the VPU running") || strstr(t, "opened in") ||
+        strstr(t, "frames ready in")) say("  (%s)\n", t);   /* (0.1.2: where the time went, always) */
 }
 
 static uint32_t adler(uint32_t a, const uint8_t *p, size_t n)
@@ -119,7 +123,7 @@ static int read_crc(const char *name)
 int probe_main(int argc, char **argv)
 {
     const char *report = NULL, *clip = NULL, *crc = NULL, *backend = NULL;
-    int maxpics = 0, hold = 0, noread = 0, ret = 1, shown = 0, right = 0, wrong = 0, k = 0, eos = 0, r = 0;
+    int rounds = 1, round, bad = 0, maxpics = 0, hold = 0, noread = 0, ret = 1, shown = 0, right = 0, wrong = 0, k = 0, eos = 0, r = 0;
     uint32_t last_progress;
     uint8_t *s = NULL, *pic = NULL;
     long len = 0;
@@ -129,7 +133,7 @@ int probe_main(int argc, char **argv)
     hwvideo_caps caps;
     hwvideo_frame *held[3];
     int nheld = 0;
-    uint32_t t0, cs_send = 0, cs_recv = 0, t_all = 0, cs_all;
+    uint32_t t0, t_open, cs_send = 0, cs_recv = 0, t_all = 0, cs_all;
     out2 = NULL; want = NULL; au_off = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *n = i + 1 < argc ? argv[i + 1] : NULL;
@@ -138,12 +142,13 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-b") && n) { backend = n; i++; }
         else if (!strcmp(a, "-H")) hold = 1;
         else if (!strcmp(a, "-n")) noread = 1;
+        else if (!strcmp(a, "-r") && n) { rounds = atoi(n) < 1 ? 1 : atoi(n) > 50 ? 50 : atoi(n); i++; }
         else if (!clip) clip = a;
         else if (!crc) crc = a;
-        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] clip.h264 [expected.crc]\n"); return 2; }
+        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] clip.h264 [expected.crc]\n"); return 2; }
     }
     if (noread) crc = NULL;
-    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] clip.h264 [expected.crc]\n"); return 2; }
+    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] clip.h264 [expected.crc]\n"); return 2; }
     if (report) out2 = fopen(report, "a");
     say("\n==== HWVTest %s (hwvideo %s): %s%s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "", noread ? ", -n" : "");
     if (!(f = fopen(clip, "rb")) || fseek(f, 0, SEEK_END) || (len = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) ||
@@ -167,80 +172,91 @@ int probe_main(int argc, char **argv)
         say("No hardware decoder: %s\n\nResult: no decoder here\n", caps.why_not);
         goto out;
     }
-    t0 = now_cs();
-    if ((r = hwvideo_open(&d, &c)) != HWVIDEO_OK) {
-        say("Open: %d, %s\n\nResult: not opened\n", r, hwvideo_open_error());
-        goto out;
-    }
-    hwvideo_get_caps(d, &caps);
-    say("Decoder: %s, opened in %u cs\n", caps.name, (unsigned)(now_cs() - t0));
     pic = malloc((size_t)c.width * (size_t)c.height * 2);
-    t_all = last_progress = now_cs();
-    for (;;) {
-        hwvideo_frame *fr;
-        if (k < nau) {                        /* the next access unit, while there's room */
-            t0 = now_cs();
-            r = hwvideo_send(d, s + au_off[k], au_off[k + 1] - au_off[k], (int64_t)k * 1000, k, 0);
-            cs_send += now_cs() - t0;
-            if (r == HWVIDEO_OK) { k++; last_progress = now_cs(); }
-            else if (r != HWVIDEO_AGAIN) { say("Send %d: %d, %s\n", k, r, hwvideo_error(d)); break; }
-        } else if (!eos) {
-            if ((r = hwvideo_send_eos(d)) != HWVIDEO_OK) { say("End of stream: %d, %s\n", r, hwvideo_error(d)); break; }
-            eos = 1;
+    for (round = 1; round <= rounds; round++) {
+        shown = right = wrong = k = eos = 0;
+        cs_send = cs_recv = 0;
+        if (rounds > 1) say("\n-- Round %d of %d\n", round, rounds);
+        t_open = t0 = now_cs();
+        if ((r = hwvideo_open(&d, &c)) != HWVIDEO_OK) {
+            say("Open: %d, %s\n\nResult: not opened\n", r, hwvideo_open_error());
+            ret = 1;
+            goto out;
         }
-        t0 = now_cs();
-        r = hwvideo_receive(d, &fr);
-        cs_recv += now_cs() - t0;
-        if (r == HWVIDEO_AGAIN && now_cs() - last_progress > 500) { say("Nothing from the decoder in 5 s\n"); break; }
-        if (r == HWVIDEO_OK && noread) {
-            last_progress = now_cs();
-            if (shown == 0) { hwvideo_frame_info in; hwvideo_frame_info_get(fr, &in); say("First picture: %dx%d\n", in.width, in.height); }
-            shown++;
-            hwvideo_frame_release(fr);
-            if (maxpics && shown >= maxpics) { r = HWVIDEO_EOF; break; }
-        } else if (r == HWVIDEO_OK) {
-            hwvideo_frame_info in;
-            uint8_t *pl[3];
-            int st[3];
-            size_t ysz;
-            uint32_t a;
-            last_progress = now_cs();
-            hwvideo_frame_info_get(fr, &in);
-            ysz = (size_t)in.width * (size_t)in.height;
-            pl[0] = pic; pl[1] = pic + ysz; pl[2] = pl[1] + (size_t)((in.width + 1) / 2) * (size_t)((in.height + 1) / 2);
-            st[0] = in.width; st[1] = st[2] = (in.width + 1) / 2;
-            if (hwvideo_frame_to_i420(fr, pl, st) != HWVIDEO_OK) { say("Picture %d: not converted\n", shown); wrong++; }
-            a = adler(0, pic, ysz + 2 * (size_t)st[1] * (size_t)((in.height + 1) / 2));
-            if (crc && shown < nwant && a == want[shown]) right++;
-            else if (crc) {
-                int j = -1;
-                for (int q = 0; q < nwant && j < 0; q++) if (want[q] == a) j = q;
-                if (wrong++ < 10) {
-                    if (j >= 0) say("Picture %d: FFmpeg's picture %d (out of order)\n", shown, j);
-                    else say("Picture %d (%dx%d): checksum &%08X, FFmpeg's &%08X\n", shown, in.width, in.height, (unsigned)a,
-                             (unsigned)(shown < nwant ? want[shown] : 0));
-                }
+        hwvideo_get_caps(d, &caps);
+        say("Decoder: %s, opened in %u cs\n", caps.name, (unsigned)(now_cs() - t0));
+        t_all = last_progress = now_cs();
+        for (;;) {
+            hwvideo_frame *fr;
+            if (k < nau) {                        /* the next access unit, while there's room */
+                t0 = now_cs();
+                r = hwvideo_send(d, s + au_off[k], au_off[k + 1] - au_off[k], (int64_t)k * 1000, k, 0);
+                cs_send += now_cs() - t0;
+                if (r == HWVIDEO_OK) { k++; last_progress = now_cs(); }
+                else if (r != HWVIDEO_AGAIN) { say("Send %d: %d, %s\n", k, r, hwvideo_error(d)); break; }
+            } else if (!eos) {
+                if ((r = hwvideo_send_eos(d)) != HWVIDEO_OK) { say("End of stream: %d, %s\n", r, hwvideo_error(d)); break; }
+                eos = 1;
             }
-            if (shown == 0) say("First picture: %dx%d\n", in.width, in.height);
-            shown++;
-            if (hold) {                       /* (up to three held, the oldest released) */
-                if (nheld == 3) { hwvideo_frame_release(held[0]); memmove(held, held + 1, 2 * sizeof held[0]); nheld--; }
-                held[nheld++] = fr;
-            } else hwvideo_frame_release(fr);
-            if (maxpics && shown >= maxpics) { r = HWVIDEO_EOF; break; }
-        } else if (r == HWVIDEO_EOF) break;
-        else if (r != HWVIDEO_AGAIN) { say("Receive: %d, %s\n", r, hwvideo_error(d)); break; }
+            t0 = now_cs();
+            r = hwvideo_receive(d, &fr);
+            cs_recv += now_cs() - t0;
+            if (r == HWVIDEO_AGAIN && now_cs() - last_progress > 500) { say("Nothing from the decoder in 5 s\n"); break; }
+            if (r == HWVIDEO_OK && noread) {
+                last_progress = now_cs();
+                if (shown == 0) { hwvideo_frame_info in; hwvideo_frame_info_get(fr, &in); say("First picture: %dx%d, %u cs after the open began\n", in.width, in.height, (unsigned)(now_cs() - t_open)); }
+                shown++;
+                hwvideo_frame_release(fr);
+                if (maxpics && shown >= maxpics) { r = HWVIDEO_EOF; break; }
+            } else if (r == HWVIDEO_OK) {
+                hwvideo_frame_info in;
+                uint8_t *pl[3];
+                int st[3];
+                size_t ysz;
+                uint32_t a;
+                last_progress = now_cs();
+                hwvideo_frame_info_get(fr, &in);
+                ysz = (size_t)in.width * (size_t)in.height;
+                pl[0] = pic; pl[1] = pic + ysz; pl[2] = pl[1] + (size_t)((in.width + 1) / 2) * (size_t)((in.height + 1) / 2);
+                st[0] = in.width; st[1] = st[2] = (in.width + 1) / 2;
+                if (hwvideo_frame_to_i420(fr, pl, st) != HWVIDEO_OK) { say("Picture %d: not converted\n", shown); wrong++; }
+                a = adler(0, pic, ysz + 2 * (size_t)st[1] * (size_t)((in.height + 1) / 2));
+                if (crc && shown < nwant && a == want[shown]) right++;
+                else if (crc) {
+                    int j = -1;
+                    for (int q = 0; q < nwant && j < 0; q++) if (want[q] == a) j = q;
+                    if (wrong++ < 10) {
+                        if (j >= 0) say("Picture %d: FFmpeg's picture %d (out of order)\n", shown, j);
+                        else say("Picture %d (%dx%d): checksum &%08X, FFmpeg's &%08X\n", shown, in.width, in.height, (unsigned)a,
+                                 (unsigned)(shown < nwant ? want[shown] : 0));
+                    }
+                }
+                if (shown == 0) say("First picture: %dx%d, %u cs after the open began\n", in.width, in.height, (unsigned)(now_cs() - t_open));
+                shown++;
+                if (hold) {                       /* (up to three held, the oldest released) */
+                    if (nheld == 3) { hwvideo_frame_release(held[0]); memmove(held, held + 1, 2 * sizeof held[0]); nheld--; }
+                    held[nheld++] = fr;
+                } else hwvideo_frame_release(fr);
+                if (maxpics && shown >= maxpics) { r = HWVIDEO_EOF; break; }
+            } else if (r == HWVIDEO_EOF) break;
+            else if (r != HWVIDEO_AGAIN) { say("Receive: %d, %s\n", r, hwvideo_error(d)); break; }
+        }
+        cs_all = now_cs() - t_all;
+        while (nheld) hwvideo_frame_release(held[--nheld]);
+        say("Decoded: %d pictures in %u cs overall, %s (%u.%u pictures a second); %u cs in send, "
+            "%u cs in receive\n", shown, (unsigned)cs_all, noread ? "not read" : "each converted to I420 and checked", cs_all ? (unsigned)(shown * 100 / cs_all) : 0u,
+            cs_all ? (unsigned)(shown * 1000 / cs_all % 10) : 0u, (unsigned)cs_send, (unsigned)cs_recv);
+        if (crc) say("FFmpeg's: %d pictures; exactly the same: %d, different: %d, missing: %d\n", nwant, right, wrong,
+                     !maxpics && shown < nwant ? nwant - shown : 0);
+        ret = r != HWVIDEO_EOF || (crc && (wrong || (!maxpics && shown != nwant) || right != shown));
+        hwvideo_close(d);
+        d = NULL;
+        if (ret) { bad = 1; break; }
     }
-    cs_all = now_cs() - t_all;
-    while (nheld) hwvideo_frame_release(held[--nheld]);
-    say("Decoded: %d pictures in %u cs overall, %s (%u.%u pictures a second); %u cs in send, "
-        "%u cs in receive\n", shown, (unsigned)cs_all, noread ? "not read" : "each converted to I420 and checked", cs_all ? (unsigned)(shown * 100 / cs_all) : 0u,
-        cs_all ? (unsigned)(shown * 1000 / cs_all % 10) : 0u, (unsigned)cs_send, (unsigned)cs_recv);
-    if (crc) say("FFmpeg's: %d pictures; exactly the same: %d, different: %d, missing: %d\n", nwant, right, wrong,
-                 !maxpics && shown < nwant ? nwant - shown : 0);
-    ret = r != HWVIDEO_EOF || (crc && (wrong || (!maxpics && shown != nwant) || right != shown));
+    ret = bad;
     say("\nResult: %s\n", r != HWVIDEO_EOF ? "the decode went wrong (see above)" : !crc ? "OK - decoded (not checked)" :
-        ret ? "pictures differ from FFmpeg's (see above)" : "OK - every picture exactly as FFmpeg's");
+        ret ? "pictures differ from FFmpeg's (see above)" : rounds > 1 ? "OK - every picture exactly as FFmpeg's, every round" :
+        "OK - every picture exactly as FFmpeg's");
 out:
     hwvideo_close(d);
     free(pic); free(s); free(want); free(au_off);

@@ -1,5 +1,23 @@
 # Changes
 
+## hwvideo 0.4: the VPU kept running between decoders (2026-12-14; devkit 0.2.36, HWVTest 0.1.3)
+
+- **Kept between decoders (coda), as Linux keeps it:**
+  - The firmware is loaded at a program's first open. At close (after SEQ_END) the VPU is left running and its memory kept: firmware, stream ring, work and parameter buffers, frames, slice buffer and free picture buffers.
+  - The next open checks the firmware still answers (FIRMWARE_GET says CODA960), then uses all that. If it doesn't answer (the VPU was reset meanwhile), the firmware is loaded again.
+  - Frames and picture buffers are reused when big enough (the smallest that fits). Ones too small are given back.
+  - A seek (flush) reuses the frames too, rather than freeing and allocating them again.
+  - `hwvideo_close_all` and the program's exit stop the VPU and give everything back, including frames still held after their decoder closed.
+  - Nothing is kept after the VPU stopped answering (it may still be writing).
+  - `ReelHWAccel$CODAKeep` set to `0`: stopped and given back at every close, as before.
+  - The log says how long an open took, whether the firmware was still running, and how many frames were reused.
+- **hwvideo 0.3.1 (not released alone):** the close line says where a decode's time went: runs, the VPU running, idle between runs, runs not started for want of stream, and with every picture buffer held.
+  - On the ARMX6 at 1080p, decoding alone: 642 cs overall, the VPU running 487 cs, idle between runs 1 cs (the VPU is the limit). Checked: the VPU running 489 cs, idle between runs 780 cs (the program converting and checking).
+- **Tests (coda_test):** after each case the program's kept state is given back (`hwvideo_close_all`) before the fake is checked clean.
+  - New cases: a second decoder (nothing loaded again, no new memory); a larger stream next (new frames, the small ones given back); a smaller one (the larger reused); a seek reusing the frames; the VPU reset meanwhile (loaded again); `CODAKeep` 0; a hang (nothing kept); HWVTest `-r 3`.
+  - 10 new mutants: 9 caught, 1 equivalent (a reused buffer reporting its whole size).
+- **HWVTest 0.1.3:** `-r n` runs n decoders in turn and says, each round, how long the open took and the time to the first picture. Test runs 1080p `-r 3` with and without `CODAKeep` (instead of the cached comparison, settled in 0.3).
+
 ## hwvideo 0.3: the VPU runs while the program works; cached frames (2026-12-14; devkit 0.2.35, HWVTest 0.1.1)
 
 - **Runs that don't wait (coda):**

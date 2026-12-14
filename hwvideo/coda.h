@@ -36,6 +36,8 @@ int coda_receive(coda *c, coda_picture *p);
 void coda_release(coda *c, int buf);    /* (after coda_close too: the last release frees it) */
 int coda_flush(coda *c);
 void coda_close(coda *c);
+/* (hwvideo 0.4) the firmware left running and the memory kept by closed decoders, given back */
+void coda_release_kept(void);
 const char *coda_error(const coda *c);
 
 #endif

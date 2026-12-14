@@ -20,7 +20,15 @@
  *    keyframe's SPS.
  * Polled (the busy flag, at most a second a command); the firmware
  * (NXP's vpu_fw_imx6q, named by ReelHWAccel$CODAFirmware) is loaded at
- * open and the VPU stopped at close. One decoder at a time.
+ * the first open. One decoder at a time.
+ *
+ * (hwvideo 0.4) As Linux, which loads the firmware once and keeps the VPU
+ * running: at close the firmware is left running and the memory kept
+ * (firmware, stream, work, frames, picture buffers) for the program's
+ * next decoder, or the same one's after a seek, which reuses what is big
+ * enough; all of it is given back by hwvideo_close_all and at exit.
+ * ReelHWAccel$CODAKeep set to 0: stopped and given back at close, as
+ * before.
  *
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
@@ -120,7 +128,7 @@ void hwv_coda_call(uint32_t fn, uint32_t r0, uint32_t r1);
 #define GDI_BUS_CTRL       0x10f0
 #define GDI_BUS_STATUS     0x10f4
 
-typedef struct { void *p; uint32_t phys, size, area, pages; } buf_t;
+typedef struct { void *p; uint32_t phys, size, cap, area, pages; int cached; } buf_t;   /* (size: as asked; cap: the pages') */
 typedef struct { uint32_t end; int64_t pts; int key; } meta_t;
 
 struct coda {
@@ -141,6 +149,8 @@ struct coda {
     uint32_t hold_in, dis;
     int display_prev;
     int run_out;                            /* (hwvideo 0.3) the output buffer of the PIC_RUN under way, or -1 */
+    int warm;                               /* (hwvideo 0.4) opened with the firmware left running */
+    uint32_t t_open;
     uint32_t run_t0;
     /* (hwvideo 0.3.1) where the time goes, logged at close */
     uint32_t runs, cs_running, cs_between, run_end, starved, all_held;
@@ -149,9 +159,30 @@ struct coda {
     void (*log)(void *, const char *);
     void *log_handle;
     char err[256];
+    coda *znext;                            /* (closed, with frames still held) */
 };
 
 static int busy;                            /* (one decoder at a time) */
+
+/* (hwvideo 0.4) what a closed decoder leaves for the program's next one */
+enum { K_FRAME, K_SLICE, K_OUT };
+#define MAX_SPARE (MAX_FRAMES + 2 * MAX_OUT + 2)
+static struct {
+    int live;                               /* the firmware loaded and running, ours */
+    uint32_t ccm, anatop, src, vpu, gate_was;
+    int gate_ours;
+    buf_t code, temp, bb, work, para;
+    buf_t spare[MAX_SPARE];
+    int kind[MAX_SPARE];
+} kept;
+static coda *current, *zombies;
+static int exit_set;
+
+static int keeping(void)
+{
+    const char *k = getenv("ReelHWAccel$CODAKeep");
+    return !(k && k[0] == '0');
+}
 
 static void coda_log(coda *c, const char *fmt, ...)
 {
@@ -285,6 +316,8 @@ static const char *pool_alloc(buf_t *b, uint32_t size, const char *name, int cac
     if (phys[1] != phys[0] + ((pages - 1) << 12)) { pool_free(b); return "the pages weren't contiguous"; }
     b->phys = phys[0];
     b->size = size;
+    b->cap = pages << 12;
+    b->cached = cached;
     return NULL;
 }
 
@@ -295,6 +328,35 @@ static int alloc_c(coda *c, buf_t *b, uint32_t size, const char *name, int cache
     return HWVIDEO_OK;
 }
 static int alloc(coda *c, buf_t *b, uint32_t size, const char *name) { return alloc_c(c, b, size, name, 0); }
+
+/* (hwvideo 0.4) a buffer kept for later (or given back if not keeping) */
+static void park(buf_t *b, int kind)
+{
+    if (!b->p) return;
+    if (keeping())
+        for (int i = 0; i < MAX_SPARE; i++)
+            if (!kept.spare[i].p) { kept.spare[i] = *b; kept.kind[i] = kind; memset(b, 0, sizeof *b); return; }
+    pool_free(b);
+}
+
+/* a kept buffer big enough (the smallest), else a new one; *reused counted.
+   Kept ones of the kind too small (or cached when not, or not when) given back */
+static int take(coda *c, buf_t *b, uint32_t size, int kind, const char *name, int cached, int *reused)
+{
+    int best = -1;
+    for (int i = 0; i < MAX_SPARE; i++)
+        if (kept.spare[i].p && kept.kind[i] == kind && kept.spare[i].cached == cached && kept.spare[i].cap >= size &&
+            (best < 0 || kept.spare[i].cap < kept.spare[best].cap)) best = i;
+    if (best >= 0) {
+        *b = kept.spare[best];
+        b->size = size;
+        memset(&kept.spare[best], 0, sizeof kept.spare[best]);
+        if (reused) ++*reused;
+    }
+    for (int i = 0; i < MAX_SPARE; i++)
+        if (kept.spare[i].p && kept.kind[i] == kind && (kept.spare[i].cap < size || kept.spare[i].cached != cached)) pool_free(&kept.spare[i]);
+    return best >= 0 ? HWVIDEO_OK : alloc_c(c, b, size, name, cached);
+}
 
 /* (hwvideo 0.3) a cached picture buffer's lines cleaned and invalidated:
    before the rotator writes it (nothing of the CPU's written back over
@@ -456,14 +518,17 @@ const char *coda_why_not(void)
     return NULL;
 }
 
+/* the frames: kept for the next sequence (unless the VPU failed: it may
+   still be writing them) */
 static void free_frames(coda *c)
 {
-    for (int i = 0; i < MAX_FRAMES; i++) pool_free(&c->fb[i]);
-    pool_free(&c->slice);
+    for (int i = 0; i < MAX_FRAMES; i++) if (c->dead) pool_free(&c->fb[i]); else park(&c->fb[i], K_FRAME);
+    if (c->dead) pool_free(&c->slice); else park(&c->slice, K_SLICE);
     c->framebufs = 0;
 }
 
-/* everything but the output buffers still held */
+/* everything but the output buffers still held: the VPU stopped, the
+   memory given back, the clock as it was */
 static void release_hw(coda *c)
 {
     vpu_stop(c);
@@ -475,8 +540,59 @@ static void release_hw(coda *c)
 
 static void free_all(coda *c)
 {
-    for (int i = 0; i < MAX_OUT; i++) pool_free(&c->out[i]);
+    for (coda **z = &zombies; *z; z = &(*z)->znext) if (*z == c) { *z = c->znext; break; }
+    for (int i = 0; i < MAX_OUT; i++) if (c->dead) pool_free(&c->out[i]); else park(&c->out[i], K_OUT);
     free(c);
+}
+
+/* (hwvideo 0.4) the firmware left running and its memory kept, for the next open */
+static void keep_hw(coda *c)
+{
+    free_frames(c);
+    kept.ccm = c->ccm; kept.anatop = c->anatop; kept.src = c->src; kept.vpu = c->vpu;
+    kept.gate_was = c->gate_was; kept.gate_ours = c->gate_ours;
+    kept.code = c->code; kept.temp = c->temp; kept.bb = c->bb; kept.work = c->work; kept.para = c->para;
+    memset(&c->code, 0, sizeof c->code); memset(&c->temp, 0, sizeof c->temp); memset(&c->bb, 0, sizeof c->bb);
+    memset(&c->work, 0, sizeof c->work); memset(&c->para, 0, sizeof c->para);
+    c->gate_ours = 0; c->running = 0;
+    kept.live = 1;
+}
+
+/* the kept firmware's: back into c (which then owns the VPU and that memory) */
+static void adopt(coda *c)
+{
+    c->gate_was = kept.gate_was; c->gate_ours = kept.gate_ours;
+    c->code = kept.code; c->temp = kept.temp; c->bb = kept.bb; c->work = kept.work; c->para = kept.para;
+    memset(&kept.code, 0, sizeof kept.code); memset(&kept.temp, 0, sizeof kept.temp); memset(&kept.bb, 0, sizeof kept.bb);
+    memset(&kept.work, 0, sizeof kept.work); memset(&kept.para, 0, sizeof kept.para);
+    c->running = 1;
+    kept.live = 0;
+}
+
+/* everything kept given back: the VPU stopped, the clock as it was */
+void coda_release_kept(void)
+{
+    if (kept.live) {
+        coda t;
+        memset(&t, 0, sizeof t);
+        t.ccm = kept.ccm; t.anatop = kept.anatop; t.src = kept.src; t.vpu = kept.vpu;
+        adopt(&t);
+        release_hw(&t);
+    }
+    for (int i = 0; i < MAX_SPARE; i++) pool_free(&kept.spare[i]);
+}
+
+/* at exit: the decoder still open closed, frames still held given back, and what's kept */
+static void coda_exit(void)
+{
+    if (current) coda_close(current);
+    while (zombies) {
+        coda *z = zombies;
+        zombies = z->znext;
+        for (int i = 0; i < MAX_OUT; i++) pool_free(&z->out[i]);
+        free(z);
+    }
+    coda_release_kept();
 }
 
 int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(void *, const char *), void *log_handle,
@@ -509,25 +625,42 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
         free(c);
         return HWVIDEO_UNSUPPORTED;
     }
-    if (!(rd(c->anatop, ANATOP_PMU_REG_CORE) >> 9 & 0x1f)) {
+    if (!exit_set) { atexit(coda_exit); exit_set = 1; }
+    c->t_open = now_cs();
+    if (kept.live) {                           /* (hwvideo 0.4) the firmware left running: still answering? */
+        uint32_t vernum = 0;
+        adopt(c);
+        if (rd(c->vpu, BIT_CUR_PC)) {
+            wr(c->vpu, CMD_FIRMWARE_VERNUM, 0);
+            if (command(c, 0, COMMAND_FIRMWARE_GET) == HWVIDEO_OK) vernum = rd(c->vpu, CMD_FIRMWARE_VERNUM);
+        }
+        if (vernum >> 16 == CODA_960) c->warm = 1;
+        else {
+            coda_log(c, "coda: the firmware left running isn't answering (PC &%X): loaded again", (unsigned)rd(c->vpu, BIT_CUR_PC));
+            c->dead = 0; c->err[0] = 0;
+            release_hw(c);                      /* (stopped, and back to as it was) */
+        }
+    }
+    if (!c->warm && !(rd(c->anatop, ANATOP_PMU_REG_CORE) >> 9 & 0x1f)) {
         snprintf(why, whylen, "the VPU's power domain (PU) is off");
         free(c);
         return HWVIDEO_UNSUPPORTED;
     }
-    {
+    if (!c->warm) {
         uint32_t g = rd(c->ccm, CCM_CCGR6);
         if (!(g & CCGR6_VPU)) { c->gate_was = g & CCGR6_VPU; c->gate_ours = 1; wr(c->ccm, CCM_CCGR6, g | CCGR6_VPU); }
     }
-    if (rd(c->vpu, BIT_CUR_PC)) {
-        snprintf(why, whylen, "firmware is already running in the VPU (another program's?)");
+    if (!c->warm && rd(c->vpu, BIT_CUR_PC)) {
+        snprintf(why, whylen, "firmware is already running in the VPU (another program's, perhaps one keeping it: ReelHWAccel$CODAKeep)");
         release_hw(c);
         free(c);
         return HWVIDEO_UNSUPPORTED;
     }
     busy = 1;
-    if ((r = load_firmware(c, getenv("ReelHWAccel$CODAFirmware"))) != HWVIDEO_OK ||
-        (r = alloc(c, &c->bb, BB_SIZE, "stream")) != HWVIDEO_OK || (r = alloc(c, &c->work, WORK_BUF_SIZE, "work")) != HWVIDEO_OK ||
-        (r = alloc(c, &c->para, PARA_BUF_SIZE, "parameters")) != HWVIDEO_OK) {
+    if (!c->warm &&
+        ((r = load_firmware(c, getenv("ReelHWAccel$CODAFirmware"))) != HWVIDEO_OK ||
+         (r = alloc(c, &c->bb, BB_SIZE, "stream")) != HWVIDEO_OK || (r = alloc(c, &c->work, WORK_BUF_SIZE, "work")) != HWVIDEO_OK ||
+         (r = alloc(c, &c->para, PARA_BUF_SIZE, "parameters")) != HWVIDEO_OK)) {
         snprintf(why, whylen, "%s", c->err);
         release_hw(c);
         free_all(c);
@@ -536,8 +669,9 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
     }
     {   /* the output buffers, for the largest picture asked for */
         uint32_t w16 = ((uint32_t)width + 15) & ~15u, h16 = ((uint32_t)height + 15) & ~15u;
+        int reused = 0;
         for (int i = 0; i < c->nout; i++)
-            if ((r = alloc_c(c, &c->out[i], w16 * h16 * 3 / 2, "picture", c->armop_cci != 0)) != HWVIDEO_OK) {
+            if ((r = take(c, &c->out[i], w16 * h16 * 3 / 2, K_OUT, "picture", c->armop_cci != 0, &reused)) != HWVIDEO_OK) {
                 snprintf(why, whylen, "%s", c->err);
                 release_hw(c);
                 free_all(c);
@@ -545,7 +679,10 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
                 return r;
             }
     }
+    if (c->warm) coda_log(c, "coda: the firmware still running, opened in %u cs", (unsigned)(now_cs() - c->t_open));
+    else coda_log(c, "coda: opened in %u cs", (unsigned)(now_cs() - c->t_open));
     c->err[0] = 0;
+    current = c;
     *out = c;
     return HWVIDEO_OK;
 }
@@ -646,15 +783,15 @@ static int seq_init(coda *c)
 
 static int start_decoding(coda *c)
 {
-    uint32_t ysize = (uint32_t)(c->w16 * c->h16), *pw;
-    int r;
-    if ((r = alloc(c, &c->slice, (uint32_t)(c->w16 / 16) * (uint32_t)(c->h16 / 16) * 3200 / 8 + 512, "slices")) != HWVIDEO_OK)
+    uint32_t ysize = (uint32_t)(c->w16 * c->h16), *pw, t0 = now_cs();
+    int r, reused = 0;
+    if ((r = take(c, &c->slice, (uint32_t)(c->w16 / 16) * (uint32_t)(c->h16 / 16) * 3200 / 8 + 512, K_SLICE, "slices", 0, NULL)) != HWVIDEO_OK)
         return c->dead = 1, r;
     pw = c->para.p;
     memset(pw, 0, PARA_BUF_SIZE);
     for (int i = 0; i < c->nframes; i++) {
         uint32_t y;
-        if ((r = alloc(c, &c->fb[i], ysize + ysize / 2 + ysize / 4, "frame")) != HWVIDEO_OK) return c->dead = 1, r;
+        if ((r = take(c, &c->fb[i], ysize + ysize / 2 + ysize / 4, K_FRAME, "frame", 0, &reused)) != HWVIDEO_OK) return c->dead = 1, r;
         y = c->fb[i].phys;
         pw[(i * 3 + 0) ^ 1] = y;
         pw[(i * 3 + 1) ^ 1] = y + ysize;
@@ -674,6 +811,7 @@ static int start_decoding(coda *c)
     if ((r = command(c, 0, COMMAND_SET_FRAME_BUF)) != HWVIDEO_OK) return r;
     c->framebufs = 1;
     c->display_prev = -1;
+    coda_log(c, "coda: %d frames ready in %u cs (%d kept from before)", c->nframes, (unsigned)(now_cs() - t0), reused);
     return HWVIDEO_OK;
 }
 
@@ -829,11 +967,14 @@ void coda_close(coda *c)
                  (unsigned)c->starved, (unsigned)c->all_held);
     if (!c->dead && run_wait(c) == HWVIDEO_OK && c->run_out >= 0) { command_done(c); c->run_out = -1; }
     if (c->seq && !c->dead) command(c, 0, COMMAND_SEQ_END);
-    release_hw(c);
+    if (!c->dead && keeping()) keep_hw(c);     /* (hwvideo 0.4) left running for the next */
+    else release_hw(c);
     busy = 0;
+    current = NULL;
     for (int i = 0; i < MAX_OUT; i++) if (c->out_state[i] == 1 || c->out_state[i] == 3) c->out_state[i] = 0;
     c->closed = 1;
     if (!c->held) free_all(c);                 /* (else the last release does) */
+    else { c->znext = zombies; zombies = c; }
 }
 
 const char *coda_error(const coda *c) { return c->err; }

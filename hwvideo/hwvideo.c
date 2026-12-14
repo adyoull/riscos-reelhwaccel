@@ -294,6 +294,7 @@ void hwvideo_close(hwvideo *d)
 void hwvideo_close_all(void)
 {
     while (open_list) hwvideo_close(open_list);
+    coda_release_kept();                /* (hwvideo 0.4) the VPU's firmware left running, and memory kept */
 }
 
 const char *hwvideo_error(const hwvideo *d)

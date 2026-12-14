@@ -2,7 +2,10 @@
 | decode them, on this machine's hardware decoder (the VideoCore on a Pi;
 | the VPU on an ARMX6, with NXP's vpu_fw_imx6q in this directory), every
 | picture checked against FFmpeg's. The 1080p clip again with frames held
-| three at a time, and once unread (-n: the decoding alone timed).
+| three at a time, and once unread (-n: the decoding alone timed). Then
+| three decoders in turn (-r 3), the firmware kept running between them,
+| and again with ReelHWAccel$CODAKeep 0 (loaded each time), to compare
+| the time to the first picture.
 | Reports to Result.
 | (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
 RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
@@ -17,8 +20,7 @@ Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.odd.h264 <
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -H <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -n <HWVTest$Dir>.clips.hd.h264
-| (the same two 1080p runs with the ARMX6's picture buffers cached, to compare)
-Set ReelHWAccel$CODACached 1
-Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
-Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -n <HWVTest$Dir>.clips.hd.h264
-Unset ReelHWAccel$CODACached
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -r 3 -m 30 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
+Set ReelHWAccel$CODAKeep 0
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -r 3 -m 30 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
+Unset ReelHWAccel$CODAKeep

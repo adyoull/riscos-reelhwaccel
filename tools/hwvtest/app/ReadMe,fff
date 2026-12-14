@@ -22,13 +22,25 @@ firmware/vpu/vpu_fw_imx6q.bin (vpu_fw_imx6d.bin on a DualLite or Solo).
 Copy it into this directory as vpu_fw_imx6q (no extension): Test then
 sets ReelHWAccel$CODAFirmware to it, which is how hwvideo finds it.
 
+Between decoders
+----------------
+On an ARMX6, hwvideo loads the firmware at the first decoder a program
+opens and, as Linux does, leaves the VPU running when it closes, keeping
+its memory for the program's next decoder (the next clip, or after a
+seek), so only the first one waits for the firmware and the memory. It
+is all given back when the program ends. While a program keeps it, no
+other program can use the VPU. Set ReelHWAccel$CODAKeep to 0 to have it
+stopped and given back at every close instead.
+
 Options (hwvtest at the command line):
-  hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] clip.h264 [expected.crc]
+  hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] clip.h264 [expected.crc]
   -o file   also add the report to file
   -m n      stop after n pictures
   -b name   that decoder only
   -H        hold frames, three at a time
   -n        frames released unread: the decoding alone timed
+  -r n      n rounds, each a new decoder: the time to open, and to the
+            first picture, each round
   The system variable HWVTest$Verbose (set to anything) shows what the
   decoder does.
 

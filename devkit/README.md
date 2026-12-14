@@ -42,7 +42,13 @@ so a program asks for one decoder and needn't know which:
     - Call often: the next picture starts only when the program calls in.
     - An interrupt module (to come) would start it without that.
   - **Speed:** 1080p H.264 decodes at about 24 pictures a second on the ARMX6.
-  - **Limits:** one decoder at a time, up to 1920x1088. The firmware is loaded at open and the VPU stopped at close.
+  - **Limits:** one decoder at a time, up to 1920x1088.
+  - **(0.2.36, hwvideo 0.4) Between decoders:** the firmware is loaded at a program's first open. At close the VPU is left running, as Linux leaves it, and its memory kept for the program's next decoder (or the same one's after a seek), which reuses what is big enough.
+    - So only the first open waits for the firmware and the frame memory (1.4 to 2 s at 1080p on the ARMX6).
+    - `hwvideo_close_all` gives it all back, and so does the program's exit. Until then no other program can use the VPU (it is refused and falls back).
+    - `ReelHWAccel$CODAKeep` set to `0` stops the VPU and gives everything back at every close, as before.
+    - The log says "coda: the firmware still running, opened in N cs" and "coda: N frames ready in N cs (N kept from before)".
+  - **(0.2.36) The close line:** "coda: N runs; the VPU running N cs, idle between runs N cs; no run for want of stream N times, with every picture buffer held N times" says where a decode's time went.
   - **Seeking:** a flush (a seek) ends the sequence and starts again at the next keyframe with its SPS.
 - **`h264_vchiq` stays** as it is, for programs that ask for the VideoCore by name.
 - **hwvideo on its own:**

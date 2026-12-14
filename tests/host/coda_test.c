@@ -328,6 +328,7 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
 
 static void reset_machine(void)
 {
+    hwvideo_close_all();                      /* (hwvideo 0.4: what the last test's decoder kept given back first) */
     for (int i = 0; i < nblk; i++) if (blks[i].live) { free(blks[i].p); free(blks[i].dev); blks[i].live = 0; }
     nblk = 0;
     memset(&m, 0, sizeof m);
@@ -421,6 +422,7 @@ static hwvideo *open_coda(void)
 
 static void cleaned(const char *what)
 {
+    hwvideo_close_all();                      /* (hwvideo 0.4: the firmware left running and the memory kept, given back) */
     CHECK(!m.early_reads && !m.overlaps && (m.no_armop || m.ccis > 0), "%s: %d results read before the run ended, %d commands over another, %d cache operations",
           what, m.early_reads, m.overlaps, m.ccis);
     CHECK(live() == 0 && !stub_live && !m.running && m.ccgr6 == 0xffffffff && m.gdi_stops >= 1 && m.gdi_stops == m.starts,
@@ -493,7 +495,7 @@ int main(void)
           for (int i = 0; i < 50 && rr == HWVIDEO_AGAIN; i++) rr = hwvideo_receive(d, &f);
           CHECK(rr == HWVIDEO_OK && f, "one after a release"); held[0] = f; }
         hwvideo_close(d);
-        CHECK(live() == 6 && !m.running, "after close: the 6 held frames' memory kept (%d), VPU stopped", live());
+        CHECK(live() > 6 && m.running, "after close: the 6 held frames' memory kept, and the firmware's (%d), still running", live());
         for (int i = 0; i < 6; i++) { CHECK(pic_right(held[i], i == 0 ? 6 : i), "held frame %d after close", i); hwvideo_frame_release(held[i]); }
         cleaned("held past close");
     }
@@ -658,7 +660,111 @@ int main(void)
     if (d) {
         CHECK((m.ccgr6 & (3u << 14)) == (3u << 14), "clock on");
         hwvideo_close(d);
-        CHECK(m.ccgr6 == 0xffff3fff, "clock off again (&%08X)", (unsigned)m.ccgr6);
+        CHECK((m.ccgr6 & (3u << 14)) == (3u << 14) && m.running, "clock still on after close, the firmware kept running");
+        hwvideo_close_all();
+        CHECK(m.ccgr6 == 0xffff3fff && !m.running, "clock off again once given back (&%08X)", (unsigned)m.ccgr6);
+    }
+
+    /* (hwvideo 0.4) a second decoder: the firmware left running, nothing downloaded again, no new memory */
+    reset_machine();
+    d = open_coda();
+    if (d) {
+        int downs, pools, starts, kept1 = 0;
+        ngot = wrong = 0;
+        feed(d, 0, 20, 1, 10);
+        hwvideo_close(d);
+        CHECK(m.running && m.gdi_stops == 0 && live() > 0, "kept at close: running %d, %d stops, %d pools", m.running, m.gdi_stops, live());
+        downs = m.downs; pools = pools_made; starts = m.starts;
+        d = open_coda();
+        if (d) {
+            ngot = wrong = 0;
+            r = feed(d, 0, 30, 1, 10);
+            CHECK(r == HWVIDEO_EOF && seq_is(0, 30) && !wrong && !m.early_runs, "reopened: %d, %d frames, %d wrong", r, ngot, wrong);
+            CHECK(m.downs == downs && pools_made == pools && m.starts == starts, "reopened: %d firmware writes, %d new pools, %d starts",
+                  m.downs - downs, pools_made - pools, m.starts - starts);
+            hwvideo_close(d);
+            kept1 = live();
+        }
+        /* a larger stream next: new frames (the small ones given back), still right */
+        m.w = 432; m.h = 240; m.need = 5;
+        pools = pools_made;
+        d = open_coda();
+        if (d) {
+            ngot = wrong = 0;
+            r = feed(d, 0, 15, 1, 15);
+            CHECK(r == HWVIDEO_EOF && seq_is(0, 15) && !wrong && pools_made > pools && m.downs == downs, "larger after: %d, %d frames, %d wrong, %d new pools",
+                  r, ngot, wrong, pools_made - pools);
+            hwvideo_close(d);
+            CHECK(live() == kept1 + 1, "larger after: the smaller ones given back (%d kept, %d before, one frame more needed)", live(), kept1);
+        }
+        /* and smaller again: the larger reused */
+        m.w = 64; m.h = 48; m.need = 4;
+        pools = pools_made;
+        d = open_coda();
+        if (d) {
+            ngot = wrong = 0;
+            r = feed(d, 0, 12, 1, 10);
+            CHECK(r == HWVIDEO_EOF && seq_is(0, 12) && !wrong && pools_made == pools, "smaller after: %d, %d frames, %d wrong, %d new pools",
+                  r, ngot, wrong, pools_made - pools);
+            hwvideo_close(d);
+        }
+        cleaned("reopened");
+    }
+
+    /* (hwvideo 0.4) a seek reuses the frames */
+    reset_machine();
+    d = open_coda();
+    if (d) {
+        int pools;
+        ngot = wrong = 0;
+        feed(d, 0, 8, 0, 10);
+        hwvideo_flush(d);
+        pools = pools_made;
+        ngot = 0;
+        r = feed(d, 20, 35, 1, 10);
+        CHECK(r == HWVIDEO_EOF && seq_is(20, 15) && !wrong && pools_made == pools, "seek, frames reused: %d, %d frames, %d new pools", r, ngot, pools_made - pools);
+        hwvideo_close(d);
+        cleaned("seek reused");
+    }
+
+    /* (hwvideo 0.4) the firmware left running, but the VPU reset meanwhile: loaded again, still right */
+    reset_machine();
+    d = open_coda();
+    if (d) {
+        int downs;
+        feed(d, 0, 10, 1, 10);
+        hwvideo_close(d);
+        memset(m.regs, 0, sizeof m.regs); m.running = 0;
+        downs = m.downs;
+        d = open_coda();
+        if (d) {
+            ngot = wrong = 0;
+            r = feed(d, 0, 20, 1, 10);
+            CHECK(r == HWVIDEO_EOF && seq_is(0, 20) && !wrong && m.downs > downs, "reset meanwhile: %d, %d frames, loaded again (%d)", r, ngot, m.downs - downs);
+            hwvideo_close(d);
+        }
+        cleaned("reset meanwhile");
+    }
+
+    /* (hwvideo 0.4) ReelHWAccel$CODAKeep 0: stopped and given back at close, as before */
+    reset_machine(); setenv("ReelHWAccel$CODAKeep", "0", 1);
+    d = open_coda();
+    if (d) {
+        feed(d, 0, 10, 1, 10);
+        hwvideo_close(d);
+        CHECK(!m.running && live() == 0 && !stub_live && m.ccgr6 == 0xffffffff, "CODAKeep 0: stopped at close (running %d, %d pools)", m.running, live());
+        cleaned("CODAKeep 0");
+    }
+    unsetenv("ReelHWAccel$CODAKeep");
+
+    /* (hwvideo 0.4) a VPU that stopped answering: nothing kept */
+    reset_machine(); m.hang_at = 3;
+    d = open_coda();
+    if (d) {
+        feed(d, 0, 20, 1, 10);
+        hwvideo_close(d);
+        CHECK(!m.running && live() == 0 && !stub_live, "hung: nothing kept (running %d, %d pools)", m.running, live());
+        cleaned("hung, nothing kept");
     }
 
     /* HWVTest (tools/hwvtest) on the fake: a raw stream split into access units, checked against
@@ -693,6 +799,20 @@ int main(void)
         CHECK(r == 0 && strstr(rep, "25 access units") && strstr(rep, "Decoder: coda") && strstr(rep, "exactly the same: 25, different: 0") &&
               strstr(rep, "Result: OK - every picture exactly as FFmpeg's"), "HWVTest (%d):\n%s", r, rep);
         cleaned("HWVTest");
+        {   /* (HWVTest 0.1.3) -r 3: three decoders in turn, the firmware loaded once */
+            char *av3[] = { "hwvtest", "-o", "/tmp/coda_test_hwv.out", "-r", "3", "/tmp/coda_test.h264", "/tmp/coda_test.crc", NULL };
+            reset_machine();
+            remove("/tmp/coda_test_hwv.out");
+            r = probe_main(7, av3);
+            f = fopen("/tmp/coda_test_hwv.out", "r");
+            got = f ? fread(rep, 1, sizeof rep - 1, f) : 0;
+            rep[got] = 0;
+            if (f) fclose(f);
+            CHECK(r == 0 && strstr(rep, "-- Round 3 of 3") && strstr(rep, "the firmware still running, opened in") && m.starts == 1 &&
+                  strstr(rep, "First picture: 64x48, ") && strstr(rep, "Result: OK - every picture exactly as FFmpeg's, every round"),
+                  "HWVTest -r 3 (%d, %d starts):\n%s", r, m.starts, rep);
+            cleaned("HWVTest -r 3");
+        }
         remove("/tmp/coda_test.h264"); remove("/tmp/coda_test.crc"); remove("/tmp/coda_test_hwv.out");
     }
 
