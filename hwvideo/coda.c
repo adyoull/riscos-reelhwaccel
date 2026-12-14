@@ -42,12 +42,15 @@ static _kernel_oserror *cswi(int n, _kernel_swi_regs *r) { return _kernel_swi(n,
 #endif
 uint32_t hwv_coda_read(uint32_t addr);
 void hwv_coda_write(uint32_t addr, uint32_t value);
+void hwv_coda_call(uint32_t fn, uint32_t r0, uint32_t r1);
 
 #define OS_ReadMonotonicTime 0x42
 #define OS_Memory            0x68
 #define OS_Module            0x1E
 #define OS_DynamicArea       0x66
 #define OS_SynchroniseCodeAreas 0x6E
+#define OS_MMUControl        0x6B
+#define ARMOP_CACHE_CLEAN_INVALIDATE_RANGE 21
 #define DA_NOT_DRAGGABLE     (1u << 7)
 #define DA_SPECIFIC_PAGES    (1u << 8)
 #define DA_PMP               (1u << 20)
@@ -125,7 +128,7 @@ struct coda {
     uint32_t gate_was;
     int gate_ours, running, dead, closed, held;
     buf_t code, temp, bb, work, para, slice, fb[MAX_FRAMES], out[MAX_OUT];
-    int nout, out_state[MAX_OUT];           /* 0 free, 1 ready (not yet received), 2 held */
+    int nout, out_state[MAX_OUT];           /* 0 free, 1 ready (not yet received), 2 held, 3 the rotator's (a run under way) */
     int64_t out_pts[MAX_OUT];
     int out_key[MAX_OUT];
     int ready[MAX_OUT], nready;             /* received in this order */
@@ -137,6 +140,9 @@ struct coda {
     int seq, framebufs, nframes, hold, eos, eof;
     uint32_t hold_in, dis;
     int display_prev;
+    int run_out;                            /* (hwvideo 0.3) the output buffer of the PIC_RUN under way, or -1 */
+    uint32_t run_t0;
+    uint32_t armop_cci;                     /* the cache maintenance for cached picture buffers, or 0 (uncached) */
     int w, h, w16, h16, vw, vh, left, top;  /* (w, h: the size asked for; w16, h16 the stream's) */
     void (*log)(void *, const char *);
     void *log_handle;
@@ -228,7 +234,7 @@ static void pool_free(buf_t *b)
     stub_check();
 }
 
-static const char *pool_alloc(buf_t *b, uint32_t size, const char *name)
+static const char *pool_alloc(buf_t *b, uint32_t size, const char *name, int cached)
 {
     _kernel_swi_regs r;
     uint32_t pages = (size + 4095) >> 12, first, *l, phys[2];
@@ -262,7 +268,7 @@ static const char *pool_alloc(buf_t *b, uint32_t size, const char *name)
     r.r[0] = 21; r.r[1] = (long)b->area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)pages;
     if (cswi(OS_DynamicArea, &r)) { free(l); pool_free(b); return "its pages couldn't be claimed"; }
     b->pages = pages;
-    for (uint32_t j = 0; j < pages; j++) { l[3 * j] = j; l[3 * j + 1] = j; l[3 * j + 2] = PAGE_LOCK | PAGE_NOT_CACHEABLE; }
+    for (uint32_t j = 0; j < pages; j++) { l[3 * j] = j; l[3 * j + 1] = j; l[3 * j + 2] = PAGE_LOCK | (cached ? 0 : PAGE_NOT_CACHEABLE); }
     memset(&r, 0, sizeof r);
     r.r[0] = 22; r.r[1] = (long)b->area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)pages;
     if (cswi(OS_DynamicArea, &r)) { free(l); pool_free(b); return "its pages couldn't be mapped"; }
@@ -280,11 +286,20 @@ static const char *pool_alloc(buf_t *b, uint32_t size, const char *name)
     return NULL;
 }
 
-static int alloc(coda *c, buf_t *b, uint32_t size, const char *name)
+static int alloc_c(coda *c, buf_t *b, uint32_t size, const char *name, int cached)
 {
-    const char *no = pool_alloc(b, size, name);
+    const char *no = pool_alloc(b, size, name, cached);
     if (no) return fail(c, HWVIDEO_UNSUPPORTED, "no memory for the %s (%u KB): %s", name, (unsigned)(size >> 10), no);
     return HWVIDEO_OK;
+}
+static int alloc(coda *c, buf_t *b, uint32_t size, const char *name) { return alloc_c(c, b, size, name, 0); }
+
+/* (hwvideo 0.3) a cached picture buffer's lines cleaned and invalidated:
+   before the rotator writes it (nothing of the CPU's written back over
+   it later) and after (no line read before the VPU wrote it) */
+static void cci(coda *c, const buf_t *b)
+{
+    if (c->armop_cci && b->p) hwv_coda_call(c->armop_cci, (uint32_t)(uintptr_t)b->p, (uint32_t)(uintptr_t)b->p + b->size);
 }
 
 /* ---- the VPU ---- */
@@ -323,7 +338,7 @@ static void vpu_stop(coda *c)
     c->running = 0;
 }
 
-static int command(coda *c, uint32_t param, uint32_t cmd)
+static void command_start(coda *c, uint32_t param, uint32_t cmd)
 {
     wr(c->vpu, BIT_BIT_STREAM_PARAM, param);
     wr(c->vpu, BIT_FRM_DIS_FLG, c->dis);
@@ -336,10 +351,28 @@ static int command(coda *c, uint32_t param, uint32_t cmd)
     wr(c->vpu, BIT_RUN_COD_STD, 0);         /* H.264 decode */
     wr(c->vpu, BIT_RUN_AUX_STD, 0);
     wr(c->vpu, BIT_RUN_COMMAND, cmd);
-    if (wait_not_busy(c)) return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (command %u, PC &%X)", (unsigned)cmd,
-                                      (unsigned)rd(c->vpu, BIT_CUR_PC));
+}
+
+static void command_done(coda *c)
+{
     wr(c->vpu, BIT_INT_REASON, 0);
     wr(c->vpu, BIT_INT_CLEAR, 1);
+}
+
+static int command(coda *c, uint32_t param, uint32_t cmd)
+{
+    command_start(c, param, cmd);
+    if (wait_not_busy(c)) return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (command %u, PC &%X)", (unsigned)cmd,
+                                      (unsigned)rd(c->vpu, BIT_CUR_PC));
+    command_done(c);
+    return HWVIDEO_OK;
+}
+
+/* (hwvideo 0.3) a PIC_RUN under way finished, waited for (flush, close) */
+static int run_wait(coda *c)
+{
+    if (c->run_out < 0) return HWVIDEO_OK;
+    if (wait_not_busy(c)) return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (PIC_RUN, PC &%X)", (unsigned)rd(c->vpu, BIT_CUR_PC));
     return HWVIDEO_OK;
 }
 
@@ -459,6 +492,13 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
     c->w = width; c->h = height;
     c->nout = out_buffers < 2 ? 2 : out_buffers > MAX_OUT ? MAX_OUT : out_buffers;
     c->display_prev = -1;
+    c->run_out = -1;
+    {   /* cached picture buffers, if the cache can be cleaned (else not cacheable) */
+        _kernel_swi_regs r;
+        memset(&r, 0, sizeof r);
+        r.r[0] = 2 | ARMOP_CACHE_CLEAN_INVALIDATE_RANGE << 8;
+        if (!cswi(OS_MMUControl, &r)) c->armop_cci = (uint32_t)r.r[0];
+    }
     if (!(c->ccm = map_io(CCM_PHYS, 0x4000)) || !(c->anatop = map_io(ANATOP_PHYS, 0x1000)) || !(c->src = map_io(SRC_PHYS, 0x4000)) ||
         !(c->vpu = map_io(VPU_PHYS, VPU_SIZE))) {
         snprintf(why, whylen, "the VPU's registers can't be mapped");
@@ -493,7 +533,7 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
     {   /* the output buffers, for the largest picture asked for */
         uint32_t w16 = ((uint32_t)width + 15) & ~15u, h16 = ((uint32_t)height + 15) & ~15u;
         for (int i = 0; i < c->nout; i++)
-            if ((r = alloc(c, &c->out[i], w16 * h16 * 3 / 2, "picture")) != HWVIDEO_OK) {
+            if ((r = alloc_c(c, &c->out[i], w16 * h16 * 3 / 2, "picture", c->armop_cci != 0)) != HWVIDEO_OK) {
                 snprintf(why, whylen, "%s", c->err);
                 release_hw(c);
                 free_all(c);
@@ -632,11 +672,10 @@ static int start_decoding(coda *c)
     return HWVIDEO_OK;
 }
 
-/* one PIC_RUN into output buffer o: 1 if a picture came out, 0 if not, or <0 */
-static int pic_run(coda *c, int o)
+/* (hwvideo 0.3) a PIC_RUN into output buffer o started; not waited for */
+static void pic_start(coda *c, int o)
 {
-    uint32_t ysize = (uint32_t)(c->w16 * c->h16), ok;
-    int cur, disp, r, shown = 0;
+    uint32_t ysize = (uint32_t)(c->w16 * c->h16);
     for (int i = 0; i < 16; i++) wr(c->vpu, 0x1800 + 4 * (uint32_t)i, 0x4040);   /* GDI: linear */
     for (int i = 0; i < 4; i++) wr(c->vpu, 0x1840 + 4 * (uint32_t)i, 0x4040);
     for (int i = 0; i < 16; i++) wr(c->vpu, 0x1850 + 4 * (uint32_t)i, 0x4040);
@@ -655,7 +694,22 @@ static int pic_run(coda *c, int o)
     sync_to_device(c);
     wr(c->vpu, 0x1d8, 0);                      /* RET_DEC_PIC_SUCCESS */
     wr(c->vpu, 0x1c8, 0);
-    if ((r = command(c, c->eos ? STREAM_END_FLAG : 0, COMMAND_PIC_RUN)) != HWVIDEO_OK) return r;
+    cci(c, &c->out[o]);
+    c->out_state[o] = 3;                       /* (the rotator's, until the run ends) */
+    c->run_out = o;
+    c->run_t0 = now_cs();
+    command_start(c, c->eos ? STREAM_END_FLAG : 0, COMMAND_PIC_RUN);
+}
+
+/* the PIC_RUN under way, once the VPU isn't busy: 1 if a picture came
+   out, 0 if not */
+static int pic_finish(coda *c)
+{
+    uint32_t ok;
+    int cur, disp, shown = 0, o = c->run_out;
+    command_done(c);
+    c->run_out = -1;
+    c->out_state[o] = 0;
     sync_from_device(c);
     ok = rd(c->vpu, 0x1d8);
     c->dis = rd(c->vpu, BIT_FRM_DIS_FLG);
@@ -674,6 +728,7 @@ static int pic_run(coda *c, int o)
         }
     }
     if (c->display_prev >= 0 && c->display_prev < c->nframes) {   /* the rotator's copy: a frame */
+        cci(c, &c->out[o]);                    /* (what the VPU wrote, seen) */
         c->out_pts[o] = c->frame_pts[c->display_prev];
         c->out_key[o] = c->frame_key[c->display_prev];
         c->out_state[o] = 1;
@@ -708,6 +763,15 @@ int coda_receive(coda *c, coda_picture *p)
             return HWVIDEO_OK;
         }
         if (c->dead) return HWVIDEO_ERROR;
+        if (c->run_out >= 0) {                 /* a run under way: done yet? */
+            if (rd(c->vpu, BIT_BUSY)) {
+                if (now_cs() - c->run_t0 > 100)
+                    return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (PIC_RUN, PC &%X)", (unsigned)rd(c->vpu, BIT_CUR_PC));
+                return HWVIDEO_AGAIN;
+            }
+            pic_finish(c);
+            continue;
+        }
         if (c->eof) return HWVIDEO_EOF;
         if (!job_ready(c)) return HWVIDEO_AGAIN;
         if (!c->seq) {
@@ -717,7 +781,7 @@ int coda_receive(coda *c, coda_picture *p)
         }
         for (int i = 0; i < c->nout && o < 0; i++) if (!c->out_state[i]) o = i;
         if (o < 0) return HWVIDEO_AGAIN;       /* every picture buffer held: release some */
-        if ((r = pic_run(c, o)) < 0) return r;
+        pic_start(c, o);                       /* (and back round: finished already?) */
     }
 }
 
@@ -734,6 +798,8 @@ int coda_flush(coda *c)
 {
     int r = HWVIDEO_OK;
     if (c->dead) return HWVIDEO_ERROR;
+    if (run_wait(c) != HWVIDEO_OK) return HWVIDEO_ERROR;
+    if (c->run_out >= 0) { command_done(c); c->out_state[c->run_out] = 0; c->run_out = -1; }   /* (its picture forgotten) */
     if (c->seq) r = command(c, 0, COMMAND_SEQ_END);
     free_frames(c);
     for (int i = 0; i < c->nready; i++) c->out_state[c->ready[i]] = 0;
@@ -749,10 +815,11 @@ int coda_flush(coda *c)
 void coda_close(coda *c)
 {
     if (!c) return;
+    if (!c->dead && run_wait(c) == HWVIDEO_OK && c->run_out >= 0) { command_done(c); c->run_out = -1; }
     if (c->seq && !c->dead) command(c, 0, COMMAND_SEQ_END);
     release_hw(c);
     busy = 0;
-    for (int i = 0; i < MAX_OUT; i++) if (c->out_state[i] == 1) c->out_state[i] = 0;
+    for (int i = 0; i < MAX_OUT; i++) if (c->out_state[i] == 1 || c->out_state[i] == 3) c->out_state[i] = 0;
     c->closed = 1;
     if (!c->held) free_all(c);                 /* (else the last release does) */
 }

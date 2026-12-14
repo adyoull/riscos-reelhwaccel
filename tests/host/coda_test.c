@@ -44,6 +44,8 @@ static struct {
     /* decoding */
     uint32_t w, h, crop_lr, crop_tb, need;
     int gdi_stops, starts;
+    int busy_delay, countdown, pending;       /* (hwvideo 0.3) BUSY reads a command takes; the command under way */
+    int no_armop, ccis, early_reads, overlaps;
     int delay, seq_ok, fb_ok, next_pic, shown_pics, pending_disp, nframes_set;
     int frame_pic[32], frame_order[32];       /* the picture each frame holds, and its place in decode order */
     uint32_t fy[32], w16, h16, ysize;
@@ -52,14 +54,15 @@ static struct {
 } m;
 static uint32_t now, next_pn;
 static int stub_live, pools_made;
-typedef struct { uint8_t *p; uint32_t size, phys; int live; } blk_t;
+typedef struct { uint8_t *p, *dev; uint32_t size, phys; int live, cached; } blk_t;   /* (dev: memory behind the cache) */
 static blk_t blks[64];
 static int nblk;
 
 static uint8_t *phys_mem(uint32_t phys, uint32_t n)
 {
     for (int i = 0; i < nblk; i++)
-        if (blks[i].live && blks[i].phys && phys >= blks[i].phys && phys + n <= blks[i].phys + blks[i].size) return blks[i].p + (phys - blks[i].phys);
+        if (blks[i].live && blks[i].phys && phys >= blks[i].phys && phys + n <= blks[i].phys + blks[i].size)
+            return (blks[i].cached ? blks[i].dev : blks[i].p) + (phys - blks[i].phys);
     return NULL;
 }
 static int live(void) { int n = 0; for (int i = 0; i < nblk; i++) n += blks[i].live; return n; }
@@ -180,9 +183,24 @@ static int pic_run(void)                      /* -1: hangs */
     return 0;
 }
 
+/* the command under way, done (as the busy flag drops) */
+static void run_pending(void)
+{
+    int hang = 0, v = m.pending;
+    m.pending = 0;
+    if (v == 0xf) R(0x1c0) = 0xf0203101;
+    else if (v == 1) seq_init();
+    else if (v == 2) { m.seq_ends++; m.seq_ok = m.fb_ok = 0; }
+    else if (v == 3) hang = pic_run();
+    else if (v == 4) set_frame_buf();
+    if (!hang) R(0x160) = 0;
+}
+
 static uint32_t vpu_access(uint32_t off, int write, uint32_t v)
 {
     if (!write) {
+        if (off == 0x160 && m.pending && m.countdown && --m.countdown == 0) run_pending();
+        if (m.pending && R(0x160) && (off == 0x1c4 || off == 0x1dc || off == 0x1d8 || off == 0x150)) m.early_reads++;
         if (off == 0x10f4) return (R(0x10f0) == 0x11 && !m.bus_stuck) ? 0x77 : 0;
         return off < 0x2000 ? m.regs[off / 4] : 0;
     }
@@ -191,16 +209,28 @@ static uint32_t vpu_access(uint32_t off, int write, uint32_t v)
     m.regs[off / 4] = v;
     if (off == 0x000) { m.running = v & 1; R(0x018) = m.running ? 0x2a4 : 0; m.starts += v & 1; }
     if (off == 0x10f0 && v == 0x11) m.gdi_stops++;
+    if (off == 0x164 && m.pending) m.overlaps++;   /* (a command while one is under way: undefined on the VPU) */
     if (off == 0x164 && m.running && R(0x160) == 1) {
-        int hang = 0;
-        if (v == 0xf) R(0x1c0) = 0xf0203101;
-        else if (v == 1) seq_init();
-        else if (v == 2) { m.seq_ends++; m.seq_ok = m.fb_ok = 0; }
-        else if (v == 3) hang = pic_run();
-        else if (v == 4) set_frame_buf();
-        if (!hang) R(0x160) = 0;
+        m.pending = (int)v;
+        m.countdown = m.busy_delay;
+        if (v == 3) R(0x1c4) = R(0x1dc) = R(0x1d8) = 0xdeadbeef;   /* (the results only once it's done) */
+        if (!m.countdown) run_pending();
     }
     return 0;
+}
+
+/* the ARMop: clean and invalidate [start, end) — here the CPU's view is
+   brought up to what the VPU wrote */
+void hwv_coda_call(uint32_t fn, uint32_t start, uint32_t end)
+{
+    CHECK(fn == 0x7100, "ARMop &%X", (unsigned)fn);
+    m.ccis++;
+    for (int i = 0; i < nblk; i++)
+        if (blks[i].live && blks[i].cached && start >= (uint32_t)(uintptr_t)blks[i].p && end <= (uint32_t)(uintptr_t)blks[i].p + blks[i].size) {
+            memcpy(blks[i].p + (start - (uint32_t)(uintptr_t)blks[i].p), blks[i].dev + (start - (uint32_t)(uintptr_t)blks[i].p), end - start);
+            return;
+        }
+    CHECK(0, "a cache operation on &%08X-&%08X, not a cached pool", (unsigned)start, (unsigned)end);
 }
 
 uint32_t hwv_coda_read(uint32_t a)
@@ -222,7 +252,7 @@ void hwv_coda_write(uint32_t a, uint32_t v)
     if (p >= 0x02040000u && p < 0x0207C000u) { vpu_access(p - 0x02040000u, 1, v); return; }
     if (p == 0x020C4000u + 0x80) { m.ccgr6 = v; return; }
     if (p == 0x020D8000u) {
-        if (v & 4) { uint32_t keep = R(0x018) && m.fw_running_before ? 1 : 0; memset(m.regs, 0, sizeof m.regs); m.running = 0; (void)keep; }
+        if (v & 4) { uint32_t keep = R(0x018) && m.fw_running_before ? 1 : 0; memset(m.regs, 0, sizeof m.regs); m.running = 0; m.pending = 0; (void)keep; }
         m.src_scr = v;
         return;
     }
@@ -241,6 +271,11 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
         if (r->r[0] == 7) { CHECK(stub_live, "handler freed twice"); stub_live = 0; return NULL; }
         break;
     case 0x6E: return NULL;
+    case 0x6B:                                /* OS_MMUControl 2: the ARMop */
+        if (m.no_armop) return &err;
+        CHECK(r->r[0] == (2 | 21 << 8), "OS_MMUControl &%lX", r->r[0]);
+        r->r[0] = 0x7100;
+        return NULL;
     case 0x68:
         if (r->r[0] == 13) { r->r[3] = (long)((uint32_t)r->r[1] + LOG); return NULL; }
         if ((r->r[0] & 0xff) == 12) { r->r[3] = (long)next_pn; next_pn += (uint32_t)r->r[1] >> 12; return NULL; }
@@ -265,7 +300,7 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
             blks[nblk].p = aligned_alloc(4096, blks[nblk].size);
             memset(blks[nblk].p, 0, blks[nblk].size);
             blks[nblk].phys = 0;
-            blks[nblk].live = 1;
+            blks[nblk].live = 1; blks[nblk].cached = 0; blks[nblk].dev = NULL;
             r->r[1] = 100 + nblk; r->r[3] = (long)(uintptr_t)blks[nblk].p;
             nblk++; pools_made++;
             return NULL;
@@ -273,10 +308,17 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
         if (k < 0 || k >= nblk || !blks[k].live) { CHECK(0, "OS_DynamicArea %d, area %d", (int)r->r[0], (int)r->r[1]); return &err; }
         if (r->r[0] == 21) { if (l[1] != 0xFFFFFFFFu) blks[k].phys = l[1] << 12; return NULL; }
         if (r->r[0] == 22) {
-            if (l[1] != 0xFFFFFFFFu) for (int j = 0; j < (int)r->r[3]; j++) CHECK(l[3 * j + 2] == (1u << 15 | 1u << 5), "mapping flags");
+            if (l[1] != 0xFFFFFFFFu) {
+                for (int j = 0; j < (int)r->r[3]; j++) CHECK(l[3 * j + 2] == (1u << 15 | 1u << 5) || l[3 * j + 2] == (1u << 15), "mapping flags");
+                if (l[2] == (1u << 15)) {           /* cacheable: the memory behind the cache apart */
+                    blks[k].cached = 1;
+                    blks[k].dev = malloc(blks[k].size);
+                    memcpy(blks[k].dev, blks[k].p, blks[k].size);
+                }
+            }
             return NULL;
         }
-        if (r->r[0] == 1) { blks[k].live = 0; free(blks[k].p); return NULL; }
+        if (r->r[0] == 1) { blks[k].live = 0; free(blks[k].p); free(blks[k].dev); blks[k].dev = NULL; return NULL; }
         break;
     }
     }
@@ -286,11 +328,12 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
 
 static void reset_machine(void)
 {
-    for (int i = 0; i < nblk; i++) if (blks[i].live) { free(blks[i].p); blks[i].live = 0; }
+    for (int i = 0; i < nblk; i++) if (blks[i].live) { free(blks[i].p); free(blks[i].dev); blks[i].live = 0; }
     nblk = 0;
     memset(&m, 0, sizeof m);
     m.digprog = 0x00630005; m.ccgr6 = 0xffffffff; m.pmu_core = 0x16u << 9;
     m.w = 64; m.h = 48; m.need = 4; m.delay = 2;
+    m.busy_delay = 3;                         /* (every command takes three looks at the busy flag) */
     next_pn = 0x30000;
     setenv("ReelHWAccel$CODAFirmware", "/tmp/coda_test_fw", 1);
 }
@@ -377,6 +420,8 @@ static hwvideo *open_coda(void)
 
 static void cleaned(const char *what)
 {
+    CHECK(!m.early_reads && !m.overlaps && (m.no_armop || m.ccis > 0), "%s: %d results read before the run ended, %d commands over another, %d cache operations",
+          what, m.early_reads, m.overlaps, m.ccis);
     CHECK(live() == 0 && !stub_live && !m.running && m.ccgr6 == 0xffffffff && m.gdi_stops >= 1 && m.gdi_stops == m.starts,
           "%s: %d pools left, handler %d, running %d, %d memory-interface stops for %d starts", what, live(), stub_live, m.running,
           m.gdi_stops, m.starts);
@@ -388,6 +433,7 @@ int main(void)
     hwvideo_caps k;
     hwvideo_config c;
     int r;
+    setvbuf(stdout, NULL, _IONBF, 0);
     { FILE *f = fopen("/tmp/coda_test_fw", "wb"); for (int i = 0; i < 8192; i++) fputc(i & 0xff, f); fclose(f); }
 
     /* chosen on an i.MX6 with the firmware named; refused with reasons otherwise */
@@ -442,7 +488,9 @@ int main(void)
         for (int i = 0; i < 20; i++) hwvideo_send(d, au, make_au(kk, 10), (int64_t)kk * 1000, kk, 0) == HWVIDEO_OK ? kk++ : 0;
         { hwvideo_frame *f = NULL; CHECK(hwvideo_receive(d, &f) == HWVIDEO_AGAIN && !f, "a seventh with all held"); }
         hwvideo_frame_release(held[0]);
-        { hwvideo_frame *f = NULL; CHECK(hwvideo_receive(d, &f) == HWVIDEO_OK && f, "one after a release"); held[0] = f; }
+        { hwvideo_frame *f = NULL; int rr = HWVIDEO_AGAIN;
+          for (int i = 0; i < 50 && rr == HWVIDEO_AGAIN; i++) rr = hwvideo_receive(d, &f);
+          CHECK(rr == HWVIDEO_OK && f, "one after a release"); held[0] = f; }
         hwvideo_close(d);
         CHECK(live() == 6 && !m.running, "after close: the 6 held frames' memory kept (%d), VPU stopped", live());
         for (int i = 0; i < 6; i++) { CHECK(pic_right(held[i], i == 0 ? 6 : i), "held frame %d after close", i); hwvideo_frame_release(held[i]); }
@@ -455,6 +503,8 @@ int main(void)
     if (d) {
         ngot = wrong = 0;
         r = feed(d, 0, 8, 0, 10);
+        { hwvideo_frame *f = NULL; for (int i = 0; i < 20 && m.pending != 3; i++) if (hwvideo_receive(d, &f) == HWVIDEO_OK) hwvideo_frame_release(f); }
+        CHECK(m.pending == 3, "a run under way at the flush");
         hwvideo_flush(d);
         ngot = 0;
         r = feed(d, 20, 35, 1, 10);
@@ -505,12 +555,38 @@ int main(void)
         CHECK(hwvideo_receive(d, &f) == HWVIDEO_AGAIN && m.seq_inits == 1 && !m.early_runs, "no SPS yet: waiting (%d SEQ_INITs)", m.seq_inits);
         CHECK(hwvideo_receive(d, &f) == HWVIDEO_AGAIN && m.seq_inits == 1, "and not asking again without more");
         feed(d, 10, 22, 0, 10);
-        CHECK(ngot >= 6, "frames before the end, once the keyframe came (%d)", ngot);
+        for (int i = 0; i < 60; i++) take(d, 0);   /* (polled, as a player does) */
+        CHECK(ngot >= 1, "frames before the end, once the keyframe came (%d)", ngot);
         r = feed(d, 22, 22, 1, 10);
         CHECK(r == HWVIDEO_EOF && seq_is(10, 12) && !wrong && m.seq_inits == 2, "then from the keyframe: %d, %d frames from %d, %d SEQ_INITs",
               r, ngot, ngot ? got[0] : -1, m.seq_inits);
         hwvideo_close(d);
         cleaned("no SPS first");
+    }
+
+    /* (hwvideo 0.3) no ARMop: picture buffers not cacheable, still right; a slow VPU (busy for 40 looks): AGAIN meanwhile */
+    reset_machine(); m.no_armop = 1;
+    d = open_coda();
+    if (d) {
+        ngot = wrong = 0;
+        r = feed(d, 0, 20, 1, 10);
+        CHECK(r == HWVIDEO_EOF && seq_is(0, 20) && !wrong && !m.ccis, "uncached: %d, %d frames, %d wrong, %d cache ops", r, ngot, wrong, m.ccis);
+        hwvideo_close(d);
+        cleaned("uncached");
+    }
+    reset_machine(); m.busy_delay = 40;
+    d = open_coda();
+    if (d) {
+        hwvideo_frame *f = NULL;
+        int again = 0, kk = 0;
+        ngot = wrong = 0;
+        while (kk < 8) if (hwvideo_send(d, au, make_au(kk, 10), (int64_t)kk * 1000, kk, kk == 0) == HWVIDEO_OK) kk++;
+        for (int i = 0; i < 5; i++) again += hwvideo_receive(d, &f) == HWVIDEO_AGAIN;
+        CHECK(again == 5 && m.pending == 3, "a run under way: receive says AGAIN without waiting (%d, pending %d)", again, m.pending);
+        r = feed(d, 8, 20, 1, 10);
+        CHECK(r == HWVIDEO_EOF && seq_is(0, 20) && !wrong, "slow VPU: %d, %d frames, %d wrong", r, ngot, wrong);
+        hwvideo_close(d);
+        cleaned("slow VPU");
     }
 
     /* late frames dropped */

@@ -60,3 +60,21 @@ hwv_coda_copy:
         swi     0x7C
         pop     {r4-r6, pc}
         .size   hwv_coda_copy, . - hwv_coda_copy
+
+/* void hwv_coda_call(uint32_t fn, uint32_t r0, uint32_t r1): fn (a kernel
+   ARMop: here the data cache cleaned and invalidated over [r0, r1))
+   called in SVC mode, as hevcdec_svc_call */
+        .global hwv_coda_call
+        .type   hwv_coda_call, %function
+hwv_coda_call:
+        push    {r4-r6, lr}
+        mov     r4, r0
+        mov     r5, r1
+        mov     r6, r2
+        swi     0x16                            @ OS_EnterOS
+        mov     r0, r5
+        mov     r1, r6
+        blx     r4
+        swi     0x7C                            @ OS_LeaveOS
+        pop     {r4-r6, pc}
+        .size   hwv_coda_call, . - hwv_coda_call

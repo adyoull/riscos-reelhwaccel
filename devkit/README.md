@@ -32,7 +32,7 @@ so a program asks for one decoder and needn't know which:
   - `zero_copy`: default on.
   - `out_buffers`.
   - `drop_before`: an int64 pts in the packets' time base. Pictures before it are decoded but not output; a flush forgets it until it's given again.
-- **The log** (`-v verbose`) says which decoder is used ("H.264 on vcdec (hwvideo 0.2)"), or why none could be ("No hardware H.264 decoder: vcdec: no VCHIQ module (not a Pi); coda: ReelHWAccel$CODAFirmware isn't set (NXP's vpu_fw_imx6q, on an ARMX6)").
+- **The log** (`-v verbose`) says which decoder is used ("H.264 on vcdec (hwvideo 0.3)"), or why none could be ("No hardware H.264 decoder: vcdec: no VCHIQ module (not a Pi); coda: ReelHWAccel$CODAFirmware isn't set (NXP's vpu_fw_imx6q, on an ARMX6)").
 - **The ARMX6 (devkit 0.2.34, hwvideo 0.2):**
   - **How it decodes:** packets go into the VPU's stream ring as they arrive. A picture is run when Linux's driver would run one: at the end of the stream, or with two access units queued and the stream more than 512 bytes past the first one's end.
   - **Frames:** each comes from one of `out_buffers` picture buffers (default 6). Those buffers aren't cacheable yet, so reading a frame is slower than from a Pi's pools.

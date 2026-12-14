@@ -1,5 +1,22 @@
 # Changes
 
+## hwvideo 0.3: the VPU runs while the program works; cached frames (2026-12-14; devkit 0.2.35, HWVTest 0.1.1)
+
+- **Runs that don't wait (coda):**
+  - `hwvideo_receive` starts a PIC_RUN and returns AGAIN. A later call collects it once the busy flag has dropped, or says the VPU stopped answering after 1 s.
+  - So the VPU decodes while the program converts or shows the last frame, as hevcdec's pipelined mode does. Before, each call waited for its run.
+  - SEQ_INIT, SET_FRAME_BUF and SEQ_END still wait (they're rare). A flush or close first waits for a run under way.
+- **Cached picture buffers (coda):**
+  - The output pools are cacheable when the kernel's clean-and-invalidate ARMop (OS_MMUControl 2) is there; else not cacheable, as before.
+  - Each is cleaned and invalidated before the rotator writes it and again after.
+  - Reading a frame (conversion, or a player using it in place) no longer goes to uncached memory.
+- **Tests (coda_test):**
+  - Every command now takes three looks at the busy flag. The results appear only when it drops: reading one earlier, or starting a command over another, is a failure.
+  - Cached pools have memory behind the cache, which the CPU sees only after the ARMop.
+  - New cases: no ARMop (uncached, still right); a slow VPU (AGAIN without waiting); a flush with a run under way.
+  - 22 mutants: 20 caught, 2 equivalent.
+- **HWVTest 0.1.1:** rebuilt with hwvideo 0.3 (to measure the overlap on the ARMX6).
+
 ## hwvideo 0.2: the i.MX6's VPU (coda backend), devkit 0.2.34, HWVTest 0.1 (2026-12-14)
 
 - **`hwvideo/coda.c` (+ `coda.h`, `coda_svc.S`), in libhwvideo.a:** H.264 on the ARMX6's VPU as a stream decoder.
