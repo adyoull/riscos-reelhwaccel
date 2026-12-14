@@ -16,6 +16,10 @@
 - **Tests (coda_test):** after each case the program's kept state is given back (`hwvideo_close_all`) before the fake is checked clean.
   - New cases: a second decoder (nothing loaded again, no new memory); a larger stream next (new frames, the small ones given back); a smaller one (the larger reused); a seek reusing the frames; the VPU reset meanwhile (loaded again); `CODAKeep` 0; a hang (nothing kept); HWVTest `-r 3`.
   - 10 new mutants: 9 caught, 1 equivalent (a reused buffer reporting its whole size).
+- **On the ARMX6 (HWVTest 0.1.3, 1080p, three decoders in turn, 30 pictures each; ReelEGL and TubeSearch running):** every picture exactly as FFmpeg's in every round.
+  - First decoder: opened in 240 cs, frames ready in 248 cs, first picture at 514 cs.
+  - Second and third: opened in 0 cs, the 6 frames reused (0 cs), first picture at 43-44 cs.
+  - With `CODAKeep` 0, every decoder as the first: first picture at 475-489 cs.
 - **HWVTest 0.1.3:** `-r n` runs n decoders in turn and says, each round, how long the open took and the time to the first picture. Test runs 1080p `-r 3` with and without `CODAKeep` (instead of the cached comparison, settled in 0.3).
 
 ## hwvideo 0.3: the VPU runs while the program works; cached frames (2026-12-14; devkit 0.2.35, HWVTest 0.1.1)
