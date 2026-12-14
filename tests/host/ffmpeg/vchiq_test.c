@@ -56,14 +56,16 @@ static int got_is(int from, int n)
 
 typedef struct { AVFormatContext *fmt; AVCodecContext *dec; AVPacket *pkt; AVFrame *frame; int tb_frame; } run_t;
 
-static int pci_option;                       /* open_file: -pci_memory 1 */
+static int pci_option;                       /* open_file: -pci_memory 1 (h264_vchiq's only) */
+static const char *dec_name = "h264_vchiq";  /* (hwvideo 0.1) or h264_reelhw: the same cases through hwvideo */
+static int reelhw;
 static int copy_option;                      /* open_file: -zero_copy 0 */
 static int open_file(run_t *r)
 {
-    const AVCodec *c = avcodec_find_decoder_by_name("h264_vchiq");
+    const AVCodec *c = avcodec_find_decoder_by_name(dec_name);
     int e;
     memset(r, 0, sizeof *r);
-    if (!c) { printf("FAIL: no h264_vchiq decoder\n"); fails++; return -1; }
+    if (!c) { printf("FAIL: no %s decoder\n", dec_name); fails++; return -1; }
     if ((e = avformat_open_input(&r->fmt, "/tmp/mmaldecode_test.mp4", NULL, NULL)) < 0 ||
         (e = avformat_find_stream_info(r->fmt, NULL)) < 0) return e;
     r->dec = avcodec_alloc_context3(c);
@@ -118,7 +120,7 @@ static int decode(run_t *r, int stop)
 /* a decoder opened for these parameters only (no file) */
 static int open_bare(AVCodecContext **dec, int w, int h, int profile, const uint8_t *extra, int extra_size)
 {
-    const AVCodec *c = avcodec_find_decoder_by_name("h264_vchiq");
+    const AVCodec *c = avcodec_find_decoder_by_name(dec_name);
     *dec = avcodec_alloc_context3(c);
     (*dec)->width = w;
     (*dec)->height = h;
@@ -143,10 +145,13 @@ static int make_au(uint8_t *b, int k)
     return n + 41 + 13 * k;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     run_t r;
     int e;
+    const char *me = "vchiq_test";
+
+    if (argc > 1) { dec_name = argv[1]; reelhw = !strcmp(dec_name, "h264_reelhw"); me = "vchiq_test h264_reelhw"; }
 
     av_log_set_level(getenv("VCHIQ_TEST_VERBOSE") ? AV_LOG_VERBOSE : AV_LOG_QUIET);
     fake_vc_make_mp4();
@@ -216,7 +221,7 @@ int main(void)
     CHECK(e == 0, "open, pci_memory: %d", e);
     if (!e) {
         e = decode(&r, 0);
-        CHECK(e == AVERROR_EOF && got_is(0, 12) && !wrong && !*fake_vc_var("pmp_invalidates") && !*fake_vc_var("pmp_made"),
+        CHECK(e == AVERROR_EOF && got_is(0, 12) && !wrong && (reelhw || (!*fake_vc_var("pmp_invalidates") && !*fake_vc_var("pmp_made"))),
               "pci_memory: %d, %d frames, %d wrong, %d cleans, %d pools", e, ngot, wrong, *fake_vc_var("pmp_invalidates"),
               *fake_vc_var("pmp_made"));
     }
@@ -417,6 +422,7 @@ int main(void)
     CHECK(fake_vc_cleaned("error"), "error: not cleaned up");
 
     CHECK(fake_vc_fails() == 0, "the fake reported %d failures", fake_vc_fails());
-    printf(fails ? "vchiq_test: %d failures\n" : "vchiq_test: all passed\n", fails);
+    if (fails) printf("%s: %d failures\n", me, fails);
+    else printf("%s: all passed\n", me);
     return fails != 0;
 }

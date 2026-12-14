@@ -137,6 +137,10 @@ hwvideo_frame *hwvideo_frame_from_hevcdec(struct hevcdec_frame *f, int x, int y,
 
 /* frames, from either kind */
 void hwvideo_frame_info_get(const hwvideo_frame *f, hwvideo_frame_info *info);
+/* the frame's own planes, to read in place (no copy), while it's held:
+   HWVIDEO_OK for an I420 frame of the decoder's (vcdec's), else
+   HWVIDEO_UNSUPPORTED (convert it instead) */
+int hwvideo_frame_planes(const hwvideo_frame *f, const uint8_t *planes[3], int strides[3]);
 int hwvideo_frame_done(hwvideo_frame *f);          /* 1 ready, 0 not yet: never waits */
 int hwvideo_frame_prepare(hwvideo_frame *f);       /* 1 ready (and readable on any core), 0 not yet */
 int hwvideo_frame_to_i420(hwvideo_frame *f, uint8_t *const planes[3], const int strides[3]);

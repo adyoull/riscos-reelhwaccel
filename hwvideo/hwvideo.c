@@ -12,7 +12,36 @@
 #include "kernel.h"
 #include "hwvideo.h"
 #include "../vcdec/vcdec.h"
+#ifndef HWVIDEO_NO_HEVC
 #include "../hevcdec/hwhevcdec.h"
+#else                                   /* (built without the HEVC block: H.264 only, no libhevcdec needed;
+                                           every hevcdec call refuses) */
+typedef struct hevcdec hevcdec;
+typedef struct hevcdec_frame hevcdec_frame;
+typedef struct { int width, height, bit_depth, pipelined; void (*log)(void *, const char *); void *log_handle; } hevcdec_config;
+typedef struct { unsigned waits, cs_wait; } hevcdec_stats;
+#define HEVCDEC_OK 0
+#define HEVCDEC_UNSUPPORTED -2
+static void hevcdec_config_init(hevcdec_config *c) { memset(c, 0, sizeof *c); }
+static int hevcdec_open(hevcdec **d, const hevcdec_config *c) { (void)d; (void)c; return HEVCDEC_UNSUPPORTED; }
+static const char *hevcdec_open_error(void) { return "not in this build (H.264 only)"; }
+static void hevcdec_close(hevcdec *d) { (void)d; }
+static const char *hevcdec_error(const hevcdec *d) { (void)d; return ""; }
+static void hevcdec_get_stats(const hevcdec *d, hevcdec_stats *s) { (void)d; memset(s, 0, sizeof *s); }
+static hevcdec *hevcdec_frame_decoder(const hevcdec_frame *f) { (void)f; return NULL; }
+static int hevcdec_frame_done(hevcdec *d, const hevcdec_frame *f) { (void)d; (void)f; return 1; }
+static int hevcdec_frame_prepare(hevcdec *d, const hevcdec_frame *f) { (void)d; (void)f; return -1; }
+#define NO_HEVC_CONV(name, T) static int name(hevcdec *d, const hevcdec_frame *f, T *const p[3], const int s[3], int x, int y, int w, \
+    int h) { (void)d; (void)f; (void)p; (void)s; (void)x; (void)y; (void)w; (void)h; return HEVCDEC_UNSUPPORTED; }
+#define NO_HEVC_ONLY(name, T) static int name(const hevcdec_frame *f, T *const p[3], const int s[3], int x, int y, int w, int h) \
+    { (void)f; (void)p; (void)s; (void)x; (void)y; (void)w; (void)h; return HEVCDEC_UNSUPPORTED; }
+NO_HEVC_CONV(hevcdec_frame_to_i420, uint8_t)
+NO_HEVC_CONV(hevcdec_frame_to_i420_half, uint8_t)
+NO_HEVC_CONV(hevcdec_frame_to_i420_16, uint16_t)
+NO_HEVC_ONLY(hevcdec_frame_to_i420_only, uint8_t)
+NO_HEVC_ONLY(hevcdec_frame_to_i420_half_only, uint8_t)
+NO_HEVC_ONLY(hevcdec_frame_to_i420_16_only, uint16_t)
+#endif
 
 #ifdef HWVIDEO_HOST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);   /* the host tests' fake RISC OS */
@@ -91,8 +120,12 @@ static const char *backend_why_not(const backend_t *b, const hwvideo_config *c)
     if (c->bit_depth > 8 && !b->depth10) return "not 10-bit";
     if (c->features & ~b->features) return "a feature asked for it hasn't";
     switch (b->backend) {
-    case HWVIDEO_BACKEND_VCDEC:
     case HWVIDEO_BACKEND_HEVCDEC:
+#ifdef HWVIDEO_NO_HEVC
+        return "not in this build (H.264 only)";
+#endif
+        /* fall through */
+    case HWVIDEO_BACKEND_VCDEC:
         /* (a Pi: the VideoCore's VCHIQ; the HEVC block itself is checked at open) */
         return module_present("VCHIQ") ? NULL : "no VCHIQ module (not a Pi)";
     case HWVIDEO_BACKEND_CODA:
@@ -360,6 +393,13 @@ hwvideo_frame *hwvideo_frame_from_hevcdec(hevcdec_frame *hf, int x, int y, int w
 /* ---- frames ---- */
 
 void hwvideo_frame_info_get(const hwvideo_frame *f, hwvideo_frame_info *info) { *info = f->info; }
+
+int hwvideo_frame_planes(const hwvideo_frame *f, const uint8_t *planes[3], int strides[3])
+{
+    if (!f->hold) return HWVIDEO_UNSUPPORTED;
+    for (int i = 0; i < 3; i++) { planes[i] = f->p[i]; strides[i] = f->s[i]; }
+    return HWVIDEO_OK;
+}
 
 int hwvideo_frame_done(hwvideo_frame *f)
 {

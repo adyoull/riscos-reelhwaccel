@@ -15,7 +15,7 @@ CROSS=$CROSS "$TOP/vcdec/build.sh" "$TMP/build"
 cp "$TMP/build/libvcdec.a" "$D/lib/"
 cp "$TOP/vcdec/vcdec.h" "$TOP/vcdec/vcenc.h" "$D/include/"
 cp "$TOP/ffmpeg/0001-avcodec-h264_vchiq.patch" "$TOP/ffmpeg/0002-avcodec-hevc_hwdec.patch" \
-  "$TOP/ffmpeg/0003-avcodec-h264_encvchiq.patch" "$D/ffmpeg/"
+  "$TOP/ffmpeg/0003-avcodec-h264_encvchiq.patch" "$TOP/ffmpeg/0004-avcodec-h264_reelhw.patch" "$D/ffmpeg/"
 CROSS=$CROSS "$TOP/hevcdec/build.sh" "$TMP/hbuild"
 cp "$TMP/hbuild/libhevcdec.a" "$D/lib/"
 cp "$TOP/hevcdec/hwhevcdec.h" "$TOP/hevcdec/hevc_ctrls.h" "$D/include/"

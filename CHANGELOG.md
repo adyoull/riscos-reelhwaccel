@@ -1,6 +1,24 @@
 # Changes
 
-## hwvideo 0.1: one interface over the hardware decoders (2026-12-14; devkit 0.2.33 to come)
+## Devkit 0.2.33: h264_reelhw, H.264 on whichever hardware decoder the machine has (2026-12-14)
+
+- **`ffmpeg/reelhwdec.c` → patch 0004 (`ffmpeg/mkpatch-reelhw.sh`):** FFmpeg's `h264_reelhw` decoder over hwvideo.
+  - As `h264_vchiq` otherwise: Annex B in, YUV420P frames out (the decoder's own buffers held by default, else converted), a flush is a seek, ENOSYS at open when no decoder here can take the stream.
+  - Options: `backend` (vcdec or coda; else this machine's, or `ReelHWAccel$Backend`), `zero_copy`, `out_buffers`, `drop_before` (given to hwvideo when it changes, again after a flush).
+  - The log names the decoder used, or why none could be.
+  - `--enable-reelhw`; link `-lhwvideo -lhevcdec -lvcdec`.
+  - Applies after 0001, before or after 0002 and 0003 (all four orders checked).
+- **hwvideo:**
+  - `hwvideo_frame_planes`: a held I420 frame's planes in place, for zero copy.
+  - Built with `HWVIDEO_NO_HEVC`, it is H.264 only: the hevcdec calls refuse, and no libhevcdec is needed (the FFmpeg host tests use this).
+- **Devkit 0.2.33:** libhwvideo.a, hwvideo.h and patch 0004; the README has an hwvideo / h264_reelhw section.
+- **Tests:**
+  - `tests/host/ffmpeg/run.sh` builds FFmpeg with 0001 and 0004 and runs `vchiq_test` twice, the second time through `h264_reelhw`. Every case is the same, except that `pci_memory` is h264_vchiq's only.
+  - It also runs `ffmpeg -c:v h264_reelhw` whole, with `-ss`, and with `-zero_copy 0` (the checksums as h264_vchiq's).
+  - With `ReelHWAccel$Backend=coda` the decoder is refused, and says why.
+  - Two mutants caught (the copy path, the flush).
+
+## hwvideo 0.1: one interface over the hardware decoders (2026-12-14)
 
 The owner asked for ReelHWAccel to be hardware-decoder agnostic, "just uses the right one on the right system". The plan is in docs/HWVIDEO.md.
 

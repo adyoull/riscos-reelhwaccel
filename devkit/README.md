@@ -11,6 +11,35 @@ H.264 on the VideoCore:
 | `include/hwhevcdec.h`, `include/hevc_ctrls.h`, `lib/libhevcdec.a` | hevcdec: the Pi 4's HEVC block (rpivid), driven directly from user mode, fed V4L2 stateless HEVC controls. GCCSDK GCC 10, ARMv7, hard float, NEON. |
 | `ffmpeg/0002-avcodec-hevc_hwdec.patch` | FFmpeg 5.1.10's `hevc_hwdec` hwaccel and decoder on top of hevcdec. Apply after 0001; it applies on top of riscos-ffmpeg's series too. |
 | `ffmpeg/0003-avcodec-h264_encvchiq.patch` | (0.2.12; renamed in 0.2.14) FFmpeg 5.1.10's `h264_encvchiq` encoder on top of vcenc. Apply after 0001, before or after 0002. |
+| `include/hwvideo.h`, `lib/libhwvideo.a` | (0.2.33) hwvideo: one interface over the hardware decoders, using the one this machine has. GCCSDK GCC 10, ARMv7, hard float. |
+| `ffmpeg/0004-avcodec-h264_reelhw.patch` | (0.2.33) FFmpeg 5.1.10's `h264_reelhw` decoder on top of hwvideo. Apply after 0001, before or after 0002 and 0003. |
+
+## hwvideo and h264_reelhw (0.2.33)
+
+`h264_reelhw` decodes H.264 on whichever hardware decoder the machine has,
+so a program asks for one decoder and needn't know which:
+
+| Machine | Decoder used |
+|---|---|
+| Raspberry Pi (VCHIQ) | the VideoCore (vcdec): the same as `h264_vchiq` |
+| R-Comp ARMX6 (i.MX6) | the VPU (coda): not yet, so refused for now |
+| Anything else | refused, so the caller uses `h264` |
+
+- **Configure:** `--enable-reelhw` (GPL), with the devkit's include and lib. Link `-lhwvideo -lhevcdec -lvcdec`.
+- **As `h264_vchiq`:** the same frames, refusals (AVERROR(ENOSYS) at open, so the caller can open `h264`), waiting and seeking.
+- **Options:**
+  - `backend`: `vcdec` or `coda`; empty means this machine's. The system variable `ReelHWAccel$Backend` does the same for any program.
+  - `zero_copy`: default on.
+  - `out_buffers`.
+  - `drop_before`: an int64 pts in the packets' time base. Pictures before it are decoded but not output; a flush forgets it until it's given again.
+- **The log** (`-v verbose`) says which decoder is used ("H.264 on vcdec (hwvideo 0.1)"), or why none could be ("No hardware H.264 decoder: vcdec: no VCHIQ module (not a Pi); coda: not in this version").
+- **`h264_vchiq` stays** as it is, for programs that ask for the VideoCore by name.
+- **hwvideo on its own:**
+  - `hwvideo_probe` and `hwvideo_open` choose the backend.
+  - Stream decoders use `hwvideo_send` and `hwvideo_receive`.
+  - Frames from any decoder are read with `hwvideo_frame_*`: done, prepare, to I420 whole or halved, 16-bit, the planes in place, release.
+  - The HEVC block is driven by FFmpeg's parser, so `hevc_hwdec` keeps its own API. `hwvideo_frame_from_hevcdec` hands its frames out the same way.
+  - See `hwvideo.h`.
 
 ## FFmpeg
 

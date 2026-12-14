@@ -1,0 +1,384 @@
+/*
+ * h264_reelhw: H.264 decoded by whichever hardware decoder this RISC OS
+ * machine has, through riscos-reelhwaccel's hwvideo: the VideoCore on a
+ * Raspberry Pi (vcdec), the i.MX6's VPU on an ARMX6 (coda, when hwvideo
+ * has it). The program doesn't need to know which.
+ *
+ * As h264_vchiq: the packets go to the decoder as Annex B access units
+ * (h264_mp4toannexb), each with its pts; the pictures come back in display
+ * order with their pts as YUV420P frames. By default (zero_copy) a frame's
+ * planes are the decoder's own picture buffer, held until the frame is
+ * freed (read only); when a frame can't be read in place it is converted
+ * into an ordinary frame. Free frames in the thread that decodes.
+ *
+ * It waits for the hardware only when its input is full or at the end of
+ * the stream. drop_before (in the packets' time base) has late pictures
+ * decoded but not output. It refuses (AVERROR(ENOSYS), so the caller can
+ * use the h264 decoder instead) streams no decoder here can do: profiles
+ * other than Baseline, Main and High, 10-bit or 4:2:2, too big, or no
+ * hardware. ReelHWAccel$Backend (or the backend option) names one.
+ *
+ * Copyright (C) 2026 Andrew Youll
+ *
+ * This file is part of FFmpeg's RISC OS port.
+ *
+ * It is free software; you can redistribute it and/or modify it under the
+ * terms of version 2 of the GNU General Public License as published by
+ * the Free Software Foundation. (GPL version 2 only, as riscos-reelhwaccel:
+ * see its README.)
+ *
+ * It is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
+ * for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with it; if not, write to the Free Software Foundation, Inc., 51
+ * Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+#include <hwvideo.h>
+
+#include "libavutil/opt.h"
+#include "libavutil/pixdesc.h"
+#include "libavutil/time.h"
+#include "avcodec.h"
+#include "codec_internal.h"
+#include "decode.h"
+#include "internal.h"
+#include "profiles.h"
+
+#define WAIT_US 5000000                     /* no progress for this long while waiting: an error */
+
+typedef struct ReelHWContext {
+    const AVClass *class;
+    hwvideo *d;
+    hwvideo_caps caps;
+    AVPacket *pkt;                          /* the packet waiting for room in the decoder */
+    uint8_t *ps;                            /* Annex B SPS and PPS from extradata, for keyframes */
+    int ps_size;                            /* without their own */
+    uint8_t *join;
+    int join_size;
+    int draining, eos_sent;
+    int failed;                             /* the AVERROR every call returns from now on */
+    int64_t drop_set;                       /* the drop_before given to hwvideo */
+    char *backend;                          /* option: "" any, "vcdec", "coda" */
+    int zero_copy;                          /* option */
+    int out_buffers;                        /* option */
+    int64_t drop_before;                    /* option */
+} ReelHWContext;
+
+static void reelhw_log(void *h, const char *text)
+{
+    av_log(h, AV_LOG_VERBOSE, "%s\n", text);
+}
+
+static int map_result(AVCodecContext *avctx, ReelHWContext *s, int r, const char *what)
+{
+    if (r == HWVIDEO_UNSUPPORTED) {
+        av_log(avctx, AV_LOG_ERROR, "%s: not for the %s decoder: %s\n", what, s->caps.name, hwvideo_error(s->d));
+        return s->failed = AVERROR(ENOSYS);
+    }
+    av_log(avctx, AV_LOG_ERROR, "%s: %s\n", what, hwvideo_error(s->d));
+    return s->failed = AVERROR_EXTERNAL;
+}
+
+/* the H.264 profile (from the codec parameters or an avcC): 0 if the
+   hardware decoders do it */
+static int check_profile(AVCodecContext *avctx)
+{
+    const uint8_t *x = avctx->extradata;
+    int profile = avctx->profile;
+    if (profile == FF_PROFILE_UNKNOWN && x && avctx->extradata_size >= 2 && x[0] == 1)
+        profile = x[1];                     /* avcC: AVCProfileIndication */
+    if (profile != FF_PROFILE_UNKNOWN) {
+        profile &= ~(FF_PROFILE_H264_CONSTRAINED | FF_PROFILE_H264_INTRA);
+        if (profile != FF_PROFILE_H264_BASELINE && profile != FF_PROFILE_H264_MAIN &&
+            profile != FF_PROFILE_H264_HIGH) {
+            av_log(avctx, AV_LOG_VERBOSE, "H.264 profile %d: not for the hardware decoders\n", profile);
+            return AVERROR(ENOSYS);
+        }
+    }
+    if (avctx->pix_fmt != AV_PIX_FMT_NONE && avctx->pix_fmt != AV_PIX_FMT_YUV420P &&
+        avctx->pix_fmt != AV_PIX_FMT_YUVJ420P) {
+        av_log(avctx, AV_LOG_VERBOSE, "%s: not for the hardware decoders\n", av_get_pix_fmt_name(avctx->pix_fmt));
+        return AVERROR(ENOSYS);
+    }
+    return 0;
+}
+
+static av_cold int reelhw_close(AVCodecContext *avctx)
+{
+    ReelHWContext *s = avctx->priv_data;
+    hwvideo_close(s->d);
+    s->d = NULL;
+    av_packet_free(&s->pkt);
+    av_freep(&s->ps);
+    av_freep(&s->join);
+    return 0;
+}
+
+static av_cold int reelhw_init(AVCodecContext *avctx)
+{
+    ReelHWContext *s = avctx->priv_data;
+    hwvideo_config c;
+    int r, w = avctx->coded_width ? avctx->coded_width : avctx->width;
+    int h = avctx->coded_height ? avctx->coded_height : avctx->height;
+
+    if ((r = check_profile(avctx)) < 0)
+        return r;
+    if (w <= 0 || h <= 0) {
+        av_log(avctx, AV_LOG_ERROR, "The stream's size is needed to open a hardware decoder\n");
+        return AVERROR(EINVAL);
+    }
+    if (!(s->pkt = av_packet_alloc()))
+        return AVERROR(ENOMEM);
+    if (avctx->extradata_size > 4 && avctx->extradata[0] != 1) {
+        if (!(s->ps = av_memdup(avctx->extradata, avctx->extradata_size)))
+            return AVERROR(ENOMEM);
+        s->ps_size = avctx->extradata_size;
+    }
+    hwvideo_config_init(&c);
+    c.codec = HWVIDEO_H264;
+    c.width = w;
+    c.height = h;
+    c.out_buffers = s->out_buffers ? s->out_buffers : s->zero_copy ? 6 : 3;
+    c.log = reelhw_log;
+    c.log_handle = avctx;
+    if (s->backend && *s->backend) {
+        if (!strcmp(s->backend, "vcdec")) c.backend = HWVIDEO_BACKEND_VCDEC;
+        else if (!strcmp(s->backend, "coda")) c.backend = HWVIDEO_BACKEND_CODA;
+        else {
+            av_log(avctx, AV_LOG_ERROR, "backend %s: vcdec or coda\n", s->backend);
+            return AVERROR(EINVAL);
+        }
+    }
+    r = hwvideo_open(&s->d, &c);
+    if (r != HWVIDEO_OK) {
+        av_log(avctx, r == HWVIDEO_UNSUPPORTED ? AV_LOG_VERBOSE : AV_LOG_ERROR, "No hardware H.264 decoder: %s\n",
+               hwvideo_open_error());
+        return r == HWVIDEO_UNSUPPORTED || r == HWVIDEO_EINVAL ? AVERROR(ENOSYS) : AVERROR_EXTERNAL;
+    }
+    hwvideo_get_caps(s->d, &s->caps);
+    s->drop_set = AV_NOPTS_VALUE;
+    avctx->pix_fmt = AV_PIX_FMT_YUV420P;
+    av_log(avctx, AV_LOG_VERBOSE, "H.264 on %s (hwvideo %s), %dx%d, %d buffers%s\n", s->caps.name, HWVIDEO_VERSION, w, h,
+           c.out_buffers, s->zero_copy ? ", zero-copy" : "");
+    return 0;
+}
+
+/* has this access unit an SPS (NAL type 7)? */
+static int has_sps(const uint8_t *p, int n)
+{
+    for (int i = 0; i + 3 < n; i++)
+        if (!p[i] && !p[i + 1] && p[i + 2] == 1) {
+            if ((p[i + 3] & 31) == 7)
+                return 1;
+            i += 2;
+        }
+    return 0;
+}
+
+/* the waiting packet to the decoder: 1 sent (or dropped), 0 no room, <0 error */
+static int send_pkt(AVCodecContext *avctx, ReelHWContext *s)
+{
+    const uint8_t *data = s->pkt->data;
+    int size = s->pkt->size, r;
+    unsigned flags = s->pkt->flags & AV_PKT_FLAG_KEY ? HWVIDEO_KEYFRAME : 0;
+
+    if (s->ps && (flags & HWVIDEO_KEYFRAME) && !has_sps(data, size)) {
+        if (s->join_size < s->ps_size + size) {
+            av_freep(&s->join);
+            s->join_size = 0;
+            if (!(s->join = av_malloc(s->ps_size + size)))
+                return AVERROR(ENOMEM);
+            s->join_size = s->ps_size + size;
+        }
+        memcpy(s->join, s->ps, s->ps_size);
+        memcpy(s->join + s->ps_size, data, size);
+        data = s->join;
+        size += s->ps_size;
+    }
+    r = hwvideo_send(s->d, data, size, s->pkt->pts, s->pkt->dts, flags);
+    if (r == HWVIDEO_AGAIN)
+        return 0;
+    if (r == HWVIDEO_EINVAL) {              /* (an access unit too big for the decoder: dropped) */
+        av_log(avctx, AV_LOG_WARNING, "A packet dropped: %s\n", hwvideo_error(s->d));
+    } else if (r != HWVIDEO_OK) {
+        return map_result(avctx, s, r, "Sending");
+    }
+    av_packet_unref(s->pkt);
+    return 1;
+}
+
+/* a held frame's AVFrame freed: the picture back to the decoder */
+static void release_frame(void *opaque, uint8_t *data)
+{
+    hwvideo_frame_release(opaque);
+}
+
+static int output_frame(AVCodecContext *avctx, ReelHWContext *s, AVFrame *frame, hwvideo_frame *f)
+{
+    hwvideo_frame_info in;
+    const uint8_t *planes[3];
+    int strides[3], r;
+
+    hwvideo_frame_info_get(f, &in);
+    if (in.width != avctx->width || in.height != avctx->height) {
+        if ((r = ff_set_dimensions(avctx, in.width, in.height)) < 0) {
+            hwvideo_frame_release(f);
+            return r;
+        }
+    }
+    avctx->pix_fmt = AV_PIX_FMT_YUV420P;
+    if (s->zero_copy && hwvideo_frame_planes(f, planes, strides) == HWVIDEO_OK) {
+        const uint8_t *end = planes[0];     /* (the buffer: every plane, so each is inside it) */
+        for (int i = 0; i < 3; i++) {
+            const uint8_t *e = planes[i] + strides[i] * (i ? (in.height + 1) / 2 : in.height);
+            if (e > end)
+                end = e;
+        }
+        frame->buf[0] = av_buffer_create((uint8_t *)planes[0], end - planes[0], release_frame, f, AV_BUFFER_FLAG_READONLY);
+        if (!frame->buf[0]) {
+            hwvideo_frame_release(f);
+            return AVERROR(ENOMEM);
+        }
+        if ((r = ff_decode_frame_props(avctx, frame)) < 0) {
+            av_frame_unref(frame);
+            return r;
+        }
+        for (int i = 0; i < 3; i++) {
+            frame->data[i] = (uint8_t *)planes[i];
+            frame->linesize[i] = strides[i];
+        }
+        frame->width = in.width;
+        frame->height = in.height;
+        frame->format = AV_PIX_FMT_YUV420P;
+    } else {                                /* converted into an ordinary frame */
+        if ((r = ff_get_buffer(avctx, frame, 0)) < 0) {
+            hwvideo_frame_release(f);
+            return r;
+        }
+        r = hwvideo_frame_to_i420(f, frame->data, frame->linesize);
+        hwvideo_frame_release(f);
+        if (r != HWVIDEO_OK) {
+            av_frame_unref(frame);
+            return map_result(avctx, s, r, "Converting");
+        }
+    }
+    frame->pts = in.pts == HWVIDEO_NOPTS ? AV_NOPTS_VALUE : in.pts;
+    frame->pkt_dts = AV_NOPTS_VALUE;
+    frame->key_frame = !!(in.flags & HWVIDEO_FRAME_KEYFRAME);
+    frame->pict_type = frame->key_frame ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    return 0;
+}
+
+static int reelhw_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+{
+    ReelHWContext *s = avctx->priv_data;
+    int64_t t0 = 0;
+    int r;
+
+    if (s->failed) {
+        av_packet_unref(s->pkt);
+        r = ff_decode_get_packet(avctx, s->pkt);
+        av_packet_unref(s->pkt);
+        return r == AVERROR_EOF ? AVERROR_EOF : r == AVERROR(EAGAIN) ? s->failed : r < 0 ? r : s->failed;
+    }
+    if (s->drop_before != s->drop_set) {    /* (the option may be changed between calls) */
+        s->drop_set = s->drop_before;
+        hwvideo_drop_before(s->d, s->drop_before == AV_NOPTS_VALUE ? HWVIDEO_NOPTS : s->drop_before);
+    }
+    for (;;) {
+        hwvideo_frame *f;
+        int progress = 0;
+        r = hwvideo_receive(s->d, &f);
+        if (r == HWVIDEO_OK)
+            return output_frame(avctx, s, frame, f);
+        if (r == HWVIDEO_EOF)
+            return AVERROR_EOF;
+        if (r < 0)
+            return map_result(avctx, s, r, "Decoding");
+        if (!s->pkt->size && !s->draining) {
+            r = ff_decode_get_packet(avctx, s->pkt);
+            if (r == AVERROR_EOF) {
+                s->draining = 1;
+            } else if (r == AVERROR(EAGAIN)) {
+                return AVERROR(EAGAIN);
+            } else if (r < 0) {
+                return r;
+            }
+        }
+        if (s->pkt->size) {
+            if ((r = send_pkt(avctx, s)) < 0)
+                return r;
+            progress = r;
+        } else if (s->draining && !s->eos_sent) {
+            r = hwvideo_send_eos(s->d);
+            if (r == HWVIDEO_OK) {
+                s->eos_sent = progress = 1;
+            } else if (r != HWVIDEO_AGAIN) {
+                return map_result(avctx, s, r, "Sending the end of the stream");
+            }
+        }
+        if (progress) {
+            t0 = 0;
+        } else if (!t0) {
+            t0 = av_gettime_relative();
+        } else if (av_gettime_relative() - t0 > WAIT_US) {
+            av_log(avctx, AV_LOG_ERROR, "No picture from %s in %d s\n", s->caps.name, WAIT_US / 1000000);
+            return s->failed = AVERROR_EXTERNAL;
+        }
+    }
+}
+
+static void reelhw_flush(AVCodecContext *avctx)
+{
+    ReelHWContext *s = avctx->priv_data;
+    int r;
+    av_packet_unref(s->pkt);
+    s->draining = s->eos_sent = 0;
+    s->drop_set = AV_NOPTS_VALUE;           /* (a flush forgets it: given again at the next call) */
+    if (!s->failed && (r = hwvideo_flush(s->d)) != HWVIDEO_OK)
+        map_result(avctx, s, r, "Flushing");
+}
+
+#define OFFSET(x) offsetof(ReelHWContext, x)
+#define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
+static const AVOption options[] = {
+    { "backend", "the hardware decoder: vcdec (the VideoCore) or coda (the i.MX6's VPU); empty: this machine's",
+      OFFSET(backend), AV_OPT_TYPE_STRING, { .str = "" }, 0, 0, VD },
+    { "zero_copy", "frames are the decoder's own picture buffers, not copies", OFFSET(zero_copy),
+      AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
+    { "out_buffers", "the decoder's picture buffers (0: 6 with zero_copy, else 3)", OFFSET(out_buffers),
+      AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 16, VD },
+    { "drop_before", "pictures before this pts (the packets' time base) decoded but not output", OFFSET(drop_before),
+      AV_OPT_TYPE_INT64, { .i64 = AV_NOPTS_VALUE }, INT64_MIN, INT64_MAX, VD },
+    { NULL }
+};
+
+static const AVClass reelhw_class = {
+    .class_name = "h264_reelhw",
+    .item_name  = av_default_item_name,
+    .option     = options,
+    .version    = LIBAVUTIL_VERSION_INT,
+};
+
+const FFCodec ff_h264_reelhw_decoder = {
+    .p.name         = "h264_reelhw",
+    .p.long_name    = NULL_IF_CONFIG_SMALL("H.264 on RISC OS's hardware decoder (riscos-reelhwaccel's hwvideo)"),
+    .p.type         = AVMEDIA_TYPE_VIDEO,
+    .p.id           = AV_CODEC_ID_H264,
+    .priv_data_size = sizeof(ReelHWContext),
+    .init           = reelhw_init,
+    .close          = reelhw_close,
+    FF_CODEC_RECEIVE_FRAME_CB(reelhw_receive_frame),
+    .flush          = reelhw_flush,
+    .bsfs           = "h264_mp4toannexb",
+    .p.priv_class   = &reelhw_class,
+    .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING | AV_CODEC_CAP_HARDWARE,
+    .caps_internal  = FF_CODEC_CAP_SETS_PKT_DTS | FF_CODEC_CAP_INIT_CLEANUP,
+    .p.pix_fmts     = (const enum AVPixelFormat[]) { AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE },
+    .p.profiles     = NULL_IF_CONFIG_SMALL(ff_h264_profiles),
+    .p.wrapper_name = "reelhw",
+};
