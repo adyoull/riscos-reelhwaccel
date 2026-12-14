@@ -9,6 +9,8 @@ TOP=$(cd "$HERE/.." && pwd)
 O=${1:?usage: hwvideo/build.sh OUTDIR}
 mkdir -p "$O"
 ${CROSS}gcc -O2 -march=armv7-a -mfpu=vfpv3 -mfloat-abi=hard -fstack-clash-protection -Wall -Wextra -c -o "$O/hwvideo.o" "$HERE/hwvideo.c"
+${CROSS}gcc -O2 -march=armv7-a -mfpu=vfpv3 -mfloat-abi=hard -fstack-clash-protection -Wall -Wextra -c -o "$O/coda.o" "$HERE/coda.c"
+${CROSS}gcc -march=armv7-a -mfpu=vfpv3 -mfloat-abi=hard -c -o "$O/coda_svc.o" "$HERE/coda_svc.S"
 rm -f "$O/libhwvideo.a"
-${CROSS}ar rcs "$O/libhwvideo.a" "$O/hwvideo.o"
+${CROSS}ar rcs "$O/libhwvideo.a" "$O/hwvideo.o" "$O/coda.o" "$O/coda_svc.o"
 cp "$HERE/hwvideo.h" "$O/"

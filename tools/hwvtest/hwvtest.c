@@ -1,0 +1,237 @@
+/*
+ * hwvtest - hwvideo (riscos-reelhwaccel's one interface over the hardware
+ * decoders) on the machine it runs on: an H.264 stream (Annex B) fed to
+ * hwvideo an access unit at a time, as FFmpeg's h264_reelhw does, every
+ * picture checked against FFmpeg's checksums. The decoder used is the
+ * machine's own: the VideoCore on a Pi, the VPU on an ARMX6 (with NXP's
+ * firmware named by ReelHWAccel$CODAFirmware).
+ *
+ *   hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] clip.h264 [expected.crc]
+ *      -o file   also add the report to file
+ *      -m n      stop after n pictures
+ *      -b name   that backend only (else this machine's)
+ *      -H        hold frames: up to 3 held at once, released oldest first
+ *
+ * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
+ */
+#include <errno.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "kernel.h"
+#include "../../hwvideo/hwvideo.h"
+
+#define HWVTEST_VERSION "0.1"
+
+#ifdef PROBE_TEST
+_kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
+#else
+static _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r) { return _kernel_swi(n, r, r); }
+#endif
+
+static FILE *out2;
+static void say(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    if (out2) { va_start(ap, fmt); vfprintf(out2, fmt, ap); va_end(ap); }
+}
+
+static uint32_t now_cs(void)
+{
+    _kernel_swi_regs r;
+    memset(&r, 0, sizeof r);
+    probe_swi(0x42, &r);                  /* OS_ReadMonotonicTime */
+    return (uint32_t)r.r[0];
+}
+
+static void hv_log(void *h, const char *t) { (void)h; if (getenv("HWVTest$Verbose")) say("  (%s)\n", t); }
+
+static uint32_t adler(uint32_t a, const uint8_t *p, size_t n)
+{
+    uint32_t s1 = a & 0xFFFF, s2 = a >> 16;
+    while (n) {
+        size_t k = n < 5552 ? n : 5552;
+        n -= k;
+        while (k--) { s1 += *p++; s2 += s1; }
+        s1 %= 65521; s2 %= 65521;
+    }
+    return s2 << 16 | s1;
+}
+
+/* the stream's access units: each starts at an access unit delimiter, SPS,
+   PPS or SEI after a slice, or at a slice whose first_mb_in_slice is 0 */
+static size_t *au_off;
+static int nau;
+static int split(const uint8_t *s, size_t n)
+{
+    int cap = 0, slice = 0;
+    nau = 0;
+    for (size_t i = 0; i + 4 < n; i++) {
+        int t, first;
+        if (s[i] || s[i + 1] || s[i + 2] != 1) continue;
+        t = s[i + 3] & 31;
+        first = (t == 1 || t == 5) && (s[i + 4] & 0x80);
+        if (nau == 0 || (slice && (t == 9 || t == 7 || t == 8 || t == 6 || first))) {
+            size_t at = i > 0 && !s[i - 1] ? i - 1 : i;   /* (a four-byte start code) */
+            if (nau == cap && !(au_off = realloc(au_off, (size_t)(cap = cap ? cap * 2 : 256) * sizeof *au_off))) return -1;
+            au_off[nau] = nau == 0 ? 0 : at;
+            nau++;
+            slice = 0;
+        }
+        if (t == 1 || t == 5) slice = 1;
+        i += 2;
+    }
+    if (nau == cap && !(au_off = realloc(au_off, (size_t)(cap + 1) * sizeof *au_off))) return -1;
+    au_off[nau] = n;
+    return 0;
+}
+
+static uint32_t *want;
+static int nwant, want_w, want_h;
+static int read_crc(const char *name)
+{
+    FILE *f = fopen(name, "r");
+    char line[256];
+    int cap = 0;
+    nwant = want_w = want_h = 0;
+    if (!f) { say("Can't read the checksums %s (%s)\n", name, strerror(errno)); return -1; }
+    while (fgets(line, sizeof line, f)) {
+        char *x;
+        if (line[0] == '#') { sscanf(line, "#dimensions 0: %dx%d", &want_w, &want_h); continue; }
+        if (!(x = strstr(line, "0x"))) continue;
+        if (nwant == cap && !(want = realloc(want, (size_t)(cap = cap ? cap * 2 : 256) * sizeof *want))) { fclose(f); return -1; }
+        want[nwant++] = (uint32_t)strtoul(x, NULL, 16);
+    }
+    fclose(f);
+    return 0;
+}
+
+int probe_main(int argc, char **argv)
+{
+    const char *report = NULL, *clip = NULL, *crc = NULL, *backend = NULL;
+    int maxpics = 0, hold = 0, ret = 1, shown = 0, right = 0, wrong = 0, k = 0, eos = 0, r = 0, spins = 0;
+    uint8_t *s = NULL, *pic = NULL;
+    long len = 0;
+    FILE *f;
+    hwvideo *d = NULL;
+    hwvideo_config c;
+    hwvideo_caps caps;
+    hwvideo_frame *held[3];
+    int nheld = 0;
+    uint32_t t0, cs_send = 0, cs_recv = 0;
+    out2 = NULL; want = NULL; au_off = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i], *n = i + 1 < argc ? argv[i + 1] : NULL;
+        if (!strcmp(a, "-o") && n) { report = n; i++; }
+        else if (!strcmp(a, "-m") && n) { maxpics = atoi(n); i++; }
+        else if (!strcmp(a, "-b") && n) { backend = n; i++; }
+        else if (!strcmp(a, "-H")) hold = 1;
+        else if (!clip) clip = a;
+        else if (!crc) crc = a;
+        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] clip.h264 [expected.crc]\n"); return 2; }
+    }
+    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] clip.h264 [expected.crc]\n"); return 2; }
+    if (report) out2 = fopen(report, "a");
+    say("\n==== HWVTest %s (hwvideo %s): %s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "");
+    if (!(f = fopen(clip, "rb")) || fseek(f, 0, SEEK_END) || (len = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) ||
+        !(s = malloc((size_t)len)) || fread(s, 1, (size_t)len, f) != (size_t)len) {
+        say("Can't read %s (%s)\n\nResult: not decoded\n", clip, f ? "short" : strerror(errno));
+        if (f) fclose(f);
+        goto out;
+    }
+    fclose(f);
+    if (split(s, (size_t)len) || nau < 1) { say("Not an H.264 stream\n\nResult: not decoded\n"); goto out; }
+    if (crc && read_crc(crc)) goto out;
+    hwvideo_config_init(&c);
+    c.codec = HWVIDEO_H264;
+    c.width = want_w ? want_w : 1920;
+    c.height = want_h ? want_h : 1088;
+    c.out_buffers = hold ? 6 : 0;
+    c.log = hv_log;
+    if (backend) c.backend = !strcmp(backend, "coda") ? HWVIDEO_BACKEND_CODA : HWVIDEO_BACKEND_VCDEC;
+    say("Stream: %ld bytes, %d access units%s\n", len, nau, crc ? "" : " (no checksums: not checked)");
+    if (hwvideo_probe(&c, &caps) != HWVIDEO_OK) {
+        say("No hardware decoder: %s\n\nResult: no decoder here\n", caps.why_not);
+        goto out;
+    }
+    t0 = now_cs();
+    if ((r = hwvideo_open(&d, &c)) != HWVIDEO_OK) {
+        say("Open: %d, %s\n\nResult: not opened\n", r, hwvideo_open_error());
+        goto out;
+    }
+    hwvideo_get_caps(d, &caps);
+    say("Decoder: %s, opened in %u cs\n", caps.name, (unsigned)(now_cs() - t0));
+    pic = malloc((size_t)c.width * (size_t)c.height * 2);
+    while (spins++ < 2000000) {
+        hwvideo_frame *fr;
+        if (k < nau) {                        /* the next access unit, while there's room */
+            t0 = now_cs();
+            r = hwvideo_send(d, s + au_off[k], au_off[k + 1] - au_off[k], (int64_t)k * 1000, k, 0);
+            cs_send += now_cs() - t0;
+            if (r == HWVIDEO_OK) k++;
+            else if (r != HWVIDEO_AGAIN) { say("Send %d: %d, %s\n", k, r, hwvideo_error(d)); break; }
+        } else if (!eos) {
+            if ((r = hwvideo_send_eos(d)) != HWVIDEO_OK) { say("End of stream: %d, %s\n", r, hwvideo_error(d)); break; }
+            eos = 1;
+        }
+        t0 = now_cs();
+        r = hwvideo_receive(d, &fr);
+        cs_recv += now_cs() - t0;
+        if (r == HWVIDEO_OK) {
+            hwvideo_frame_info in;
+            uint8_t *pl[3];
+            int st[3];
+            size_t ysz;
+            uint32_t a;
+            hwvideo_frame_info_get(fr, &in);
+            ysz = (size_t)in.width * (size_t)in.height;
+            pl[0] = pic; pl[1] = pic + ysz; pl[2] = pl[1] + (size_t)((in.width + 1) / 2) * (size_t)((in.height + 1) / 2);
+            st[0] = in.width; st[1] = st[2] = (in.width + 1) / 2;
+            if (hwvideo_frame_to_i420(fr, pl, st) != HWVIDEO_OK) { say("Picture %d: not converted\n", shown); wrong++; }
+            a = adler(0, pic, ysz + 2 * (size_t)st[1] * (size_t)((in.height + 1) / 2));
+            if (crc && shown < nwant && a == want[shown]) right++;
+            else if (crc) {
+                int j = -1;
+                for (int q = 0; q < nwant && j < 0; q++) if (want[q] == a) j = q;
+                if (wrong++ < 10) {
+                    if (j >= 0) say("Picture %d: FFmpeg's picture %d (out of order)\n", shown, j);
+                    else say("Picture %d (%dx%d): checksum &%08X, FFmpeg's &%08X\n", shown, in.width, in.height, (unsigned)a,
+                             (unsigned)(shown < nwant ? want[shown] : 0));
+                }
+            }
+            if (shown == 0) say("First picture: %dx%d\n", in.width, in.height);
+            shown++;
+            if (hold) {                       /* (up to three held, the oldest released) */
+                if (nheld == 3) { hwvideo_frame_release(held[0]); memmove(held, held + 1, 2 * sizeof held[0]); nheld--; }
+                held[nheld++] = fr;
+            } else hwvideo_frame_release(fr);
+            if (maxpics && shown >= maxpics) { r = HWVIDEO_EOF; break; }
+        } else if (r == HWVIDEO_EOF) break;
+        else if (r != HWVIDEO_AGAIN) { say("Receive: %d, %s\n", r, hwvideo_error(d)); break; }
+    }
+    while (nheld) hwvideo_frame_release(held[--nheld]);
+    say("Decoded: %d pictures; %u cs in send, %u cs in receive (%u.%u pictures a second)\n", shown, (unsigned)cs_send,
+        (unsigned)cs_recv, cs_send + cs_recv ? (unsigned)(shown * 100 / (cs_send + cs_recv)) : 0u,
+        cs_send + cs_recv ? (unsigned)(shown * 1000 / (cs_send + cs_recv) % 10) : 0u);
+    if (crc) say("FFmpeg's: %d pictures; exactly the same: %d, different: %d, missing: %d\n", nwant, right, wrong,
+                 !maxpics && shown < nwant ? nwant - shown : 0);
+    ret = r != HWVIDEO_EOF || (crc && (wrong || (!maxpics && shown != nwant) || right != shown));
+    say("\nResult: %s\n", r != HWVIDEO_EOF ? "the decode went wrong (see above)" : !crc ? "OK - decoded (not checked)" :
+        ret ? "pictures differ from FFmpeg's (see above)" : "OK - every picture exactly as FFmpeg's");
+out:
+    hwvideo_close(d);
+    free(pic); free(s); free(want); free(au_off);
+    want = NULL; au_off = NULL;
+    if (out2) fclose(out2);
+    out2 = NULL;
+    return ret;
+}
+
+#ifndef PROBE_TEST
+int main(int argc, char **argv) { atexit(hwvideo_close_all); return probe_main(argc, argv); }
+#endif

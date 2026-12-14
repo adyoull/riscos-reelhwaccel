@@ -1,0 +1,760 @@
+/*
+ * coda.c - hwvideo's backend for the i.MX6's VPU (Chips&Media CODA960) on
+ * RISC OS (the R-Comp ARMX6): H.264 as a stream decoder.
+ *
+ * As Linux's coda driver (drivers/media/platform/chips-media/coda:
+ * coda_hw_init, coda_check_firmware, and coda-bit.c's decoder), and as
+ * CODAProbe 0.02, which decoded every picture of three clips exactly as
+ * FFmpeg on an ARMX6, now fed as packets arrive:
+ *  - access units are copied into a ring (the stream buffer) and their
+ *    ends and pts kept ("metas", as Linux's);
+ *  - a picture is run (PIC_RUN) only when Linux's coda_job_ready would:
+ *    at the end of the stream, or with two access units queued and the
+ *    stream more than 512 bytes past the first one's end; a run that
+ *    neither decoded nor showed anything holds until more arrives;
+ *  - the decoded picture takes the first meta's pts; the rotator copies
+ *    out the picture the run before chose, into one of out_buffers
+ *    user-readable buffers, which is the frame given (held until
+ *    released); a frame copied out is freed in FRM_DIS_FLG;
+ *  - a flush ends the sequence (SEQ_END) and starts again at the next
+ *    keyframe's SPS.
+ * Polled (the busy flag, at most a second a command); the firmware
+ * (NXP's vpu_fw_imx6q, named by ReelHWAccel$CODAFirmware) is loaded at
+ * open and the VPU stopped at close. One decoder at a time.
+ *
+ * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
+ */
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "kernel.h"
+#include "hwvideo.h"
+#include "coda.h"
+#include "../common/contig.h"
+
+#ifdef HWVIDEO_HOST
+_kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
+static _kernel_oserror *cswi(int n, _kernel_swi_regs *r) { return probe_swi(n, r); }
+#else
+static _kernel_oserror *cswi(int n, _kernel_swi_regs *r) { return _kernel_swi(n, r, r); }
+#endif
+uint32_t hwv_coda_read(uint32_t addr);
+void hwv_coda_write(uint32_t addr, uint32_t value);
+
+#define OS_ReadMonotonicTime 0x42
+#define OS_Memory            0x68
+#define OS_Module            0x1E
+#define OS_DynamicArea       0x66
+#define OS_SynchroniseCodeAreas 0x6E
+#define DA_NOT_DRAGGABLE     (1u << 7)
+#define DA_SPECIFIC_PAGES    (1u << 8)
+#define DA_PMP               (1u << 20)
+#define PAGE_NOT_CACHEABLE   (1u << 5)
+#define PAGE_LOCK            (1u << 15)
+
+/* the i.MX6 (imx6qdl.dtsi) */
+#define CCM_PHYS     0x020C4000u
+#define ANATOP_PHYS  0x020C8000u
+#define SRC_PHYS     0x020D8000u
+#define VPU_PHYS     0x02040000u
+#define VPU_SIZE     0x3C000u
+#define CCM_CCGR6    0x080
+#define CCGR6_VPU    (3u << 14)
+#define ANATOP_PMU_REG_CORE 0x140
+#define ANATOP_DIGPROG      0x260
+#define SRC_SCR      0x000
+#define SRC_SCR_VPU  (1u << 2)
+
+/* the CODA960 (coda_regs.h) */
+#define BIT_CODE_RUN       0x000
+#define BIT_CODE_DOWN      0x004
+#define BIT_INT_CLEAR      0x00c
+#define BIT_CODE_RESET     0x014
+#define BIT_CUR_PC         0x018
+#define BIT_CODE_BUF_ADDR  0x100
+#define BIT_WORK_BUF_ADDR  0x104
+#define BIT_PARA_BUF_ADDR  0x108
+#define BIT_STREAM_CTRL    0x10c
+#define BIT_FRAME_MEM_CTRL 0x110
+#define BIT_BIT_STREAM_PARAM 0x114
+#define BIT_TEMP_BUF_ADDR  0x118
+#define BIT_RD_PTR         0x120
+#define BIT_WR_PTR         0x124
+#define BIT_AXI_SRAM_USE   0x140
+#define BIT_FRM_DIS_FLG    0x150
+#define BIT_BUSY           0x160
+#define BIT_RUN_COMMAND    0x164
+#define BIT_RUN_INDEX      0x168
+#define BIT_RUN_COD_STD    0x16c
+#define BIT_INT_ENABLE     0x170
+#define BIT_INT_REASON     0x174
+#define BIT_RUN_AUX_STD    0x178
+#define CMD_FIRMWARE_VERNUM 0x1c0
+#define COMMAND_SEQ_INIT   1
+#define COMMAND_SEQ_END    2
+#define COMMAND_PIC_RUN    3
+#define COMMAND_SET_FRAME_BUF 4
+#define COMMAND_FIRMWARE_GET 0xf
+#define STREAM_END_FLAG    (1u << 2)
+#define DEC_SEQ_INIT_ESCAPE 1u
+#define FRAME_ENABLE_BWB   (1u << 12)
+#define CODA_960           0xf020
+#define ISRAM_HALFWORDS    2048
+#define TEMPBUF_SIZE       (204 * 1024)
+#define MAX_FRAMES         19
+#define MAX_OUT            16
+#define PARA_BUF_SIZE      (10 * 1024)
+#define WORK_BUF_SIZE      (80 * 1024 + 512 * 1024)
+#ifndef CODA_BB_SIZE
+#define CODA_BB_SIZE       (4u << 20)       /* the stream ring: a power of two (the host tests use a small one) */
+#endif
+#define BB_SIZE            CODA_BB_SIZE
+#define NMETA              64
+#define GDI_WPROT_ERR_CLR  0x10a0
+#define GDI_WPROT_RGN_EN   0x10ac
+#define GDI_BUS_CTRL       0x10f0
+#define GDI_BUS_STATUS     0x10f4
+
+typedef struct { void *p; uint32_t phys, size, area, pages; } buf_t;
+typedef struct { uint32_t end; int64_t pts; int key; } meta_t;
+
+struct coda {
+    uint32_t ccm, anatop, src, vpu;
+    uint32_t gate_was;
+    int gate_ours, running, dead, closed, held;
+    buf_t code, temp, bb, work, para, slice, fb[MAX_FRAMES], out[MAX_OUT];
+    int nout, out_state[MAX_OUT];           /* 0 free, 1 ready (not yet received), 2 held */
+    int64_t out_pts[MAX_OUT];
+    int out_key[MAX_OUT];
+    int ready[MAX_OUT], nready;             /* received in this order */
+    uint32_t in, outpos;                    /* stream bytes written, and read by the VPU (mod 2^32) */
+    meta_t meta[NMETA];
+    int mhead, mcount;
+    int64_t frame_pts[MAX_FRAMES];
+    int frame_key[MAX_FRAMES];
+    int seq, framebufs, nframes, hold, eos, eof;
+    uint32_t hold_in, dis;
+    int display_prev;
+    int w, h, w16, h16, vw, vh, left, top;  /* (w, h: the size asked for; w16, h16 the stream's) */
+    void (*log)(void *, const char *);
+    void *log_handle;
+    char err[256];
+};
+
+static int busy;                            /* (one decoder at a time) */
+
+static void coda_log(coda *c, const char *fmt, ...)
+{
+    char t[256];
+    va_list ap;
+    if (!c->log) return;
+    va_start(ap, fmt);
+    vsnprintf(t, sizeof t, fmt, ap);
+    va_end(ap);
+    c->log(c->log_handle, t);
+}
+
+static int fail(coda *c, int r, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(c->err, sizeof c->err, fmt, ap);
+    va_end(ap);
+    coda_log(c, "coda: %s", c->err);
+    if (r == HWVIDEO_ERROR) c->dead = 1;
+    return r;
+}
+
+static uint32_t now_cs(void)
+{
+    _kernel_swi_regs r;
+    memset(&r, 0, sizeof r);
+    cswi(OS_ReadMonotonicTime, &r);
+    return (uint32_t)r.r[0];
+}
+
+static uint32_t map_io(uint32_t phys, uint32_t size)
+{
+    _kernel_swi_regs r;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 13; r.r[1] = (long)phys; r.r[2] = (long)size;
+    if (cswi(OS_Memory, &r)) return 0;
+    return (uint32_t)r.r[3];
+}
+
+static uint32_t rd(uint32_t base, uint32_t off) { return hwv_coda_read(base + off); }
+static void wr(uint32_t base, uint32_t off, uint32_t v) { hwv_coda_write(base + off, v); }
+
+/* ---- memory: Physical Memory Pools of contiguous pages, user readable
+   and writable, not cacheable (as hevcdec's; common/contig.h) ---- */
+
+static uint32_t pool_stub;
+static int pools_live;
+
+static _kernel_oserror *cswi_c(int n, _kernel_swi_regs *r) { return cswi(n, r); }
+
+/* the handler given back once no pool needs it */
+static void stub_check(void)
+{
+    _kernel_swi_regs r;
+    if (pools_live || !pool_stub) return;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 7; r.r[2] = (long)pool_stub;
+    cswi(OS_Module, &r);
+    pool_stub = 0;
+}
+
+static void pool_free(buf_t *b)
+{
+    _kernel_swi_regs r;
+    uint32_t *l;
+    if (!b->p) return;
+    if ((l = b->pages ? malloc(b->pages * 12) : NULL) != NULL) {
+        for (uint32_t j = 0; j < b->pages; j++) { l[3 * j] = j; l[3 * j + 1] = 0xFFFFFFFFu; l[3 * j + 2] = 0; }
+        memset(&r, 0, sizeof r);
+        r.r[0] = 22; r.r[1] = (long)b->area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)b->pages;
+        cswi(OS_DynamicArea, &r);
+        r.r[0] = 21; r.r[1] = (long)b->area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)b->pages;
+        cswi(OS_DynamicArea, &r);
+        free(l);
+    }
+    memset(&r, 0, sizeof r);
+    r.r[0] = 1; r.r[1] = (long)b->area;
+    cswi(OS_DynamicArea, &r);
+    memset(b, 0, sizeof *b);
+    pools_live--;
+    stub_check();
+}
+
+static const char *pool_alloc(buf_t *b, uint32_t size, const char *name)
+{
+    _kernel_swi_regs r;
+    uint32_t pages = (size + 4095) >> 12, first, *l, phys[2];
+    contig_app_page app = contig_read_app_page(cswi_c);
+    const char *no;
+    memset(b, 0, sizeof *b);
+    if (!pool_stub) {
+        memset(&r, 0, sizeof r);
+        r.r[0] = 6; r.r[3] = 8;
+        if (cswi(OS_Module, &r)) return "no RMA";
+        pool_stub = (uint32_t)r.r[2];
+        hwv_coda_write(pool_stub, 0xe1a0f00eu);   /* MOV PC, R14 (twice), in SVC mode */
+        hwv_coda_write(pool_stub + 4, 0xe1a0f00eu);
+        memset(&r, 0, sizeof r);
+        r.r[0] = 1; r.r[1] = (long)pool_stub; r.r[2] = (long)(pool_stub + 4);
+        cswi(OS_SynchroniseCodeAreas, &r);
+    }
+    if (!(l = malloc(pages * 12))) return "out of memory";
+    memset(&r, 0, sizeof r);
+    r.r[0] = 0; r.r[1] = -1; r.r[2] = 0; r.r[3] = -1;
+    r.r[4] = (long)(DA_SPECIFIC_PAGES | DA_PMP | DA_NOT_DRAGGABLE);
+    r.r[5] = (long)(pages << 12); r.r[6] = (long)pool_stub; r.r[7] = 0;
+    r.r[8] = (long)(uintptr_t)name; r.r[9] = (long)pages;
+    if (cswi(OS_DynamicArea, &r)) { free(l); stub_check(); return "no Physical Memory Pool"; }
+    b->area = (uint32_t)r.r[1];
+    b->p = (void *)(uintptr_t)(uint32_t)r.r[3];
+    pools_live++;
+    if ((no = contig_recommend(cswi_c, pages, 0xFFFFFFFFu, &app, &first)) != NULL) { free(l); pool_free(b); return no; }
+    for (uint32_t j = 0; j < pages; j++) { l[3 * j] = j; l[3 * j + 1] = first + j; l[3 * j + 2] = PAGE_LOCK; }
+    memset(&r, 0, sizeof r);
+    r.r[0] = 21; r.r[1] = (long)b->area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)pages;
+    if (cswi(OS_DynamicArea, &r)) { free(l); pool_free(b); return "its pages couldn't be claimed"; }
+    b->pages = pages;
+    for (uint32_t j = 0; j < pages; j++) { l[3 * j] = j; l[3 * j + 1] = j; l[3 * j + 2] = PAGE_LOCK | PAGE_NOT_CACHEABLE; }
+    memset(&r, 0, sizeof r);
+    r.r[0] = 22; r.r[1] = (long)b->area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)pages;
+    if (cswi(OS_DynamicArea, &r)) { free(l); pool_free(b); return "its pages couldn't be mapped"; }
+    free(l);
+    for (int k = 0; k < 2; k++) {
+        uint32_t blk[3] = { 0, (uint32_t)(uintptr_t)b->p + (k ? (pages - 1) << 12 : 0), 0 };
+        memset(&r, 0, sizeof r);
+        r.r[0] = 0x2200; r.r[1] = (long)(uintptr_t)blk; r.r[2] = 1;
+        if (cswi(OS_Memory, &r)) { pool_free(b); return "OS_Memory 0 refused"; }
+        phys[k] = blk[2];
+    }
+    if (phys[1] != phys[0] + ((pages - 1) << 12)) { pool_free(b); return "the pages weren't contiguous"; }
+    b->phys = phys[0];
+    b->size = size;
+    return NULL;
+}
+
+static int alloc(coda *c, buf_t *b, uint32_t size, const char *name)
+{
+    const char *no = pool_alloc(b, size, name);
+    if (no) return fail(c, HWVIDEO_UNSUPPORTED, "no memory for the %s (%u KB): %s", name, (unsigned)(size >> 10), no);
+    return HWVIDEO_OK;
+}
+
+/* ---- the VPU ---- */
+
+static int wait_not_busy(coda *c)
+{
+    uint32_t t0 = now_cs();
+    while (rd(c->vpu, BIT_BUSY)) if (now_cs() - t0 > 100) return -1;
+    return 0;
+}
+
+static int src_reset(coda *c)
+{
+    uint32_t t0;
+    wr(c->src, SRC_SCR, rd(c->src, SRC_SCR) | SRC_SCR_VPU);
+    t0 = now_cs();
+    while (rd(c->src, SRC_SCR) & SRC_SCR_VPU) if (now_cs() - t0 > 10) return -1;
+    return 0;
+}
+
+/* as coda_hw_reset: the memory interface stopped first; then the BIT
+   processor and the VPU reset */
+static void vpu_stop(coda *c)
+{
+    uint32_t v, t0;
+    if (!c->running) return;
+    wr(c->vpu, GDI_BUS_CTRL, 0x11);
+    t0 = now_cs();
+    while (rd(c->vpu, GDI_BUS_STATUS) != 0x77) if (now_cs() - t0 > 10) { coda_log(c, "coda: the VPU's memory interface didn't stop"); break; }
+    wr(c->vpu, BIT_CODE_RUN, 0);
+    v = rd(c->vpu, BIT_CODE_RESET);
+    wr(c->vpu, BIT_CODE_RESET, v | 1);
+    wr(c->vpu, BIT_CODE_RESET, v & ~1u);
+    if (src_reset(c)) coda_log(c, "coda: the VPU's reset (SRC) didn't finish");
+    wr(c->vpu, GDI_BUS_CTRL, 0);
+    c->running = 0;
+}
+
+static int command(coda *c, uint32_t param, uint32_t cmd)
+{
+    wr(c->vpu, BIT_BIT_STREAM_PARAM, param);
+    wr(c->vpu, BIT_FRM_DIS_FLG, c->dis);
+    wr(c->vpu, BIT_FRAME_MEM_CTRL, FRAME_ENABLE_BWB);
+    wr(c->vpu, BIT_WORK_BUF_ADDR, c->work.phys);
+    wr(c->vpu, GDI_WPROT_ERR_CLR, 1);
+    wr(c->vpu, GDI_WPROT_RGN_EN, 0);
+    wr(c->vpu, BIT_BUSY, 1);
+    wr(c->vpu, BIT_RUN_INDEX, 0);
+    wr(c->vpu, BIT_RUN_COD_STD, 0);         /* H.264 decode */
+    wr(c->vpu, BIT_RUN_AUX_STD, 0);
+    wr(c->vpu, BIT_RUN_COMMAND, cmd);
+    if (wait_not_busy(c)) return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (command %u, PC &%X)", (unsigned)cmd,
+                                      (unsigned)rd(c->vpu, BIT_CUR_PC));
+    wr(c->vpu, BIT_INT_REASON, 0);
+    wr(c->vpu, BIT_INT_CLEAR, 1);
+    return HWVIDEO_OK;
+}
+
+/* the firmware: as coda_hw_init (CODAProbe -f) */
+static int load_firmware(coda *c, const char *name)
+{
+    FILE *f = fopen(name, "rb");
+    uint8_t *raw = NULL;
+    uint32_t n, *img, vernum;
+    long len = 0;
+    int native, r = HWVIDEO_OK;
+    if (!f || fseek(f, 0, SEEK_END) || (len = ftell(f)) < 4096 || fseek(f, 0, SEEK_SET) || !(raw = malloc((size_t)len)) ||
+        fread(raw, 1, (size_t)len, f) != (size_t)len) {
+        r = fail(c, HWVIDEO_UNSUPPORTED, "can't read the firmware %s (%s)", name, f ? "too short" : strerror(errno));
+        free(raw);
+        if (f) fclose(f);
+        return r;
+    }
+    fclose(f);
+    {   /* an "MX" header skipped; native order reordered (Linux's coda_copy_firmware) */
+        const uint8_t *s = raw;
+        size_t sz = (size_t)len;
+        if (s[0] == 'M' && s[1] == 'X') { s += 16; sz -= 16; }
+        n = (uint32_t)(sz / 4) & ~1u;
+        native = s[0] == 0x0e && s[1] == 0xe4;
+        if ((r = alloc(c, &c->code, n * 4, "VPU firmware")) != HWVIDEO_OK) { free(raw); return r; }
+        img = c->code.p;
+        for (uint32_t i = 0; i < n; i += 2) {
+            uint32_t a, b;
+            memcpy(&a, s + 4 * i, 4);
+            memcpy(&b, s + 4 * i + 4, 4);
+            if (native) { img[i] = (b << 16) | (b >> 16); img[i + 1] = (a << 16) | (a >> 16); }
+            else { img[i] = a; img[i + 1] = b; }
+        }
+        free(raw);
+    }
+    if ((r = alloc(c, &c->temp, TEMPBUF_SIZE, "VPU work")) != HWVIDEO_OK) return r;
+    if (src_reset(c)) return fail(c, HWVIDEO_ERROR, "the VPU's reset (SRC) didn't finish");
+    {
+        const uint16_t *p = c->code.p;
+        for (uint32_t i = 0; i < ISRAM_HALFWORDS; i++) wr(c->vpu, BIT_CODE_DOWN, (i << 16) | p[(i & ~3u) + 3 - (i & 3)]);
+    }
+    for (int i = 0; i < 64; i++) wr(c->vpu, BIT_CODE_BUF_ADDR + 4 * (uint32_t)i, 0);
+    wr(c->vpu, BIT_TEMP_BUF_ADDR, c->temp.phys);
+    wr(c->vpu, BIT_BIT_STREAM_PARAM, 0);
+    wr(c->vpu, BIT_CODE_BUF_ADDR, c->code.phys);
+    wr(c->vpu, BIT_CODE_RUN, 0);
+    wr(c->vpu, BIT_STREAM_CTRL, 1u << 3);
+    wr(c->vpu, BIT_FRAME_MEM_CTRL, FRAME_ENABLE_BWB);
+    wr(c->vpu, BIT_AXI_SRAM_USE, 0);
+    wr(c->vpu, BIT_INT_ENABLE, 0);
+    {
+        uint32_t v = rd(c->vpu, BIT_CODE_RESET);
+        wr(c->vpu, BIT_CODE_RESET, v | 1);
+        wr(c->vpu, BIT_CODE_RESET, v & ~1u);
+    }
+    c->running = 1;
+    wr(c->vpu, BIT_CODE_RUN, 1);
+    wr(c->vpu, CMD_FIRMWARE_VERNUM, 0);
+    if ((r = command(c, 0, COMMAND_FIRMWARE_GET)) != HWVIDEO_OK) return r;
+    vernum = rd(c->vpu, CMD_FIRMWARE_VERNUM);
+    if (vernum >> 16 != CODA_960) return fail(c, HWVIDEO_UNSUPPORTED, "the firmware says product &%04X, not a CODA960", (unsigned)(vernum >> 16));
+    coda_log(c, "coda: CODA960, firmware %u.%u.%u", (unsigned)(vernum >> 12 & 15), (unsigned)(vernum >> 8 & 15), (unsigned)(vernum & 255));
+    return HWVIDEO_OK;
+}
+
+const char *coda_why_not(void)
+{
+    static char why[200];
+    const char *fw = getenv("ReelHWAccel$CODAFirmware");
+    FILE *f;
+    uint32_t anatop, digprog;
+    if (!fw || !*fw) return "ReelHWAccel$CODAFirmware isn't set (NXP's vpu_fw_imx6q, on an ARMX6)";
+    if (!(f = fopen(fw, "rb"))) { snprintf(why, sizeof why, "can't read the firmware %s", fw); return why; }
+    fclose(f);
+    if (!(anatop = map_io(ANATOP_PHYS, 0x1000))) return "the i.MX6's registers can't be mapped";
+    digprog = rd(anatop, ANATOP_DIGPROG);
+    if (digprog >> 16 != 0x63 && digprog >> 16 != 0x61) { snprintf(why, sizeof why, "not an i.MX6 (DIGPROG &%08X)", (unsigned)digprog); return why; }
+    return NULL;
+}
+
+static void free_frames(coda *c)
+{
+    for (int i = 0; i < MAX_FRAMES; i++) pool_free(&c->fb[i]);
+    pool_free(&c->slice);
+    c->framebufs = 0;
+}
+
+/* everything but the output buffers still held */
+static void release_hw(coda *c)
+{
+    vpu_stop(c);
+    free_frames(c);
+    pool_free(&c->bb); pool_free(&c->work); pool_free(&c->para);
+    pool_free(&c->code); pool_free(&c->temp);
+    if (c->gate_ours) { wr(c->ccm, CCM_CCGR6, (rd(c->ccm, CCM_CCGR6) & ~CCGR6_VPU) | c->gate_was); c->gate_ours = 0; }
+}
+
+static void free_all(coda *c)
+{
+    for (int i = 0; i < MAX_OUT; i++) pool_free(&c->out[i]);
+    free(c);
+}
+
+int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(void *, const char *), void *log_handle,
+              char *why, size_t whylen)
+{
+    coda *c;
+    const char *no = coda_why_not();
+    int r;
+    *out = NULL;
+    if (no) { snprintf(why, whylen, "%s", no); return HWVIDEO_UNSUPPORTED; }
+    if (busy) { snprintf(why, whylen, "the VPU is in use by another decoder"); return HWVIDEO_UNSUPPORTED; }
+    if (width > 1920 || height > 1088) { snprintf(why, whylen, "%dx%d: at most 1920x1088", width, height); return HWVIDEO_UNSUPPORTED; }
+    if (!(c = calloc(1, sizeof *c))) { snprintf(why, whylen, "out of memory"); return HWVIDEO_ERROR; }
+    c->log = log; c->log_handle = log_handle;
+    c->w = width; c->h = height;
+    c->nout = out_buffers < 2 ? 2 : out_buffers > MAX_OUT ? MAX_OUT : out_buffers;
+    c->display_prev = -1;
+    if (!(c->ccm = map_io(CCM_PHYS, 0x4000)) || !(c->anatop = map_io(ANATOP_PHYS, 0x1000)) || !(c->src = map_io(SRC_PHYS, 0x4000)) ||
+        !(c->vpu = map_io(VPU_PHYS, VPU_SIZE))) {
+        snprintf(why, whylen, "the VPU's registers can't be mapped");
+        free(c);
+        return HWVIDEO_UNSUPPORTED;
+    }
+    if (!(rd(c->anatop, ANATOP_PMU_REG_CORE) >> 9 & 0x1f)) {
+        snprintf(why, whylen, "the VPU's power domain (PU) is off");
+        free(c);
+        return HWVIDEO_UNSUPPORTED;
+    }
+    {
+        uint32_t g = rd(c->ccm, CCM_CCGR6);
+        if (!(g & CCGR6_VPU)) { c->gate_was = g & CCGR6_VPU; c->gate_ours = 1; wr(c->ccm, CCM_CCGR6, g | CCGR6_VPU); }
+    }
+    if (rd(c->vpu, BIT_CUR_PC)) {
+        snprintf(why, whylen, "firmware is already running in the VPU (another program's?)");
+        release_hw(c);
+        free(c);
+        return HWVIDEO_UNSUPPORTED;
+    }
+    busy = 1;
+    if ((r = load_firmware(c, getenv("ReelHWAccel$CODAFirmware"))) != HWVIDEO_OK ||
+        (r = alloc(c, &c->bb, BB_SIZE, "stream")) != HWVIDEO_OK || (r = alloc(c, &c->work, WORK_BUF_SIZE, "work")) != HWVIDEO_OK ||
+        (r = alloc(c, &c->para, PARA_BUF_SIZE, "parameters")) != HWVIDEO_OK) {
+        snprintf(why, whylen, "%s", c->err);
+        release_hw(c);
+        free_all(c);
+        busy = 0;
+        return r;
+    }
+    {   /* the output buffers, for the largest picture asked for */
+        uint32_t w16 = ((uint32_t)width + 15) & ~15u, h16 = ((uint32_t)height + 15) & ~15u;
+        for (int i = 0; i < c->nout; i++)
+            if ((r = alloc(c, &c->out[i], w16 * h16 * 3 / 2, "picture")) != HWVIDEO_OK) {
+                snprintf(why, whylen, "%s", c->err);
+                release_hw(c);
+                free_all(c);
+                busy = 0;
+                return r;
+            }
+    }
+    c->err[0] = 0;
+    *out = c;
+    return HWVIDEO_OK;
+}
+
+/* ---- the stream ---- */
+
+int coda_send(coda *c, const void *data, size_t len, int64_t pts, int keyframe)
+{
+    uint32_t mask = c->bb.size - 1, at;
+    if (c->dead) return HWVIDEO_ERROR;
+    if (c->eos) { snprintf(c->err, sizeof c->err, "sent after the end of the stream"); return HWVIDEO_EINVAL; }
+    if (len + 1024 > c->bb.size) { snprintf(c->err, sizeof c->err, "an access unit of %u bytes: too big", (unsigned)len); return HWVIDEO_EINVAL; }
+    if ((c->in - c->outpos) + len + 512 >= c->bb.size || c->mcount == NMETA) return HWVIDEO_AGAIN;
+    at = c->in & mask;
+    if (at + len <= c->bb.size) memcpy((uint8_t *)c->bb.p + at, data, len);
+    else {
+        memcpy((uint8_t *)c->bb.p + at, data, c->bb.size - at);
+        memcpy(c->bb.p, (const uint8_t *)data + (c->bb.size - at), len - (c->bb.size - at));
+    }
+    c->in += (uint32_t)len;
+    c->meta[(c->mhead + c->mcount) % NMETA] = (meta_t){ c->in, pts, keyframe };
+    c->mcount++;
+    c->hold = 0;
+    return HWVIDEO_OK;
+}
+
+int coda_send_eos(coda *c)
+{
+    if (c->dead) return HWVIDEO_ERROR;
+    c->eos = 1;
+    c->hold = 0;
+    return HWVIDEO_OK;
+}
+
+/* the read pointer back from the VPU (coda_kfifo_sync_from_device) */
+static void sync_from_device(coda *c)
+{
+    uint32_t rdp = rd(c->vpu, BIT_RD_PTR), mask = c->bb.size - 1;
+    uint32_t o = (c->in & ~mask) | (rdp - c->bb.phys);
+    if ((int32_t)(o - c->in) > 0) o -= c->bb.size;
+    c->outpos = o;
+    if (c->eos && (int32_t)(c->in - c->outpos) < 0) c->outpos = c->in;   /* (overshoot at the end: up to 512) */
+}
+
+static void sync_to_device(coda *c)
+{
+    uint32_t mask = c->bb.size - 1;
+    wr(c->vpu, BIT_RD_PTR, c->bb.phys + (c->outpos & mask));
+    wr(c->vpu, BIT_WR_PTR, c->bb.phys + (c->in & mask));
+}
+
+/* coda_job_ready */
+static int job_ready(coda *c)
+{
+    if (c->hold) return 0;
+    if (c->eos) return 1;
+    if (c->mcount < 2) return 0;
+    return (int32_t)(c->in - ((c->meta[c->mhead].end + 255) & ~255u)) > 512;
+}
+
+static int seq_init(coda *c)
+{
+    uint32_t v, lr, tb;
+    int r;
+    sync_to_device(c);
+    wr(c->vpu, BIT_FRAME_MEM_CTRL, FRAME_ENABLE_BWB);
+    c->dis = 0;
+    wr(c->vpu, BIT_FRM_DIS_FLG, 0);
+    wr(c->vpu, 0x180, c->bb.phys);           /* DEC_SEQ_BB_START */
+    wr(c->vpu, 0x184, c->bb.size / 1024);    /* DEC_SEQ_BB_SIZE */
+    wr(c->vpu, 0x188, 1u << 1);              /* DEC_SEQ_OPTION: REORDER_ENABLE */
+    wr(c->vpu, 0x19c, 0);                    /* DEC_SEQ_X264_MV_EN */
+    wr(c->vpu, 0x1a0, 512);                  /* DEC_SEQ_SPP_CHUNK_SIZE */
+    if ((r = command(c, DEC_SEQ_INIT_ESCAPE | (c->eos ? STREAM_END_FLAG : 0), COMMAND_SEQ_INIT)) != HWVIDEO_OK) return r;
+    sync_from_device(c);
+    while (c->mcount && (int32_t)(c->outpos - c->meta[c->mhead].end) >= 0) { c->mhead = (c->mhead + 1) % NMETA; c->mcount--; }
+    if (!rd(c->vpu, 0x1c0)) {                /* RET_DEC_SEQ_SUCCESS */
+        if (c->eos) return fail(c, HWVIDEO_ERROR, "SEQ_INIT failed: error &%X", (unsigned)rd(c->vpu, 0x1e0));
+        c->hold = 1;                         /* (not enough of the stream yet) */
+        return HWVIDEO_AGAIN;
+    }
+    v = rd(c->vpu, 0x1c4);
+    c->w16 = (int)((v >> 16 & 0xffff) + 15) & ~15;
+    c->h16 = (int)((v & 0xffff) + 15) & ~15;
+    c->nframes = (int)rd(c->vpu, 0x1cc);
+    lr = rd(c->vpu, 0x1d8); tb = rd(c->vpu, 0x1dc);
+    c->left = (int)(lr >> 10 & 0x3ff); c->top = (int)(tb >> 10 & 0x3ff);
+    c->vw = c->w16 - c->left - (int)(lr & 0x3ff);
+    c->vh = c->h16 - c->top - (int)(tb & 0x3ff);
+    coda_log(c, "coda: %dx%d (shown %dx%d), %d frames", c->w16, c->h16, c->vw, c->vh, c->nframes);
+    if (c->w16 > (((c->w + 15) & ~15)) || c->h16 > ((c->h + 15) & ~15) || c->vw <= 0 || c->vh <= 0 || (c->left & 1) || (c->top & 1))
+        return fail(c, HWVIDEO_UNSUPPORTED, "the stream is %dx%d, larger than the %dx%d asked for", c->w16, c->h16, c->w, c->h);
+    if (c->nframes <= 0 || c->nframes > MAX_FRAMES) return fail(c, HWVIDEO_UNSUPPORTED, "%d frames needed: at most %d", c->nframes, MAX_FRAMES);
+    c->seq = 1;
+    return HWVIDEO_OK;
+}
+
+static int start_decoding(coda *c)
+{
+    uint32_t ysize = (uint32_t)(c->w16 * c->h16), *pw;
+    int r;
+    if ((r = alloc(c, &c->slice, (uint32_t)(c->w16 / 16) * (uint32_t)(c->h16 / 16) * 3200 / 8 + 512, "slices")) != HWVIDEO_OK)
+        return c->dead = 1, r;
+    pw = c->para.p;
+    memset(pw, 0, PARA_BUF_SIZE);
+    for (int i = 0; i < c->nframes; i++) {
+        uint32_t y;
+        if ((r = alloc(c, &c->fb[i], ysize + ysize / 2 + ysize / 4, "frame")) != HWVIDEO_OK) return c->dead = 1, r;
+        y = c->fb[i].phys;
+        pw[(i * 3 + 0) ^ 1] = y;
+        pw[(i * 3 + 1) ^ 1] = y + ysize;
+        pw[(i * 3 + 2) ^ 1] = y + ysize + ysize / 4;
+        pw[(96 + i) ^ 1] = y + ysize + ysize / 2;
+    }
+    wr(c->vpu, BIT_PARA_BUF_ADDR, c->para.phys);
+    wr(c->vpu, 0x180, (uint32_t)c->nframes);   /* SET_FRAME_BUF_NUM */
+    wr(c->vpu, 0x184, (uint32_t)c->w16);       /* SET_FRAME_BUF_STRIDE */
+    for (uint32_t a = 0x190; a <= 0x1a4; a += 4) wr(c->vpu, a, 0);   /* no on-chip RAM */
+    wr(c->vpu, 0x1bc, 0xffffffffu);            /* SET_FRAME_DELAY */
+    wr(c->vpu, 0x1a8, 0x20262024);             /* frame cache: linear, YUV 4:2:0 */
+    wr(c->vpu, 0x1ac, 2u << 24 | 32u << 16 | 8u << 8 | 8u);
+    wr(c->vpu, 0x188, c->slice.phys);          /* SET_FRAME_SLICE_BB_START */
+    wr(c->vpu, 0x18c, c->slice.size / 1024);
+    wr(c->vpu, 0x1b8, (120u * 68) << 16 | 120u << 8 | 68u);
+    if ((r = command(c, 0, COMMAND_SET_FRAME_BUF)) != HWVIDEO_OK) return r;
+    c->framebufs = 1;
+    c->display_prev = -1;
+    return HWVIDEO_OK;
+}
+
+/* one PIC_RUN into output buffer o: 1 if a picture came out, 0 if not, or <0 */
+static int pic_run(coda *c, int o)
+{
+    uint32_t ysize = (uint32_t)(c->w16 * c->h16), ok;
+    int cur, disp, r, shown = 0;
+    for (int i = 0; i < 16; i++) wr(c->vpu, 0x1800 + 4 * (uint32_t)i, 0x4040);   /* GDI: linear */
+    for (int i = 0; i < 4; i++) wr(c->vpu, 0x1840 + 4 * (uint32_t)i, 0x4040);
+    for (int i = 0; i < 16; i++) wr(c->vpu, 0x1850 + 4 * (uint32_t)i, 0x4040);
+    wr(c->vpu, 0x1890, 0);
+    wr(c->vpu, 0x184, MAX_FRAMES);             /* DEC_PIC_ROT_INDEX */
+    wr(c->vpu, 0x188, c->out[o].phys);         /* the rotator's output: I420, stride w16 */
+    wr(c->vpu, 0x18c, c->out[o].phys + ysize);
+    wr(c->vpu, 0x190, c->out[o].phys + ysize + ysize / 4);
+    wr(c->vpu, 0x1b8, (uint32_t)c->w16);
+    wr(c->vpu, 0x180, 1u << 4);                /* ROT_MIR_ENABLE */
+    wr(c->vpu, 0x194, 1u << 10);
+    wr(c->vpu, 0x198, 0);
+    wr(c->vpu, 0x1a0, 0);
+    wr(c->vpu, 0x1a4, 0);
+    wr(c->vpu, BIT_AXI_SRAM_USE, 0);
+    sync_to_device(c);
+    wr(c->vpu, 0x1d8, 0);                      /* RET_DEC_PIC_SUCCESS */
+    wr(c->vpu, 0x1c8, 0);
+    if ((r = command(c, c->eos ? STREAM_END_FLAG : 0, COMMAND_PIC_RUN)) != HWVIDEO_OK) return r;
+    sync_from_device(c);
+    ok = rd(c->vpu, 0x1d8);
+    c->dis = rd(c->vpu, BIT_FRM_DIS_FLG);
+    if (c->display_prev >= 0) c->dis &= ~(1u << c->display_prev);   /* copied out: free again */
+    cur = (int)rd(c->vpu, 0x1dc);
+    disp = (int)rd(c->vpu, 0x1c4);
+    if (!(ok & 1)) coda_log(c, "coda: a picture failed (success &%X)", (unsigned)ok);
+    if (cur >= 0 && cur < c->nframes) {        /* the decoded picture takes the first meta's pts */
+        if (c->mcount) {
+            c->frame_pts[cur] = c->meta[c->mhead].pts;
+            c->frame_key[cur] = c->meta[c->mhead].key;
+            c->mhead = (c->mhead + 1) % NMETA; c->mcount--;
+        } else {
+            c->frame_pts[cur] = HWVIDEO_NOPTS;
+            c->frame_key[cur] = 0;
+        }
+    }
+    if (c->display_prev >= 0 && c->display_prev < c->nframes) {   /* the rotator's copy: a frame */
+        c->out_pts[o] = c->frame_pts[c->display_prev];
+        c->out_key[o] = c->frame_key[c->display_prev];
+        c->out_state[o] = 1;
+        c->ready[c->nready++] = o;
+        shown = 1;
+    }
+    if (disp == -1 && c->eos) c->eof = 1;      /* nothing more to show */
+    else if (cur < 0 && !shown && !(disp >= 0 && disp < c->nframes) && !c->eos) c->hold = 1;   /* more stream needed */
+    c->display_prev = disp;
+    return shown;
+}
+
+int coda_receive(coda *c, coda_picture *p)
+{
+    for (;;) {
+        int o = -1, r;
+        if (c->nready) {
+            int b = c->ready[0];
+            uint32_t ysize = (uint32_t)(c->w16 * c->h16);
+            const uint8_t *base = c->out[b].p;
+            memmove(c->ready, c->ready + 1, (size_t)--c->nready * sizeof c->ready[0]);
+            c->out_state[b] = 2;
+            c->held++;
+            p->width = c->vw; p->height = c->vh;
+            p->pts = c->out_pts[b];
+            p->keyframe = c->out_key[b];
+            p->planes[0] = base + (size_t)c->top * (size_t)c->w16 + (size_t)c->left;
+            p->planes[1] = base + ysize + (size_t)(c->top / 2) * (size_t)(c->w16 / 2) + (size_t)(c->left / 2);
+            p->planes[2] = base + ysize + ysize / 4 + (size_t)(c->top / 2) * (size_t)(c->w16 / 2) + (size_t)(c->left / 2);
+            p->strides[0] = c->w16; p->strides[1] = p->strides[2] = c->w16 / 2;
+            p->buf = b;
+            return HWVIDEO_OK;
+        }
+        if (c->dead) return HWVIDEO_ERROR;
+        if (c->eof) return HWVIDEO_EOF;
+        if (!job_ready(c)) return HWVIDEO_AGAIN;
+        if (!c->seq) {
+            if ((r = seq_init(c)) != HWVIDEO_OK) return r == HWVIDEO_AGAIN ? HWVIDEO_AGAIN : r;
+            if ((r = start_decoding(c)) != HWVIDEO_OK) return r;
+            continue;
+        }
+        for (int i = 0; i < c->nout && o < 0; i++) if (!c->out_state[i]) o = i;
+        if (o < 0) return HWVIDEO_AGAIN;       /* every picture buffer held: release some */
+        if ((r = pic_run(c, o)) < 0) return r;
+    }
+}
+
+void coda_release(coda *c, int buf)
+{
+    if (!c || buf < 0 || buf >= MAX_OUT || c->out_state[buf] != 2) return;
+    c->out_state[buf] = 0;
+    if (--c->held == 0 && c->closed) free_all(c);
+}
+
+/* a seek: the sequence ended, everything sent forgotten; the next keyframe
+   (with its SPS) starts again */
+int coda_flush(coda *c)
+{
+    int r = HWVIDEO_OK;
+    if (c->dead) return HWVIDEO_ERROR;
+    if (c->seq) r = command(c, 0, COMMAND_SEQ_END);
+    free_frames(c);
+    for (int i = 0; i < c->nready; i++) c->out_state[c->ready[i]] = 0;
+    c->nready = 0;
+    c->in = c->outpos = 0;
+    c->mhead = c->mcount = 0;
+    c->seq = c->hold = c->eos = c->eof = 0;
+    c->dis = 0;
+    c->display_prev = -1;
+    return r;
+}
+
+void coda_close(coda *c)
+{
+    if (!c) return;
+    if (c->seq && !c->dead) command(c, 0, COMMAND_SEQ_END);
+    release_hw(c);
+    busy = 0;
+    for (int i = 0; i < MAX_OUT; i++) if (c->out_state[i] == 1) c->out_state[i] = 0;
+    c->closed = 1;
+    if (!c->held) free_all(c);                 /* (else the last release does) */
+}
+
+const char *coda_error(const coda *c) { return c->err; }

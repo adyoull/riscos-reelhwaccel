@@ -12,6 +12,7 @@
 #include "kernel.h"
 #include "hwvideo.h"
 #include "../vcdec/vcdec.h"
+#include "coda.h"
 #ifndef HWVIDEO_NO_HEVC
 #include "../hevcdec/hwhevcdec.h"
 #else                                   /* (built without the HEVC block: H.264 only, no libhevcdec needed;
@@ -56,6 +57,7 @@ struct hwvideo {
     hwvideo_config c;
     hwvideo_caps caps;
     vcdec *vc;
+    coda *cd;
     hevcdec *hd;
     int64_t drop_pts;               /* (vcdec) frames before this are released, not given */
     hwvideo_stats st;
@@ -66,8 +68,10 @@ struct hwvideo {
 struct hwvideo_frame {
     int backend;
     hwvideo_frame_info info;
-    /* vcdec: the held picture */
+    /* vcdec: the held picture; coda: its decoder and buffer */
     vcdec_hold *hold;
+    coda *cd;
+    int cbuf;
     uint8_t *p[3];
     int s[3];
     /* hevcdec: the frame (its owner's) and window */
@@ -129,7 +133,7 @@ static const char *backend_why_not(const backend_t *b, const hwvideo_config *c)
         /* (a Pi: the VideoCore's VCHIQ; the HEVC block itself is checked at open) */
         return module_present("VCHIQ") ? NULL : "no VCHIQ module (not a Pi)";
     case HWVIDEO_BACKEND_CODA:
-        return "not in this version (the i.MX6's VPU comes next)";
+        return coda_why_not();
     }
     return "unknown";
 }
@@ -205,6 +209,16 @@ static int open_backend(hwvideo *d, const backend_t *b, char *why, size_t whylen
         }
         return HWVIDEO_OK;
     }
+    case HWVIDEO_BACKEND_CODA: {
+        int r = coda_open(&d->cd, d->c.width, d->c.height, d->c.out_buffers ? d->c.out_buffers : 6, d->c.log, d->c.log_handle,
+                          why, whylen);
+        if (r != HWVIDEO_OK) {
+            char t[300];
+            snprintf(t, sizeof t, "coda: %s", why);
+            snprintf(why, whylen, "%.250s", t);
+        }
+        return r;
+    }
     case HWVIDEO_BACKEND_HEVCDEC: {
         hevcdec_config hc;
         int r;
@@ -272,6 +286,7 @@ void hwvideo_close(hwvideo *d)
     if (!d) return;
     for (pp = &open_list; *pp; pp = &(*pp)->next) if (*pp == d) { *pp = d->next; break; }
     if (d->vc) vcdec_close(d->vc);      /* (frames still held stay readable: vcdec keeps them) */
+    if (d->cd) coda_close(d->cd);       /* (and coda) */
     if (d->hd) hevcdec_close(d->hd);
     free(d);
 }
@@ -285,6 +300,7 @@ const char *hwvideo_error(const hwvideo *d)
 {
     if (d->err[0]) return d->err;
     if (d->vc) return vcdec_error(d->vc);
+    if (d->cd) return coda_error(d->cd);
     if (d->hd) return hevcdec_error(d->hd);
     return "";
 }
@@ -315,7 +331,8 @@ int hwvideo_send(hwvideo *d, const void *data, size_t len, int64_t pts, int64_t 
 {
     int r;
     if (not_stream(d)) return HWVIDEO_EINVAL;
-    r = from_vcdec(vcdec_send(d->vc, data, len, pts, dts,
+    if (d->cd) r = coda_send(d->cd, data, len, pts, (flags & HWVIDEO_KEYFRAME) != 0);
+    else r = from_vcdec(vcdec_send(d->vc, data, len, pts, dts,
                               (flags & HWVIDEO_KEYFRAME ? VCDEC_KEYFRAME : 0) | (flags & HWVIDEO_DISCONTINUITY ? VCDEC_DISCONTINUITY : 0)));
     if (r == HWVIDEO_OK) d->st.frames_in++;
     return r;
@@ -324,6 +341,7 @@ int hwvideo_send(hwvideo *d, const void *data, size_t len, int64_t pts, int64_t 
 int hwvideo_send_eos(hwvideo *d)
 {
     if (not_stream(d)) return HWVIDEO_EINVAL;
+    if (d->cd) return coda_send_eos(d->cd);
     return from_vcdec(vcdec_send_eos(d->vc));
 }
 
@@ -331,6 +349,7 @@ int hwvideo_flush(hwvideo *d)
 {
     if (not_stream(d)) return HWVIDEO_EINVAL;
     d->drop_pts = HWVIDEO_NOPTS;
+    if (d->cd) return coda_flush(d->cd);
     return from_vcdec(vcdec_flush(d->vc));
 }
 
@@ -350,9 +369,19 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
         vcdec_picture pic;
         int r;
         if (!f) { snprintf(d->err, sizeof d->err, "out of memory"); return HWVIDEO_ERROR; }
-        r = vcdec_receive_hold(d->vc, &pic, f->p, f->s, &f->hold);
-        if (r != VCDEC_OK) { free(f); return from_vcdec(r); }
-        f->backend = HWVIDEO_BACKEND_VCDEC;
+        if (d->cd) {
+            coda_picture cp;
+            if ((r = coda_receive(d->cd, &cp)) != HWVIDEO_OK) { free(f); return r; }
+            f->cd = d->cd; f->cbuf = cp.buf;
+            for (int i = 0; i < 3; i++) { f->p[i] = (uint8_t *)cp.planes[i]; f->s[i] = cp.strides[i]; }
+            pic.width = cp.width; pic.height = cp.height; pic.pts = cp.pts;
+            pic.flags = cp.keyframe ? VCDEC_PIC_KEYFRAME : 0;
+            f->backend = HWVIDEO_BACKEND_CODA;
+        } else {
+            r = vcdec_receive_hold(d->vc, &pic, f->p, f->s, &f->hold);
+            if (r != VCDEC_OK) { free(f); return from_vcdec(r); }
+            f->backend = HWVIDEO_BACKEND_VCDEC;
+        }
         f->info.width = pic.width;
         f->info.height = pic.height;
         f->info.pts = pic.pts;
@@ -396,7 +425,7 @@ void hwvideo_frame_info_get(const hwvideo_frame *f, hwvideo_frame_info *info) { 
 
 int hwvideo_frame_planes(const hwvideo_frame *f, const uint8_t *planes[3], int strides[3])
 {
-    if (!f->hold) return HWVIDEO_UNSUPPORTED;
+    if (!f->hold && !f->cd) return HWVIDEO_UNSUPPORTED;
     for (int i = 0; i < 3; i++) { planes[i] = f->p[i]; strides[i] = f->s[i]; }
     return HWVIDEO_OK;
 }
@@ -481,5 +510,6 @@ void hwvideo_frame_release(hwvideo_frame *f)
 {
     if (!f) return;
     if (f->hold) vcdec_release(f->hold);
+    if (f->cd) coda_release(f->cd, f->cbuf);
     free(f);
 }

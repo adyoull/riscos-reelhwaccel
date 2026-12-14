@@ -22,7 +22,7 @@ so a program asks for one decoder and needn't know which:
 | Machine | Decoder used |
 |---|---|
 | Raspberry Pi (VCHIQ) | the VideoCore (vcdec): the same as `h264_vchiq` |
-| R-Comp ARMX6 (i.MX6) | the VPU (coda): not yet, so refused for now |
+| R-Comp ARMX6 (i.MX6) | (0.2.34) the VPU (coda), when `ReelHWAccel$CODAFirmware` names NXP's `vpu_fw_imx6q` (not included: NXP's licence) |
 | Anything else | refused, so the caller uses `h264` |
 
 - **Configure:** `--enable-reelhw` (GPL), with the devkit's include and lib. Link `-lhwvideo -lhevcdec -lvcdec`.
@@ -32,7 +32,12 @@ so a program asks for one decoder and needn't know which:
   - `zero_copy`: default on.
   - `out_buffers`.
   - `drop_before`: an int64 pts in the packets' time base. Pictures before it are decoded but not output; a flush forgets it until it's given again.
-- **The log** (`-v verbose`) says which decoder is used ("H.264 on vcdec (hwvideo 0.1)"), or why none could be ("No hardware H.264 decoder: vcdec: no VCHIQ module (not a Pi); coda: not in this version").
+- **The log** (`-v verbose`) says which decoder is used ("H.264 on vcdec (hwvideo 0.2)"), or why none could be ("No hardware H.264 decoder: vcdec: no VCHIQ module (not a Pi); coda: ReelHWAccel$CODAFirmware isn't set (NXP's vpu_fw_imx6q, on an ARMX6)").
+- **The ARMX6 (devkit 0.2.34, hwvideo 0.2):**
+  - **How it decodes:** packets go into the VPU's stream ring as they arrive. A picture is run when Linux's driver would run one: at the end of the stream, or with two access units queued and the stream more than 512 bytes past the first one's end.
+  - **Frames:** each comes from one of `out_buffers` picture buffers (default 6). Those buffers aren't cacheable yet, so reading a frame is slower than from a Pi's pools.
+  - **Limits:** one decoder at a time, up to 1920x1088. The firmware is loaded at open and the VPU stopped at close. It's polled for now; an interrupt module is to come.
+  - **Seeking:** a flush (a seek) ends the sequence and starts again at the next keyframe with its SPS.
 - **`h264_vchiq` stays** as it is, for programs that ask for the VideoCore by name.
 - **hwvideo on its own:**
   - `hwvideo_probe` and `hwvideo_open` choose the backend.

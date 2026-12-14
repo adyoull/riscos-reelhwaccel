@@ -1,0 +1,17 @@
+| Test: the three clips through hwvideo, as FFmpeg's h264_reelhw would
+| decode them, on this machine's hardware decoder (the VideoCore on a Pi;
+| the VPU on an ARMX6, with NXP's vpu_fw_imx6q in this directory), every
+| picture checked against FFmpeg's. The 1080p clip again with frames held
+| three at a time. Reports to Result.
+| (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
+RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error This needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
+RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it with PackMan.
+Set HWVTest$Dir <Obey$Dir>
+IfThere <HWVTest$Dir>.vpu_fw_imx6q Then Set ReelHWAccel$CODAFirmware <HWVTest$Dir>.vpu_fw_imx6q
+WimpSlot -min 32768K -max 32768K
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.small.h264 <HWVTest$Dir>.clips.small.crc
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.odd.h264 <HWVTest$Dir>.clips.odd.crc
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -H <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc

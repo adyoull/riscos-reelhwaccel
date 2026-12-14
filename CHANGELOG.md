@@ -1,5 +1,29 @@
 # Changes
 
+## hwvideo 0.2: the i.MX6's VPU (coda backend), devkit 0.2.34, HWVTest 0.1 (2026-12-14)
+
+- **`hwvideo/coda.c` (+ `coda.h`, `coda_svc.S`), in libhwvideo.a:** H.264 on the ARMX6's VPU as a stream decoder.
+  - **Basis:** CODAProbe 0.02's decode, now fed as packets arrive, as Linux's coda driver:
+    - access units are copied into a 4 MB ring, with their ends and pts kept (metas);
+    - PIC_RUN only when `coda_job_ready` would allow it: at the end of the stream, or with two queued and the stream more than 512 bytes past the first one's end;
+    - a run that neither decoded nor showed anything holds until more arrives;
+    - metas wholly read by SEQ_INIT are dropped; the decoded picture takes the next meta's pts;
+    - the rotator's copy goes into one of `out_buffers` user-readable pools, which is the frame given (held until released; frames outlive the decoder);
+    - a flush is SEQ_END, then a new SEQ_INIT at the next keyframe.
+  - **Chosen only when** `ReelHWAccel$CODAFirmware` names a readable file and DIGPROG says i.MX6. No hardware is touched without the variable.
+  - **Refuses** when the PU domain is off, or when firmware is already running (another program); it turns the clock on and off as CODAProbe does.
+  - **One decoder at a time.**
+  - **Polled; the pools aren't cacheable yet.**
+- **hwvideo 0.2:** the coda backend through `hwvideo_send`, `_receive`, `_flush`, `_send_eos` and `_close`, and frames with `hwvideo_frame_planes`. h264_reelhw uses it with no change (patch 0004 is the same).
+- **Tests:**
+  - **`tests/host/coda_test.c`:** a fake i.MX6 and a CODA960 that takes slices from its ring as they arrive. It hangs on a PIC_RUN without a whole slice and 512 bytes past it, as the real one waits. Built with a 64 KB ring, so streams wrap.
+  - **Cases:** choosing and refusing, a whole decode, cropping at the left and top, a long stream (600 pictures), held frames (AGAIN until a release; readable after close), a full queue, seeks (including after the end), headers alone first, no SPS first (waits, then starts at the keyframe), drop_before, too big, a hang, firmware already running, the clock.
+  - **Mutants:** 18 caught, plus one equivalent (one meta versus the 512-byte rule).
+  - `hwvideo_test` and the FFmpeg tests link coda with `tests/host/coda_none.c`.
+- **HWVTest 0.1 (`tools/hwvtest`):** feeds an Annex B H.264 stream to hwvideo an access unit at a time, as h264_reelhw does, and checks every picture against FFmpeg's framecrc (`-H` holds frames three at a time; `-b` names a backend; `-m` stops early). It runs on any machine: the VideoCore on a Pi, the VPU on an ARMX6.
+  - The kit has CODAProbe's three clips and a Test Obey file, which sets `ReelHWAccel$CODAFirmware` if `vpu_fw_imx6q` is in its directory.
+  - It's run on the fake in coda_test.
+
 ## Devkit 0.2.33: h264_reelhw, H.264 on whichever hardware decoder the machine has (2026-12-14)
 
 - **`ffmpeg/reelhwdec.c` → patch 0004 (`ffmpeg/mkpatch-reelhw.sh`):** FFmpeg's `h264_reelhw` decoder over hwvideo.

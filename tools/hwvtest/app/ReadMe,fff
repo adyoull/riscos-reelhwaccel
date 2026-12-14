@@ -1,0 +1,34 @@
+HWVTest - hardware video decoding through hwvideo
+=================================================
+
+hwvideo is riscos-reelhwaccel's one interface over RISC OS's hardware video
+decoders: it uses the one this machine has. FFmpeg's h264_reelhw decodes
+through it. HWVTest feeds an H.264 stream to hwvideo an access unit at a
+time, as h264_reelhw does, and checks every picture against FFmpeg's.
+
+  On a Raspberry Pi    the VideoCore (vcdec)
+  On an R-Comp ARMX6   the i.MX6's VPU (coda): needs NXP's firmware
+  Anything else        "No hardware decoder", and why
+
+Run Test and send back Result: each clip should end "every picture
+exactly as FFmpeg's".
+
+The ARMX6's firmware
+--------------------
+The VPU runs NXP's firmware, which can't be included: it's NXP's, under
+NXP's licence. It's in NXP's "firmware-imx" package (a self-extracting
+file from nxp.com that asks you to accept NXP's licence), as
+firmware/vpu/vpu_fw_imx6q.bin (vpu_fw_imx6d.bin on a DualLite or Solo).
+Copy it into this directory as vpu_fw_imx6q (no extension): Test then
+sets ReelHWAccel$CODAFirmware to it, which is how hwvideo finds it.
+
+Options (hwvtest at the command line):
+  hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] clip.h264 [expected.crc]
+  -o file   also add the report to file
+  -m n      stop after n pictures
+  -b name   that decoder only
+  -H        hold frames, three at a time
+  The system variable HWVTest$Verbose (set to anything) shows what the
+  decoder does.
+
+Part of riscos-reelhwaccel. GPL version 2.

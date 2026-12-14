@@ -1,0 +1,41 @@
+/*
+ * coda.h - hwvideo's backend for the i.MX6's VPU (Chips&Media CODA960, the
+ * R-Comp ARMX6): H.264 as a stream decoder, as Linux's coda driver
+ * (coda-bit.c) runs it, polled. Internal to hwvideo.
+ *
+ * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
+ */
+#ifndef HWVIDEO_CODA_H
+#define HWVIDEO_CODA_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct coda coda;
+
+typedef struct {
+    int width, height;              /* the visible picture */
+    int64_t pts;
+    int keyframe;
+    const uint8_t *planes[3];       /* I420 in the decoder's buffer (user readable) */
+    int strides[3];
+    int buf;                        /* for coda_release */
+} coda_picture;
+
+/* NULL if this looks like an i.MX6 with NXP's firmware named
+   (ReelHWAccel$CODAFirmware), else why not: reads nothing of the hardware
+   unless the variable is set */
+const char *coda_why_not(void);
+
+/* results are hwvideo's (HWVIDEO_OK, _AGAIN, _EOF, _ERROR, _UNSUPPORTED, _EINVAL) */
+int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(void *, const char *), void *log_handle,
+              char *why, size_t whylen);
+int coda_send(coda *c, const void *data, size_t len, int64_t pts, int keyframe);
+int coda_send_eos(coda *c);
+int coda_receive(coda *c, coda_picture *p);
+void coda_release(coda *c, int buf);    /* (after coda_close too: the last release frees it) */
+int coda_flush(coda *c);
+void coda_close(coda *c);
+const char *coda_error(const coda *c);
+
+#endif

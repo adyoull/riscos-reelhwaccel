@@ -62,7 +62,7 @@ static void choosing(void)
     hwvideo_config c;
     hwvideo_caps k;
     int r;
-    reset_fake(); fake_no_vchiq = 0; unsetenv("ReelHWAccel$Backend");
+    reset_fake(); fake_no_vchiq = 0; unsetenv("ReelHWAccel$Backend"); unsetenv("ReelHWAccel$CODAFirmware");
     cfg(&c, HWVIDEO_H264, 1920, 1080, 8);
     r = hwvideo_probe(&c, &k);
     CHECK(r == HWVIDEO_OK && k.backend == HWVIDEO_BACKEND_VCDEC && !strcmp(k.name, "vcdec") && k.kind == HWVIDEO_KIND_STREAM &&
@@ -70,7 +70,7 @@ static void choosing(void)
     /* not a Pi: both H.264 backends say why */
     fake_no_vchiq = 1;
     r = hwvideo_probe(&c, &k);
-    CHECK(r == HWVIDEO_UNSUPPORTED && k.why_not && strstr(k.why_not, "vcdec: no VCHIQ module") && strstr(k.why_not, "coda: not in this version"),
+    CHECK(r == HWVIDEO_UNSUPPORTED && k.why_not && strstr(k.why_not, "vcdec: no VCHIQ module") && strstr(k.why_not, "coda: ReelHWAccel$CODAFirmware isn't set"),
           "not a Pi: %d %s", r, k.why_not ? k.why_not : "-");
     fake_no_vchiq = 0;
     /* too big, 10-bit, a feature it hasn't */
@@ -87,7 +87,7 @@ static void choosing(void)
     /* named: by ReelHWAccel$Backend, a wrong name, and the config over the variable */
     cfg(&c, HWVIDEO_H264, 640, 360, 8);
     setenv("ReelHWAccel$Backend", "coda", 1);
-    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "coda: not in this version") && !strstr(k.why_not, "vcdec"),
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "coda: ReelHWAccel$CODAFirmware isn't set") && !strstr(k.why_not, "vcdec"),
           "named coda: %s", k.why_not);
     setenv("ReelHWAccel$Backend", "bogus", 1);
     CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "names no backend"), "bogus name: %s", k.why_not);
@@ -159,7 +159,7 @@ static void decoding(void)
     setup_planes(0, 0);
     ngot = wrong_pics = 0;
     r = hwvideo_open(&d, &c);
-    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.1: vcdec"), "open: %d %s", r, hwvideo_open_error());
+    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.2: vcdec"), "open: %d %s", r, hwvideo_open_error());
     if (!d) return;
     r = hv_feed(d, 1);
     hwvideo_get_stats(d, &s);

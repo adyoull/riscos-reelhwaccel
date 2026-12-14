@@ -1,0 +1,40 @@
+#!/bin/bash
+# tools/hwvtest/build.sh [VERSION] - builds HWVTest-VERSION.zip in dist/:
+# hwvtest for RISC OS (hwvideo with the coda backend, and vcdec; H.264
+# only), three H.264 clips made here with the host's ffmpeg and x264 (as
+# CODAProbe's: 640x360 Main with B frames, 426x240 Baseline, 1920x1080
+# High) with FFmpeg's checksums, the Obey file and the ReadMe. No
+# firmware: NXP's file is the user's to fetch.
+set -e
+HERE=$(cd "$(dirname "$0")" && pwd)
+TOP=$(cd "$HERE/../.." && pwd)
+. "$TOP/common/toolchain.sh"
+V=${1:-0.1}
+FFMPEG=${FFMPEG:-ffmpeg}
+TMP=$(mktemp -d)
+mkdir -p "$TMP/HWVTest"
+CROSS=$CROSS "$TOP/vcdec/build.sh" "$TMP/lib" >/dev/null
+F="-O2 -march=armv7-a -mfpu=vfpv3 -mfloat-abi=hard -fstack-clash-protection -Wall -Wextra"
+${CROSS}gcc $F -DHWVIDEO_NO_HEVC -c -o "$TMP/hwvideo.o" "$TOP/hwvideo/hwvideo.c"
+${CROSS}gcc $F -c -o "$TMP/coda.o" "$TOP/hwvideo/coda.c"
+${CROSS}gcc -march=armv7-a -mfpu=vfpv3 -mfloat-abi=hard -c -o "$TMP/coda_svc.o" "$TOP/hwvideo/coda_svc.S"
+${CROSS}gcc $F -static -o "$TMP/hwvtest.elf" "$HERE/hwvtest.c" "$TMP/hwvideo.o" "$TMP/coda.o" "$TMP/coda_svc.o" -L"$TMP/lib" -lvcdec
+"$ELF2AIF" -e "$TMP/hwvtest.elf" "$TMP/HWVTest/hwvtest,ff8" >/dev/null
+[ -z "${KEEP_ELF:-}" ] || { mkdir -p "$KEEP_ELF"; cp "$TMP/hwvtest.elf" "$KEEP_ELF/"; }   # for ci/checks.sh
+cp "$HERE"/app/* "$TMP/HWVTest/"
+C="$TMP/HWVTest/clips"
+mkdir -p "$C/small" "$C/odd" "$C/hd"
+$FFMPEG -v error -y -f lavfi -i testsrc2=size=640x360:rate=25 -frames:v 60 -c:v libx264 -profile:v main -bf 2 -g 20 \
+  -pix_fmt yuv420p -f h264 "$C/small/h264"
+$FFMPEG -v error -y -f lavfi -i testsrc2=size=426x240:rate=25 -frames:v 30 -c:v libx264 -profile:v baseline -g 15 \
+  -pix_fmt yuv420p -f h264 "$C/odd/h264"
+$FFMPEG -v error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -frames:v 150 -c:v libx264 -profile:v high \
+  -level 4.1 -crf 26 -bf 3 -g 50 -pix_fmt yuv420p -f h264 "$C/hd/h264"
+for c in small odd hd; do
+  $FFMPEG -v error -y -f h264 -i "$C/$c/h264" -f framecrc -pix_fmt yuv420p "$C/$c/crc"
+done
+mkdir -p "$TOP/dist"
+rm -f "$TOP/dist/HWVTest-$V.zip"
+( cd "$TMP" && python3 "$TOP/tools/mkrozip.py" "$TOP/dist/HWVTest-$V.zip" HWVTest )
+rm -rf "$TMP"
+echo "dist/HWVTest-$V.zip"
