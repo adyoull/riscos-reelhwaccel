@@ -28,6 +28,7 @@ Options (hwvtest at the command line):
   -m n      stop after n pictures
   -b name   that decoder only
   -H        hold frames, three at a time
+  -n        frames released unread: the decoding alone timed
   The system variable HWVTest$Verbose (set to anything) shows what the
   decoder does.
 

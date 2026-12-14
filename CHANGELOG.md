@@ -6,16 +6,22 @@
   - `hwvideo_receive` starts a PIC_RUN and returns AGAIN. A later call collects it once the busy flag has dropped, or says the VPU stopped answering after 1 s.
   - So the VPU decodes while the program converts or shows the last frame, as hevcdec's pipelined mode does. Before, each call waited for its run.
   - SEQ_INIT, SET_FRAME_BUF and SEQ_END still wait (they're rare). A flush or close first waits for a run under way.
-- **Cached picture buffers (coda):**
-  - The output pools are cacheable when the kernel's clean-and-invalidate ARMop (OS_MMUControl 2) is there; else not cacheable, as before.
-  - Each is cleaned and invalidated before the rotator writes it and again after.
-  - Reading a frame (conversion, or a player using it in place) no longer goes to uncached memory.
+- **Cached picture buffers (coda), only with `ReelHWAccel$CODACached` set:**
+  - The output pools are made cacheable (when the kernel's clean-and-invalidate ARMop is there), cleaned and invalidated before the rotator writes each and after.
+  - **Measured on the ARMX6, it's a loss, so not the default.** 1080p decoding alone: 18.1 pictures a second cached, 23.8 not cacheable (the cache cleaning costs about 13 ms a picture). With every frame converted and checked: 10.5 a second either way.
+  - Kept for trying with a player.
 - **Tests (coda_test):**
   - Every command now takes three looks at the busy flag. The results appear only when it drops: reading one earlier, or starting a command over another, is a failure.
   - Cached pools have memory behind the cache, which the CPU sees only after the ARMop.
   - New cases: no ARMop (uncached, still right); a slow VPU (AGAIN without waiting); a flush with a run under way.
   - 22 mutants: 20 caught, 2 equivalent.
-- **HWVTest 0.1.1:** rebuilt with hwvideo 0.3 (to measure the overlap on the ARMX6).
+- **HWVTest 0.1.1:**
+  - `-n` releases frames unread (the decoding alone timed). The time is overall (wall clock), not only inside the library's calls.
+  - It stops after 5 s with nothing from the decoder, not after a count of turns: 0.1's count ran out at 1080p once receive stopped waiting.
+  - Test also runs 1080p with `-n`, and both 1080p runs again with cached frames.
+- **On the ARMX6 (HWVTest 0.1.1, hwvideo 0.3):**
+  - every picture exactly as FFmpeg's: 60/60, 30/30, 1080p 150/150 (also held, and cached);
+  - 1080p decoding alone 23.8 pictures a second (0.2: about 23.2 inside `receive`).
 
 ## hwvideo 0.2: the i.MX6's VPU (coda backend), devkit 0.2.34, HWVTest 0.1 (2026-12-14)
 

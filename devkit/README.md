@@ -35,8 +35,14 @@ so a program asks for one decoder and needn't know which:
 - **The log** (`-v verbose`) says which decoder is used ("H.264 on vcdec (hwvideo 0.3)"), or why none could be ("No hardware H.264 decoder: vcdec: no VCHIQ module (not a Pi); coda: ReelHWAccel$CODAFirmware isn't set (NXP's vpu_fw_imx6q, on an ARMX6)").
 - **The ARMX6 (devkit 0.2.34, hwvideo 0.2):**
   - **How it decodes:** packets go into the VPU's stream ring as they arrive. A picture is run when Linux's driver would run one: at the end of the stream, or with two access units queued and the stream more than 512 bytes past the first one's end.
-  - **Frames:** each comes from one of `out_buffers` picture buffers (default 6). Those buffers aren't cacheable yet, so reading a frame is slower than from a Pi's pools.
-  - **Limits:** one decoder at a time, up to 1920x1088. The firmware is loaded at open and the VPU stopped at close. It's polled for now; an interrupt module is to come.
+  - **Frames:** each comes from one of `out_buffers` picture buffers (default 6), not cacheable.
+    - (0.2.35) `ReelHWAccel$CODACached` makes them cached, cleaned around each run.
+    - On the ARMX6 that was slower: 1080p decoding alone 18.1 pictures a second against 23.8, and no quicker to read.
+  - **(0.2.35, hwvideo 0.3) The VPU runs while the program works:** `avcodec_receive_frame` starts the next picture and returns, and a later call takes it.
+    - Call often: the next picture starts only when the program calls in.
+    - An interrupt module (to come) would start it without that.
+  - **Speed:** 1080p H.264 decodes at about 24 pictures a second on the ARMX6.
+  - **Limits:** one decoder at a time, up to 1920x1088. The firmware is loaded at open and the VPU stopped at close.
   - **Seeking:** a flush (a seek) ends the sequence and starts again at the next keyframe with its SPS.
 - **`h264_vchiq` stays** as it is, for programs that ask for the VideoCore by name.
 - **hwvideo on its own:**

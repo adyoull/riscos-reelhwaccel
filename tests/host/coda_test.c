@@ -336,6 +336,7 @@ static void reset_machine(void)
     m.busy_delay = 3;                         /* (every command takes three looks at the busy flag) */
     next_pn = 0x30000;
     setenv("ReelHWAccel$CODAFirmware", "/tmp/coda_test_fw", 1);
+    setenv("ReelHWAccel$CODACached", "1", 1);   /* (cached frames, the cache model's way, unless a test says not) */
 }
 
 /* ---- streams: access units as Annex B; the first of each GOP with an SPS and PPS ---- */
@@ -565,7 +566,7 @@ int main(void)
     }
 
     /* (hwvideo 0.3) no ARMop: picture buffers not cacheable, still right; a slow VPU (busy for 40 looks): AGAIN meanwhile */
-    reset_machine(); m.no_armop = 1;
+    reset_machine(); m.no_armop = 1;          /* (and the default: ReelHWAccel$CODACached unset, below) */
     d = open_coda();
     if (d) {
         ngot = wrong = 0;
@@ -573,6 +574,15 @@ int main(void)
         CHECK(r == HWVIDEO_EOF && seq_is(0, 20) && !wrong && !m.ccis, "uncached: %d, %d frames, %d wrong, %d cache ops", r, ngot, wrong, m.ccis);
         hwvideo_close(d);
         cleaned("uncached");
+    }
+    reset_machine(); unsetenv("ReelHWAccel$CODACached"); m.no_armop = 1;   /* (no_armop: so cleaned() expects none) */
+    d = open_coda();
+    if (d) {
+        ngot = wrong = 0;
+        r = feed(d, 0, 20, 1, 10);
+        CHECK(r == HWVIDEO_EOF && seq_is(0, 20) && !wrong && !m.ccis, "uncached by default: %d, %d frames, %d cache ops", r, ngot, m.ccis);
+        hwvideo_close(d);
+        cleaned("uncached by default");
     }
     reset_machine(); m.busy_delay = 40;
     d = open_coda();

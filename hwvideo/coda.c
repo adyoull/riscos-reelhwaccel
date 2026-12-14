@@ -497,7 +497,9 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
         _kernel_swi_regs r;
         memset(&r, 0, sizeof r);
         r.r[0] = 2 | ARMOP_CACHE_CLEAN_INVALIDATE_RANGE << 8;
-        if (!cswi(OS_MMUControl, &r)) c->armop_cci = (uint32_t)r.r[0];
+        /* (only when ReelHWAccel$CODACached is set: on the ARMX6, cleaning 3 MB twice a picture cost more than
+           reading it uncached; 1080p decoding alone 18.1 pictures a second cached, 23.8 not cacheable) */
+        if (getenv("ReelHWAccel$CODACached") && !cswi(OS_MMUControl, &r)) c->armop_cci = (uint32_t)r.r[0];
     }
     if (!(c->ccm = map_io(CCM_PHYS, 0x4000)) || !(c->anatop = map_io(ANATOP_PHYS, 0x1000)) || !(c->src = map_io(SRC_PHYS, 0x4000)) ||
         !(c->vpu = map_io(VPU_PHYS, VPU_SIZE))) {
@@ -631,7 +633,8 @@ static int seq_init(coda *c)
     c->left = (int)(lr >> 10 & 0x3ff); c->top = (int)(tb >> 10 & 0x3ff);
     c->vw = c->w16 - c->left - (int)(lr & 0x3ff);
     c->vh = c->h16 - c->top - (int)(tb & 0x3ff);
-    coda_log(c, "coda: %dx%d (shown %dx%d), %d frames", c->w16, c->h16, c->vw, c->vh, c->nframes);
+    coda_log(c, "coda: %dx%d (shown %dx%d), %d frames, picture buffers %s", c->w16, c->h16, c->vw, c->vh, c->nframes,
+             c->armop_cci ? "cached" : "not cacheable");
     if (c->w16 > (((c->w + 15) & ~15)) || c->h16 > ((c->h + 15) & ~15) || c->vw <= 0 || c->vh <= 0 || (c->left & 1) || (c->top & 1))
         return fail(c, HWVIDEO_UNSUPPORTED, "the stream is %dx%d, larger than the %dx%d asked for", c->w16, c->h16, c->w, c->h);
     if (c->nframes <= 0 || c->nframes > MAX_FRAMES) return fail(c, HWVIDEO_UNSUPPORTED, "%d frames needed: at most %d", c->nframes, MAX_FRAMES);
