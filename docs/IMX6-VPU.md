@@ -1,0 +1,41 @@
+# Hardware video on the i.MX6 (R-Comp ARMX6): the plan
+
+## The hardware
+- **The VPU** is a Chips&Media CODA960 at &02040000 (size &3C000).
+  - **Interrupts:** SPI 12, "bit" (GIC 44); SPI 3, "jpeg".
+  - **Clocks:** "per" = vpu_axi, gated by CCM CCGR6 bits 15:14; "ahb" = mmdc_ch0_axi, always on.
+  - **Power:** the PU domain, shared with the GC2000 GPU (VDDPU = ANATOP PMU_REG_CORE bits 13:9; GPC PGC_GPU at &260).
+  - **Reset:** SRC_SCR bit 2, which clears itself.
+  - **Memory:** OCRAM (&900000) as the optional "iram".
+- **What it does:**
+  - decodes H.264 up to 1080p, MPEG-2, MPEG-4/H.263, VC-1 and MJPEG;
+  - encodes H.264, MPEG-4 and JPEG;
+  - no HEVC or VP9.
+- **Linux's driver** is `drivers/media/platform/chips-media/coda` (GPL-2.0), a V4L2 stateful mem2mem device.
+- **Firmware:** NXP's `vpu_fw_imx6q.bin` (`vpu_fw_imx6d.bin` on a DualLite or Solo).
+  - It isn't in linux-firmware (Ubuntu's linux-firmware-misc has only imx/sdma). It's in NXP's firmware-imx package, under NXP's licence.
+  - So it isn't shipped here.
+  - Linux accepts versions 2.1.5, 2.1.9, 2.3.10 and 3.1.1 (product &F020).
+
+## The design (only the probe is built)
+- **RISC3D-style.** The CODA is driven entirely by the ARM: power, clocks, firmware, bitstream buffers, interrupts, hang recovery and clean-up. That's module work, unlike the Pi's firmware-side VCHIQ decoder.
+- **The pieces:**
+  1. **A driver module** speaking Linux's V4L2 mem2mem ioctls, as EtnaRender speaks DRM.
+  2. **A thin front module** where drivers register, as RISC3D. On RISC OS on Linux it can pass V4L2 straight to Linux.
+  3. **FFmpeg's own v4l2_m2m codecs,** through a libv4l2-style shim (open/ioctl/mmap/poll → SWIs), like riscos-mesa's libdrm layer.
+- **The Pi's vcdec and hevcdec stay as they are.**
+- **Unknowns:**
+  - the shim needs poll, events and dma-buf;
+  - whether IMXVideo has an overlay for zero copy to the screen;
+  - the firmware's licence for packaging.
+
+## CODAProbe (`tools/codaprobe`)
+- **Look** reads only: DIGPROG, CCGR6, VDDPU and GPC, then the VPU's registers. It never touches the VPU while its clock or power is off.
+- **`-c`** turns the clock on for the probe.
+- **`-g`** asks running firmware its version.
+- **`-f FILE`** follows coda_hw_init and coda_check_firmware: load, reset, start, FIRMWARE_GET, stop, give back.
+
+## Next
+1. Look on the ARMX6. Then Firmware once NXP's file is there.
+2. One H.264 frame (SEQ_INIT, SET_FRAME_BUF, PIC_RUN, as coda-bit.c), checked against FFmpeg.
+3. Then the driver module, the front module and the FFmpeg shim.
