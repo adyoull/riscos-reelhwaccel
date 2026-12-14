@@ -81,6 +81,16 @@ grep "FAIL\|vcenc_test:" "$O/vcenc_test.out"
 grep "FAIL\|vcenc_test --exit:" "$O/vcenc_exit.out"
 grep -q "vcenc_test --exit: all passed" "$O/vcenc_exit.out" || bad=1
 
+# hwvideo: one interface over the decoders, on vcdec's fake (hevcdec stood in for)
+arm-linux-gnueabihf-gcc -O1 -marm -mno-unaligned-access -DVCDEC_HOST -DPROBE_TEST -DHWVIDEO_HOST -I$HERE/fake -I$HERE -I$TOP/vcdec -Wall \
+  -Wno-unused-function -no-pie -o "$O/hwvideo_test" "$HERE/hwvideo_test.c" "$TOP/hwvideo/hwvideo.c" "$TOP/vcdec/vcdec.c" \
+  "$TOP/vcdec/vcmmal.c" "$TOP/vcdec/vcdec_copy.S" "$TOP/tools/vcdectest/vcdectest.c" || bad=1
+echo "== hwvideo_test (the backend chosen, refused, named; a whole H.264 decode, halving, late frames dropped,"
+echo "   frames held past close; hevcdec frames prepared or not)"
+"$TOP/tests/qemu/aligntrap.sh" "$O/hwvideo_test" > "$O/hwvideo_test.out" || bad=1
+grep "FAIL\|hwvideo_test:" "$O/hwvideo_test.out"
+grep -q "hwvideo_test: all passed" "$O/hwvideo_test.out" || bad=1
+
 # tools/codaprobe: the i.MX6 VPU probe, against a fake i.MX6 and CODA960
 arm-linux-gnueabihf-gcc -O1 -marm -mno-unaligned-access -DPROBE_TEST -I$HERE/fake -Wall -Wextra -no-pie \
   -o "$O/codaprobe_test" "$HERE/codaprobe_test.c" "$TOP/tools/codaprobe/codaprobe.c" || bad=1

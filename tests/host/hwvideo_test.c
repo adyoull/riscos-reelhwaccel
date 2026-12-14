@@ -1,0 +1,284 @@
+/*
+ * hwvideo_test - hwvideo (one interface for the hardware decoders) on the
+ * fake VCHIQ + MMAL decoder that vcdec's tests use (vcdec_test.c, whose
+ * helpers are included here): the backend chosen, refused and named; a
+ * whole H.264 decode through hwvideo_send / hwvideo_receive with frames
+ * held, converted whole and halved, and late ones dropped. hevcdec is
+ * stood in for here (its own tests are hevcdec_test's): its frames as
+ * hwvideo frames, prepared or not.
+ *
+ * Part of riscos-reelhwaccel (tests/host). GPL version 2.
+ */
+#define main vcdec_test_main
+#include "vcdec_test.c"
+#undef main
+#include "../../hwvideo/hwvideo.h"
+#include "../../hevcdec/hwhevcdec.h"
+
+/* ---- hevcdec stood in for ---- */
+struct hevcdec { int open; };
+struct hevcdec_frame { int done, prepared_by_dec, i420, i420_only, half, half_only, i16, i16_only; int x, y, w, h; };
+static struct hevcdec the_hd;
+static int hd_refuse, hd_closed, hd_depth;
+void hevcdec_config_init(hevcdec_config *c) { memset(c, 0, sizeof *c); c->bit_depth = 8; c->cached_frames = 1; }
+int hevcdec_open(hevcdec **out, const hevcdec_config *c)
+{
+    if (hd_refuse) return HEVCDEC_UNSUPPORTED;
+    hd_depth = c->bit_depth;
+    the_hd.open = 1; *out = &the_hd;
+    return HEVCDEC_OK;
+}
+const char *hevcdec_open_error(void) { return "no HEVC block (stand-in)"; }
+void hevcdec_close(hevcdec *d) { d->open = 0; hd_closed++; }
+const char *hevcdec_error(const hevcdec *d) { (void)d; return ""; }
+void hevcdec_get_stats(const hevcdec *d, hevcdec_stats *s) { (void)d; memset(s, 0, sizeof *s); s->cs_wait = 7; }
+hevcdec *hevcdec_frame_decoder(const hevcdec_frame *f) { (void)f; return &the_hd; }
+int hevcdec_frame_done(hevcdec *d, const hevcdec_frame *f) { (void)d; return f->done; }
+int hevcdec_frame_prepare(hevcdec *d, const hevcdec_frame *f) { (void)d; if (f->done) ((hevcdec_frame *)f)->prepared_by_dec++; return f->done; }
+#define WIN(f) ((hevcdec_frame *)(f))->x = x, ((hevcdec_frame *)(f))->y = y, ((hevcdec_frame *)(f))->w = w, ((hevcdec_frame *)(f))->h = h
+int hevcdec_frame_to_i420(hevcdec *d, const hevcdec_frame *f, uint8_t *const p[3], const int s[3], int x, int y, int w, int h)
+{ (void)d; (void)p; (void)s; WIN(f); ((hevcdec_frame *)f)->i420++; return HEVCDEC_OK; }
+int hevcdec_frame_to_i420_only(const hevcdec_frame *f, uint8_t *const p[3], const int s[3], int x, int y, int w, int h)
+{ (void)p; (void)s; WIN(f); ((hevcdec_frame *)f)->i420_only++; return HEVCDEC_OK; }
+int hevcdec_frame_to_i420_half(hevcdec *d, const hevcdec_frame *f, uint8_t *const p[3], const int s[3], int x, int y, int w, int h)
+{ (void)d; (void)p; (void)s; WIN(f); ((hevcdec_frame *)f)->half++; return HEVCDEC_OK; }
+int hevcdec_frame_to_i420_half_only(const hevcdec_frame *f, uint8_t *const p[3], const int s[3], int x, int y, int w, int h)
+{ (void)p; (void)s; WIN(f); ((hevcdec_frame *)f)->half_only++; return HEVCDEC_OK; }
+int hevcdec_frame_to_i420_16(hevcdec *d, const hevcdec_frame *f, uint16_t *const p[3], const int s[3], int x, int y, int w, int h)
+{ (void)d; (void)p; (void)s; WIN(f); ((hevcdec_frame *)f)->i16++; return HEVCDEC_OK; }
+int hevcdec_frame_to_i420_16_only(const hevcdec_frame *f, uint16_t *const p[3], const int s[3], int x, int y, int w, int h)
+{ (void)p; (void)s; WIN(f); ((hevcdec_frame *)f)->i16_only++; return HEVCDEC_OK; }
+
+/* ---- the tests ---- */
+static void cfg(hwvideo_config *c, int codec, int w, int h, int depth)
+{
+    hwvideo_config_init(c);
+    c->codec = codec; c->width = w; c->height = h; c->bit_depth = depth;
+    c->log = cap_log;
+}
+
+static void choosing(void)
+{
+    hwvideo_config c;
+    hwvideo_caps k;
+    int r;
+    reset_fake(); fake_no_vchiq = 0; unsetenv("ReelHWAccel$Backend");
+    cfg(&c, HWVIDEO_H264, 1920, 1080, 8);
+    r = hwvideo_probe(&c, &k);
+    CHECK(r == HWVIDEO_OK && k.backend == HWVIDEO_BACKEND_VCDEC && !strcmp(k.name, "vcdec") && k.kind == HWVIDEO_KIND_STREAM &&
+          (k.features & HWVIDEO_FEAT_DROP_BEFORE), "H.264 on a Pi: %d %s", r, k.name ? k.name : "-");
+    /* not a Pi: both H.264 backends say why */
+    fake_no_vchiq = 1;
+    r = hwvideo_probe(&c, &k);
+    CHECK(r == HWVIDEO_UNSUPPORTED && k.why_not && strstr(k.why_not, "vcdec: no VCHIQ module") && strstr(k.why_not, "coda: not in this version"),
+          "not a Pi: %d %s", r, k.why_not ? k.why_not : "-");
+    fake_no_vchiq = 0;
+    /* too big, 10-bit, a feature it hasn't */
+    cfg(&c, HWVIDEO_H264, 3840, 2160, 8);
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "vcdec: too big"), "4K H.264: %s", k.why_not);
+    cfg(&c, HWVIDEO_H264, 1280, 720, 10);
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "vcdec: not 10-bit"), "10-bit H.264: %s", k.why_not);
+    cfg(&c, HWVIDEO_H264, 1280, 720, 8); c.features = HWVIDEO_FEAT_SKIP_NONREF;
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "a feature"), "skip nonref: %s", k.why_not);
+    /* HEVC: the block, a picture decoder, 10-bit to 4K */
+    cfg(&c, HWVIDEO_HEVC, 3840, 2160, 10);
+    r = hwvideo_probe(&c, &k);
+    CHECK(r == HWVIDEO_OK && k.backend == HWVIDEO_BACKEND_HEVCDEC && k.kind == HWVIDEO_KIND_PICTURE, "4K HEVC: %d", r);
+    /* named: by ReelHWAccel$Backend, a wrong name, and the config over the variable */
+    cfg(&c, HWVIDEO_H264, 640, 360, 8);
+    setenv("ReelHWAccel$Backend", "coda", 1);
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "coda: not in this version") && !strstr(k.why_not, "vcdec"),
+          "named coda: %s", k.why_not);
+    setenv("ReelHWAccel$Backend", "bogus", 1);
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "names no backend"), "bogus name: %s", k.why_not);
+    setenv("ReelHWAccel$Backend", "coda", 1);
+    c.backend = HWVIDEO_BACKEND_VCDEC;
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_OK && k.backend == HWVIDEO_BACKEND_VCDEC, "config over the variable");
+    unsetenv("ReelHWAccel$Backend");
+    /* bad calls */
+    {
+        hwvideo *d = (hwvideo *)1;
+        cfg(&c, 7, 640, 360, 8);
+        CHECK(hwvideo_open(&d, &c) == HWVIDEO_EINVAL && !d, "a bad codec");
+    }
+}
+
+/* receives every frame there is; checks each (whole, and halved) */
+static int hv_take(hwvideo *d, int half)
+{
+    hwvideo_frame *f;
+    int r;
+    while ((r = hwvideo_receive(d, &f)) == HWVIDEO_OK) {
+        hwvideo_frame_info in;
+        int k;
+        hwvideo_frame_info_get(f, &in);
+        k = (int)(in.pts / 40000);
+        CHECK(in.width == W && in.height == H && in.layout == HWVIDEO_LAYOUT_I420 && in.bit_depth == 8 && hwvideo_frame_done(f) == 1 &&
+              hwvideo_frame_prepare(f) == 1, "frame %dx%d layout %d", in.width, in.height, in.layout);
+        if (hwvideo_frame_to_i420(f, planes, strides) != HWVIDEO_OK || !picture_right(mp4_val(k))) wrong_pics++;
+        if (half) {                          /* a flat picture halves to the same values, W/2 x H/2 */
+            static uint8_t hb[3][40 * 40];
+            uint8_t *hp[3] = { hb[0], hb[1], hb[2] };
+            int hs[3] = { 40, 40, 40 }, ok = hwvideo_frame_to_i420_half(f, hp, hs) == HWVIDEO_OK;
+            for (int i = 0; i < 3 && ok; i++)
+                for (int y = 0; y < (i ? (H / 2 + 1) / 2 : H / 2); y++)
+                    for (int x = 0; x < (i ? (W / 2 + 1) / 2 : W / 2); x++) ok &= hb[i][y * 40 + x] == (uint8_t)(mp4_val(k) + i);
+            if (!ok) wrong_pics++;
+        }
+        hwvideo_frame_release(f);
+        if (ngot < 64) got[ngot++] = k;
+    }
+    return r;
+}
+
+static int hv_feed(hwvideo *d, int half)
+{
+    int k = 0, r = HWVIDEO_OK, spins = 0;
+    while (k < 12 && spins++ < 10000) {
+        size_t n = make_au(k, 100);
+        r = hwvideo_send(d, aubuf, n, (int64_t)mp4_pts[k] * 40000, (int64_t)k * 40000, k % 6 == 0 ? HWVIDEO_KEYFRAME : 0);
+        if (r == HWVIDEO_OK) k++;
+        else if (r != HWVIDEO_AGAIN) return r;
+        if ((r = hv_take(d, half)) < 0) return r;
+    }
+    while ((r = hwvideo_send_eos(d)) == HWVIDEO_AGAIN && spins++ < 10000) hv_take(d, half);
+    while ((r = hv_take(d, half)) == HWVIDEO_AGAIN && spins++ < 10000) {}
+    return r;
+}
+
+static void decoding(void)
+{
+    hwvideo_config c;
+    hwvideo *d = NULL;
+    hwvideo_stats s;
+    int r;
+    /* a whole decode on the VideoCore, through hwvideo */
+    cfg(&c, HWVIDEO_H264, W, H, 8);
+    logbuf[0] = 0;
+    reset_fake(); mp4_mode = 1;
+    setup_planes(0, 0);
+    ngot = wrong_pics = 0;
+    r = hwvideo_open(&d, &c);
+    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.1: vcdec"), "open: %d %s", r, hwvideo_open_error());
+    if (!d) return;
+    r = hv_feed(d, 1);
+    hwvideo_get_stats(d, &s);
+    CHECK(r == HWVIDEO_EOF && got_is(0, 12) && !wrong_pics && s.frames_in == 12 && s.frames_out == 12 && !s.dropped &&
+          s.backend == HWVIDEO_BACKEND_VCDEC, "decode: %d, %d frames (%d wrong), in %u out %u", r, ngot, wrong_pics,
+          (unsigned)s.frames_in, (unsigned)s.frames_out);
+    /* a picture decoder's calls refused on a stream decoder, and the other way */
+    CHECK(hwvideo_hevcdec(d) == NULL, "no hevcdec in vcdec");
+    hwvideo_close(d);
+    mp4_mode = 0;
+    cleaned("hwvideo decode");
+
+    /* late frames dropped: everything before picture 5 decoded but not given */
+    reset_fake(); mp4_mode = 1;
+    ngot = wrong_pics = 0;
+    CHECK(hwvideo_open(&d, &c) == HWVIDEO_OK, "open 2");
+    hwvideo_drop_before(d, 5 * 40000);
+    r = hv_feed(d, 0);
+    hwvideo_get_stats(d, &s);
+    CHECK(r == HWVIDEO_EOF && got_is(5, 7) && s.dropped == 5 && !wrong_pics, "drop_before: %d frames from %d, %u dropped", ngot,
+          ngot ? got[0] : -1, (unsigned)s.dropped);
+    hwvideo_close(d);
+    mp4_mode = 0;
+    cleaned("hwvideo drop_before");
+
+    /* frames held past close are still readable and given back after it */
+    reset_fake(); mp4_mode = 1;
+    CHECK(hwvideo_open(&d, &c) == HWVIDEO_OK, "open 3");
+    {
+        hwvideo_frame *f = NULL;
+        int k = 0, spins = 0;
+        while (!f && spins++ < 1000) {
+            if (k < 12 && hwvideo_send(d, aubuf, make_au(k, 100), (int64_t)mp4_pts[k] * 40000, (int64_t)k * 40000,
+                                       k % 6 == 0 ? HWVIDEO_KEYFRAME : 0) == HWVIDEO_OK) k++;
+            hwvideo_receive(d, &f);
+        }
+        hwvideo_close_all();                 /* (as at exit) */
+        CHECK(f && hwvideo_frame_to_i420(f, planes, strides) == HWVIDEO_OK && picture_right(mp4_val(0)), "held past close");
+        hwvideo_frame_release(f);
+    }
+    mp4_mode = 0;
+    cleaned("hwvideo held past close");
+
+    /* no VCHIQ: open says why */
+    fake_no_vchiq = 1;
+    CHECK(hwvideo_open(&d, &c) == HWVIDEO_UNSUPPORTED && !d && strstr(hwvideo_open_error(), "no VCHIQ"), "open, not a Pi: %s",
+          hwvideo_open_error());
+    fake_no_vchiq = 0;
+}
+
+static void hevc_frames(void)
+{
+    hwvideo_config c;
+    hwvideo *d = NULL;
+    hwvideo_frame *f;
+    hevcdec_frame hf;
+    hwvideo_frame_info in;
+    hwvideo_stats s;
+    uint8_t *p[3] = { pic_mem, pic_mem, pic_mem };
+    uint16_t *p16[3] = { (uint16_t *)pic_mem, (uint16_t *)pic_mem, (uint16_t *)pic_mem };
+    int st[3] = { 64, 32, 32 };
+    reset_fake();
+    cfg(&c, HWVIDEO_HEVC, 3840, 2160, 10);
+    CHECK(hwvideo_open(&d, &c) == HWVIDEO_OK && d && hwvideo_hevcdec(d) == &the_hd && hd_depth == 10, "HEVC open (%d-bit)", hd_depth);
+    if (!d) return;
+    CHECK(hwvideo_send(d, aubuf, 10, 0, 0, 0) == HWVIDEO_EINVAL && strstr(hwvideo_error(d), "picture decoder"), "send to HEVC");
+    memset(&hf, 0, sizeof hf);
+    f = hwvideo_frame_from_hevcdec(&hf, 4, 2, 3840, 2160, 10, 1234, HWVIDEO_FRAME_KEYFRAME);
+    hwvideo_frame_info_get(f, &in);
+    CHECK(in.width == 3840 && in.layout == HWVIDEO_LAYOUT_SAND30 && in.pts == 1234 && in.bit_depth == 10, "HEVC frame info");
+    /* not decoded yet: not done, not prepared; converted on the decoder's thread */
+    CHECK(hwvideo_frame_done(f) == 0 && hwvideo_frame_prepare(f) == 0, "not done");
+    CHECK(hwvideo_frame_to_i420(f, p, st) == HWVIDEO_OK && hf.i420 == 1 && hf.x == 4 && hf.y == 2 && hf.w == 3840 && hf.h == 2160,
+          "converted unprepared (window %d,%d %dx%d)", hf.x, hf.y, hf.w, hf.h);
+    /* decoded, prepared: the conversions that may run on another core */
+    hf.done = 1;
+    CHECK(hwvideo_frame_done(f) == 1 && hwvideo_frame_prepare(f) == 1 && hwvideo_frame_prepare(f) == 1 && hf.prepared_by_dec == 1,
+          "prepared once (%d)", hf.prepared_by_dec);
+    CHECK(hwvideo_frame_to_i420(f, p, st) == HWVIDEO_OK && hf.i420_only == 1 &&
+          hwvideo_frame_to_i420_half(f, p, st) == HWVIDEO_OK && hf.half_only == 1 && hf.w == 1920 && hf.h == 1080 &&
+          hwvideo_frame_to_i420_16(f, p16, st) == HWVIDEO_OK && hf.i16_only == 1, "prepared conversions");
+    hwvideo_frame_release(f);
+    /* halving needs x a multiple of 4; 16-bit needs 10-bit */
+    f = hwvideo_frame_from_hevcdec(&hf, 2, 0, 1920, 1080, 8, 0, 0);
+    CHECK(hwvideo_frame_to_i420_half(f, p, st) == HWVIDEO_UNSUPPORTED && hwvideo_frame_to_i420_16(f, p16, st) == HWVIDEO_UNSUPPORTED,
+          "half at x 2, 16-bit from 8");
+    hwvideo_frame_release(f);
+    hwvideo_get_stats(d, &s);
+    CHECK(s.cs_wait == 7 && s.backend == HWVIDEO_BACKEND_HEVCDEC, "HEVC stats");
+    hwvideo_close(d);
+    CHECK(hd_closed == 1, "hevcdec closed");
+    /* the block refusing: open says why */
+    hd_refuse = 1;
+    CHECK(hwvideo_open(&d, &c) == HWVIDEO_UNSUPPORTED && strstr(hwvideo_open_error(), "hevcdec: no HEVC block"), "refused: %s",
+          hwvideo_open_error());
+    hd_refuse = 0;
+}
+
+/* the halving (vcdec frames are flat in the fake, so checked here): odd
+   sizes clamped at the edge, means rounded */
+void half_plane(uint8_t *dst, int ds, const uint8_t *src, int ss, int sw, int sh, int ow, int oh);
+static void halving(void)
+{
+    uint8_t src[5 * 3], dst[6] = { 0 };
+    int ok;
+    for (int i = 0; i < 15; i++) src[i] = (uint8_t)(i * 17 + 1);   /* 5 x 3: rows 1,18,35,52,69 / 86.. / 171.. */
+    half_plane(dst, 2, src, 5, 5, 3, 2, 1);
+    ok = dst[0] == (1 + 18 + 86 + 103 + 2) / 4 && dst[1] == (35 + 52 + 120 + 137 + 2) / 4;
+    CHECK(ok, "halved %u %u", dst[0], dst[1]);
+    half_plane(dst, 3, src, 5, 5, 3, 3, 2);   /* (the last column and row clamped) */
+    CHECK(dst[2] == (69 + 69 + 154 + 154 + 2) / 4 && dst[3] == (171 + 188 + 171 + 188 + 2) / 4, "clamped %u %u", dst[2], dst[3]);
+}
+
+int main(void)
+{
+    halving();
+    choosing();
+    decoding();
+    hevc_frames();
+    printf("hwvideo_test: %s (%d failures)\n", fails ? "FAILED" : "all passed", fails);
+    return fails != 0;
+}

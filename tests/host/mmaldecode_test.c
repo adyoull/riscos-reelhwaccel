@@ -74,6 +74,7 @@ static fake_big fake_big0, *big = &fake_big0;
 #define H 38
 #define NFRAMES 9
 static _kernel_oserror err = { 1, "fake error" }, empty = { 2, "none" };
+static int fake_no_vchiq;                    /* (hwvideo_test) OS_Module 18 finds no VCHIQ: not a Pi */
 
 /* scenario */
 static int hijacked, vc_stuck, efch_late, swap_frames, hold_inputs;
@@ -1110,6 +1111,8 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
     _kernel_oserror *he = NULL;
     if ((n == 0x59204 || n == 0x59205 || n == 0x59209 || n == 0x5920D || n == 0x5920E) && (R[0] & 0xFFFF) == SMEM_HANDLE)
         return smem_swi(n, R);
+    if (n == 0x1E && R[0] == 18)             /* (hwvideo) a module looked up: only VCHIQ, unless fake_no_vchiq */
+        return (fake_no_vchiq || strcmp((const char *)(uintptr_t)R[1], "VCHIQ")) ? &err : NULL;
     if (n == 0x1E && R[0] == 6 && R[3] == 76) {   /* the SMEM service's RMA block */
         void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         CHECK(!smem_stub, "a second SMEM RMA block while one is live");

@@ -29,14 +29,15 @@ if [ -z "${RCD_DIR:-}" ] || [ ! -x "$RCD_DIR/checks/check-all.sh" ]; then
 fi
 vcdec/build.sh out/lib/vcdec >/dev/null
 hevcdec/build.sh out/lib/hevcdec >/dev/null
+hwvideo/build.sh out/lib/hwvideo >/dev/null
 rc=0
 for e in out/elf/*.elf; do
   echo "== $(basename "$e")"
-  "$RCD_DIR/checks/check-all.sh" "$e" out/lib/vcdec/libvcdec.a out/lib/hevcdec/libhevcdec.a || rc=1
+  "$RCD_DIR/checks/check-all.sh" "$e" out/lib/vcdec/libvcdec.a out/lib/hevcdec/libhevcdec.a out/lib/hwvideo/libhwvideo.a || rc=1
 done
 if [ -f "$RCD_DIR/checks/check-data-align.py" ]; then
-  echo "== data alignment of libvcdec.a and libhevcdec.a"
-  python3 "$RCD_DIR/checks/check-data-align.py" out/lib/vcdec/libvcdec.a out/lib/hevcdec/libhevcdec.a || rc=1
+  echo "== data alignment of libvcdec.a, libhevcdec.a and libhwvideo.a"
+  python3 "$RCD_DIR/checks/check-data-align.py" out/lib/vcdec/libvcdec.a out/lib/hevcdec/libhevcdec.a out/lib/hwvideo/libhwvideo.a || rc=1
 fi
 echo "== unaligned accesses"
 "$RCD_DIR/checks/check-unaligned.sh" -s ci/unaligned-safe -Ivcdec -Ihevcdec -Ihevcdec/shim \
@@ -44,6 +45,7 @@ echo "== unaligned accesses"
   hevcdec/hevcdec_linux.c hevcdec/hevcdec_lsys.c \
   hevcdec/rpivid_h265.c tools/hevcprobe/hevcprobe.c tools/hevctest/hevctest.c \
   tools/mmaldecode/mmaldecode.c tools/mmalprobe/mmalprobe.c tools/vcdectest/vcdectest.c \
-  tools/vcenctest/vcenctest.c tools/vchiqprobe/vchiqprobe.c tools/smemprobe/smemprobe.c || rc=1
+  tools/vcenctest/vcenctest.c tools/vchiqprobe/vchiqprobe.c tools/smemprobe/smemprobe.c \
+  tools/codaprobe/codaprobe.c hwvideo/hwvideo.c || rc=1
 [ $rc = 0 ] && echo "ci/build.sh: built, all checks passed" || echo "ci/build.sh: CHECKS FAILED"
 exit $rc

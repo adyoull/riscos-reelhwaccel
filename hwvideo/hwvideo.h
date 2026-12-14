@@ -128,14 +128,23 @@ int hwvideo_drop_before(hwvideo *d, int64_t pts);      /* HWVIDEO_FEAT_DROP_BEFO
 struct hevcdec;
 struct hevcdec_frame;
 struct hevcdec *hwvideo_hevcdec(hwvideo *d);
-hwvideo_frame *hwvideo_frame_from_hevcdec(hwvideo *d, struct hevcdec_frame *f, int64_t pts, unsigned flags);
+/* a hevcdec frame as an hwvideo frame: its visible window (the SPS's
+   output window, x and y even), pts and flags; NULL if out of memory.
+   Releasing it frees only the wrapper: the hevcdec frame stays its
+   owner's (FFmpeg's hevc_hwdec). */
+hwvideo_frame *hwvideo_frame_from_hevcdec(struct hevcdec_frame *f, int x, int y, int w, int h, int bit_depth, int64_t pts,
+                                          unsigned flags);
 
 /* frames, from either kind */
 void hwvideo_frame_info_get(const hwvideo_frame *f, hwvideo_frame_info *info);
 int hwvideo_frame_done(hwvideo_frame *f);          /* 1 ready, 0 not yet: never waits */
 int hwvideo_frame_prepare(hwvideo_frame *f);       /* 1 ready (and readable on any core), 0 not yet */
 int hwvideo_frame_to_i420(hwvideo_frame *f, uint8_t *const planes[3], const int strides[3]);
+/* halved: (w/2) x (h/2), U and V ((w/2)+1)/2 x ((h/2)+1)/2, each sample the
+   rounded mean of a 2x2 block; 10-bit means rounded to 8 bits */
 int hwvideo_frame_to_i420_half(hwvideo_frame *f, uint8_t *const planes[3], const int strides[3]);
+/* 10-bit samples in 16-bit words (FFmpeg's YUV420P10): a 10-bit frame only */
+int hwvideo_frame_to_i420_16(hwvideo_frame *f, uint16_t *const planes[3], const int strides[3]);
 void hwvideo_frame_release(hwvideo_frame *f);
 
 const char *hwvideo_error(const hwvideo *d);

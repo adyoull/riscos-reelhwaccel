@@ -1,5 +1,23 @@
 # Changes
 
+## hwvideo 0.1: one interface over the hardware decoders (2026-12-14; devkit 0.2.33 to come)
+
+The owner asked for ReelHWAccel to be hardware-decoder agnostic, "just uses the right one on the right system". The plan is in docs/HWVIDEO.md.
+
+- **`hwvideo/` (libhwvideo.a, hwvideo.h):** a library over vcdec and hevcdec.
+  - **Choosing:** `hwvideo_probe` and `hwvideo_open` try each backend for the codec in order. Each is ruled out with a reason: not this codec, too big, not 10-bit, a feature it hasn't, no VCHIQ module (not a Pi), or not in this version (coda). `ReelHWAccel$Backend` or `config.backend` names one.
+  - **Stream decoders** (vcdec now; coda next): `hwvideo_send`, `_send_eos`, `_receive` (a held frame), `_flush`. `hwvideo_drop_before` is done here for vcdec: late frames are decoded, released and counted.
+  - **Picture decoders** (hevcdec): `hwvideo_hevcdec` gives the decoder to FFmpeg's accelerator, and `hwvideo_frame_from_hevcdec` hands its frames out (window, pts, depth).
+  - **Frames, of either kind:** `_info_get`, `_done`, `_prepare` (once; afterwards hevcdec's `_only` conversions, safe on other cores), `_to_i420`, `_to_i420_half` (rounded 2x2 means, edges clamped, as hevcdec's), `_to_i420_16` (10-bit), `_release`. Frames held past close stay readable.
+- **Devkit:** libhwvideo.a and hwvideo.h; a program links `-lhwvideo -lhevcdec -lvcdec`, checked by devkit/build.sh. ci/build.sh checks the library, and codaprobe.c and hwvideo.c for unaligned access.
+- **Tests:** `tests/host/hwvideo_test.c` uses vcdec's fake, with hevcdec stood in for:
+  - choosing, refusing and naming a backend;
+  - a whole H.264 decode with frames converted whole and halved;
+  - late frames dropped, frames held past `hwvideo_close_all`;
+  - hevcdec frames prepared or not, halving at an odd x, and 16-bit from an 8-bit frame refused;
+  - the halving's rounding and edges.
+  - 15 mutants caught. The fake's OS_Module 18 finds VCHIQ unless told not to.
+
 ## CODAProbe 0.02: H.264 decoded by the i.MX6's VPU (2026-12-14)
 
 The owner said "please" to decoding H.264 with the VPU, after CODAProbe 0.01's firmware run worked on the ARMX6 (CODA960, firmware 3.1.1).
