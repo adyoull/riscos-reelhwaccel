@@ -1,0 +1,47 @@
+CODAProbe - the i.MX6's video processing unit from RISC OS
+==========================================================
+
+The i.MX6 (as in R-Comp's ARMX6) has a hardware video unit, the VPU: a
+Chips&Media CODA960, which decodes H.264 up to 1080p, MPEG-2, MPEG-4,
+H.263, VC-1 and MJPEG, and encodes H.264, MPEG-4 and JPEG. Linux drives
+it with its "coda" driver. CODAProbe is the first step towards using it
+from RISC OS: it finds out whether it can be reached and started.
+
+It follows Linux's driver: the same registers, in the same order. It
+doesn't use the VPU's interrupt (it waits by reading a register, for at
+most a second) and it leaves nothing running when it ends.
+
+Run these in order, and send back Result:
+
+  Look      reads only: is this an i.MX6, is the VPU's clock on, is its
+            power domain (the "PU" domain, shared with the GPU) on, and
+            is firmware already running in it (something may have loaded
+            it). If it's running, it asks the firmware its version.
+            Changes nothing.
+
+  Clock     only if Look said the clock is off: the same, with the clock
+            turned on for the look, then off again.
+
+  Firmware  loads the firmware, starts the VPU, asks the firmware its
+            version (the answer should be "product &F020 (CODA960)"),
+            then stops the VPU again.
+
+The firmware
+------------
+The VPU runs firmware from NXP, which CODAProbe can't include: it's NXP's,
+under NXP's licence. It's in NXP's "firmware-imx" package (a self-
+extracting file from nxp.com that asks you to accept NXP's licence), as
+firmware/vpu/vpu_fw_imx6q.bin (vpu_fw_imx6d.bin for an i.MX6 DualLite or
+Solo). Copy it into this directory as vpu_fw_imx6q (no extension), then
+run Firmware. Linux distributions that support i.MX6 boards carry the
+same file.
+
+Options (codaprobe in a task window or at the command line):
+  -o file   also add the report to file
+  -c        turn the VPU's clock on for the probe if it's off
+  -g        if firmware is running, ask it its version
+  -f file   load this firmware, start, ask, stop
+  -n        with -f: no reset of the VPU before and after
+  -F        with -f: load even if firmware seems to be running
+
+Part of riscos-reelhwaccel. GPL version 2.

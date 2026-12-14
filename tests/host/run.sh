@@ -81,6 +81,14 @@ grep "FAIL\|vcenc_test:" "$O/vcenc_test.out"
 grep "FAIL\|vcenc_test --exit:" "$O/vcenc_exit.out"
 grep -q "vcenc_test --exit: all passed" "$O/vcenc_exit.out" || bad=1
 
+# tools/codaprobe: the i.MX6 VPU probe, against a fake i.MX6 and CODA960
+arm-linux-gnueabihf-gcc -O1 -marm -mno-unaligned-access -DPROBE_TEST -I$HERE/fake -Wall -Wextra -no-pie \
+  -o "$O/codaprobe_test" "$HERE/codaprobe_test.c" "$TOP/tools/codaprobe/codaprobe.c" || bad=1
+echo "== codaprobe_test (looking only, not an i.MX6, no power, the clock off and -c, firmware loaded both orders,"
+echo "   no answer, the wrong product, firmware already running, no PCI memory, not firmware)"
+"$TOP/tests/qemu/aligntrap.sh" "$O/codaprobe_test" > "$O/codaprobe_test.out" || bad=1
+grep "FAIL\|codaprobe_test:" "$O/codaprobe_test.out"
+
 # ffmpeg/: the h264_vchiq decoder built into FFmpeg 5.1.10 (FFMPEG_TARBALL; skipped without it)
 "$HERE/ffmpeg/run.sh" "$O" || bad=1
 # ffmpeg/0003: the h264_vchiq encoder built into FFmpeg 5.1.10, on vcenc and the fake encoder

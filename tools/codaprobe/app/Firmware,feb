@@ -1,0 +1,10 @@
+| Firmware: loads the VPU's firmware from the file vpu_fw_imx6q (put it in
+| this directory: see the ReadMe), starts the VPU, asks the firmware its
+| version, then stops the VPU and gives the memory back. Reports to Result.
+| (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
+RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error This needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
+RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it with PackMan.
+WimpSlot -min 4096K -max 4096K
+Run <Obey$Dir>.codaprobe -c -f <Obey$Dir>.vpu_fw_imx6q -o <Obey$Dir>.Result

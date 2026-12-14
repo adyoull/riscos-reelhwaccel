@@ -1,5 +1,30 @@
 # Changes
 
+## CODAProbe 0.01: the i.MX6's VPU (CODA960), first look (2026-12-14)
+
+The owner asked about hardware video on the i.MX6 (R-Comp's ARMX6), and said "please" to a probe kit first.
+
+- **What it is:** `tools/codaprobe`, a program that follows Linux's coda driver (`coda_hw_init`, `coda_check_firmware`), with the same registers in the same order.
+  - **Look** (no options) only reads. It checks:
+    - that this is an i.MX6 (ANATOP DIGPROG);
+    - the VPU's clock gate (CCM CCGR6);
+    - the PU domain's power (ANATOP VDDPU, GPC);
+    - the VPU's run state, PC, busy flag and interrupt status, and so whether firmware is already running;
+    - with `-g`, the running firmware's version.
+  - **The VPU is never touched while its clock or power is off.** `-c` turns the clock on for the probe and off again.
+  - **`-f FILE` loads NXP's firmware:**
+    - the "MX" header is skipped, and native order is reordered as Linux does;
+    - the first 4 KB goes into the BIT processor's memory, the rest into PCI_RAMAlloc memory, with a 204 KB work buffer;
+    - the VPU is reset (SRC) and started, and asked FIRMWARE_GET;
+    - then it's stopped, reset again, and the memory given back. `-n` skips the resets; `-F` loads over running firmware.
+  - **No interrupts:** the busy flag is polled for up to 1 s.
+- **The firmware isn't included:** it's NXP's, under NXP's licence, in their firmware-imx package. linux-firmware doesn't carry it. The ReadMe says where to get it.
+- **Tests:** `tests/host/codaprobe_test.c`, a fake i.MX6 (CCM, ANATOP, SRC, GPC) and CODA960. The fake starts only when its own memory and the code in RAM are what Linux would have put there, then answers FIRMWARE_GET. Cases:
+  - look only (nothing written), not an i.MX6, unpowered, clock off with and without `-c`;
+  - firmware in native order with the header, and in memory order;
+  - no answer, the wrong product, firmware already running (`-g`, `-f`, `-F`), no PCI memory, not a firmware file.
+  - 8 mutants caught.
+
 ## Built with riscos-crossdev 1.15-mwc1 (UnixLib 5.0.3.13-rc18), as a test (2026-12-03)
 
 The owner asked for a rebuild with crossdev's MWC test toolchain (Crossdev-public/handoffs/2026-12-03-mwc-ports-crossdev-1.15-mwc1.md). No source changes.

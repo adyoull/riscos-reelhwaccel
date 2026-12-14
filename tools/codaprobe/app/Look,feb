@@ -1,0 +1,10 @@
+| Look: reads the i.MX6's VPU state without changing anything: the chip,
+| the VPU's clock gate, the PU domain's power, and whether firmware is
+| running (asking its version if so). Reports to Result. Safe to run.
+| (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
+RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error This needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
+RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it with PackMan.
+WimpSlot -min 4096K -max 4096K
+Run <Obey$Dir>.codaprobe -g -o <Obey$Dir>.Result
