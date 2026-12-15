@@ -1,5 +1,20 @@
 # Changes
 
+## hwvideo 0.6 (not released yet): Linux's own decoders under RISC OS on Linux (v4l2); HWVTest 0.1.7
+
+- **The owner's aim:** under ROL, hardware decoding on whatever machine ROL runs on (Pi 4 and 5, Windows Dev Kit 2023, Pinebooks), not only the Pi 4. So hwvideo now asks Linux, not the board: each `/dev/video*` is asked what it is (QUERYCAP: a memory-to-memory device) and what it takes (ENUM_FMT: H.264 or HEVC on its OUTPUT side, I420 or NV12 on its CAPTURE side).
+- **New backend `v4l2`** (`hwvideo/v4l2dec.c`, `HWVIDEO_BACKEND_V4L2`): any V4L2 *stateful* decoder (one that parses the stream itself), through ROL's IXSupport_LinuxSyscall, single- or multi-planar, as Linux's decoder interface (dev-decoder.rst) and ROL's own LinuxCodec module do it. That covers the Pi 3/4's bcm2835-codec (H.264) and Qualcomm's venus/iris (a Windows Dev Kit 2023: H.264 and HEVC), and MediaTek's and Amlogic's. It is tried first for H.264 (ROL has a VCHIQ stand-in, but vcdec's physical addresses mean nothing in a Linux process), and for HEVC after hevcdec (rpivid).
+  - the size from V4L2_EVENT_SOURCE_CHANGE; I420 if the driver has it, else NV12; the visible window from G_SELECTION; the driver's minimum pictures plus what the program may hold;
+  - pictures read where the driver wrote them (no copy; cacheable when the driver allows cache hints, as hevcdec's frames on ROL);
+  - each access unit in one buffer (bcm2835-codec takes a buffer as a picture), or several if bigger; pts kept here, the driver given a count;
+  - the end by DECODER_CMD STOP (or an empty buffer on drivers without it), the last picture marked LAST, or the EOS event; a seek restarts both sides; a change of size gives the old size's pictures first, then sets up again;
+  - frames held when the decoder closes, or when the size changes, keep their buffers and the device until released.
+- **NV12 frames:** `hwvideo_frame_to_i420` and `_half` take them (`info.layout` says which); `hwvideo_frame_planes` stays I420 only.
+- **Not here (yet):** *stateless* decoders (they need a parser's work): the Pi 5's HEVC block (hevcdec, to be widened beyond rpivid), Allwinner's cedrus and Rockchip's rkvdec/hantro (Pinebooks: H.264 would need an FFmpeg accelerator, as hevc_hwdec). The Pi 5 has no H.264 block.
+- **Tests:** v4l2_test on a fake Linux whose V4L2 stateful decoder behaves as dev-decoder.rst and vb2 say (reorder, SOURCE_CHANGE, LAST then EPIPE, orphaned buffers, cache hints): the device found or why not (not ROL, no IXSupport, no devices, a camera, a stateless device, no I420/NV12, HEVC); whole decodes single- and multi-planar, I420 and NV12, cropped, with and without cache hints, ended by DECODER_CMD, an empty buffer or the EOS event alone; frames held past close; seeks (and the same size said again after one); a change of size with a frame of the old size held, with and without LAST; access units bigger than a buffer; a stalled driver; a picture in error; an empty stream; late frames dropped. 34 mutants: 32 caught; the other 2 are each other's fallback (EPIPE after LAST).
+- **HWVTest 0.1.7:** `-b v4l2`; built with hwvideo 0.6.
+- A LinuxCodec-module backend (ROL's own SWIs) was written first and dropped before release: LinuxCodec is H.264 and I420 only, and its stateful decoding is what `v4l2` does for every device.
+
 ## hwvideo 0.5.3 (not released yet): HEVC offered on RISC OS on Linux; IPUProbe 0.01
 
 - **hwvideo on ROL:** the HEVCDEC backend is offered when Linux's system calls are there (hevcdec drives Linux's rpivid itself, since hevcdec 0.1.15), not only with a Pi's VCHIQ module. Before, hwvideo refused HEVC on ROL ("no VCHIQ module (not a Pi)") although hevcdec could decode it. (FFmpeg's hevc_hwdec, which calls hevcdec directly, was never affected.) hwvideo_test: ROL offers HEVC and still refuses H.264; mutant caught.

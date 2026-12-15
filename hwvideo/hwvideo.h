@@ -21,7 +21,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define HWVIDEO_VERSION "0.5.3"
+#define HWVIDEO_VERSION "0.6"
 
 /* results (the same numbers as vcdec's and hevcdec's) */
 #define HWVIDEO_OK           0
@@ -41,6 +41,7 @@
 #define HWVIDEO_BACKEND_VCDEC   1
 #define HWVIDEO_BACKEND_CODA    2
 #define HWVIDEO_BACKEND_HEVCDEC 3
+#define HWVIDEO_BACKEND_V4L2    4   /* (0.6) RISC OS on Linux: Linux's own stateful decoder (V4L2) */
 
 /* kinds */
 #define HWVIDEO_KIND_STREAM  1   /* hwvideo_send / hwvideo_receive */
@@ -86,7 +87,7 @@ typedef struct {
 
 typedef struct {
     int backend;                /* HWVIDEO_BACKEND_... */
-    const char *name;           /* "vcdec", "coda", "hevcdec" */
+    const char *name;           /* "vcdec", "coda", "hevcdec", "v4l2" */
     int kind;                   /* HWVIDEO_KIND_... */
     int max_width, max_height;
     unsigned features;          /* HWVIDEO_FEAT_... */
@@ -149,8 +150,8 @@ hwvideo_frame *hwvideo_frame_from_hevcdec(struct hevcdec_frame *f, int x, int y,
 /* frames, from either kind */
 void hwvideo_frame_info_get(const hwvideo_frame *f, hwvideo_frame_info *info);
 /* the frame's own planes, to read in place (no copy), while it's held:
-   HWVIDEO_OK for an I420 frame of the decoder's (vcdec's), else
-   HWVIDEO_UNSUPPORTED (convert it instead) */
+   HWVIDEO_OK for an I420 frame of a stream decoder's (vcdec, coda, v4l2),
+   else HWVIDEO_UNSUPPORTED (convert it instead: (0.6) v4l2 may give NV12) */
 int hwvideo_frame_planes(const hwvideo_frame *f, const uint8_t *planes[3], int strides[3]);
 int hwvideo_frame_done(hwvideo_frame *f);          /* 1 ready, 0 not yet: never waits */
 int hwvideo_frame_prepare(hwvideo_frame *f);       /* 1 ready (and readable on any core), 0 not yet */

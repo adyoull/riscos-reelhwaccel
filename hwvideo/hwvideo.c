@@ -1,7 +1,9 @@
 /*
  * hwvideo.c - one interface for RISC OS's hardware video decoders
  * (hwvideo.h, docs/HWVIDEO.md). The backends' own libraries do the work:
- * vcdec (the VideoCore, H.264) and hevcdec (the Pi 4's HEVC block).
+ * vcdec (the VideoCore, H.264) and hevcdec (the Pi 4's HEVC block); coda
+ * (the i.MX6's VPU) and (0.6) v4l2 (RISC OS on Linux: Linux's decoders)
+ * are here.
  *
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
@@ -13,6 +15,7 @@
 #include "hwvideo.h"
 #include "../vcdec/vcdec.h"
 #include "coda.h"
+#include "v4l2dec.h"
 #ifndef HWVIDEO_NO_HEVC
 #include "../hevcdec/hwhevcdec.h"
 #include "../hevcdec/hevcdec_lsys.h"
@@ -60,6 +63,7 @@ struct hwvideo {
     hwvideo_caps caps;
     vcdec *vc;
     coda *cd;
+    v4l2dec *v4;                        /* (0.6) */
     hevcdec *hd;
     int64_t drop_pts;               /* (vcdec) frames before this are released, not given */
     int behind;                     /* (0.4.2) the last picture was dropped as late: catching up */
@@ -75,6 +79,8 @@ struct hwvideo_frame {
     vcdec_hold *hold;
     coda *cd;
     int cbuf;
+    v4l2set *vset;                      /* (0.6) v4l2: its set of pictures, and which */
+    int vidx;
     uint8_t *p[3];
     int s[3];
     /* hevcdec: the frame (its owner's) and window */
@@ -100,6 +106,10 @@ typedef struct {
 } backend_t;
 
 static const backend_t backends[] = {
+    /* (0.6) RISC OS on Linux: whatever stateful decoder Linux has (first: ROL has a VCHIQ stand-in too, but
+       vcdec's physical addresses and shared memory mean nothing in a Linux process) */
+    { HWVIDEO_BACKEND_V4L2, HWVIDEO_H264, HWVIDEO_KIND_STREAM, 4096, 2304, 0,
+      HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_DIRECT, "v4l2" },
     /* H.264: the VideoCore, then the i.MX6's VPU */
     { HWVIDEO_BACKEND_VCDEC, HWVIDEO_H264, HWVIDEO_KIND_STREAM, 1920, 1088, 0,
       HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_DIRECT, "vcdec" },
@@ -108,6 +118,9 @@ static const backend_t backends[] = {
     /* HEVC: the Pi 4's block (or Linux's rpivid under RISC OS on Linux) */
     { HWVIDEO_BACKEND_HEVCDEC, HWVIDEO_HEVC, HWVIDEO_KIND_PICTURE, 4096, 2304, 1,
       HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_10BIT | HWVIDEO_FEAT_OTHER_CORES | HWVIDEO_FEAT_PREALLOC, "hevcdec" },
+    /* (0.6) HEVC on RISC OS on Linux without rpivid: a stateful decoder (a stream, as H.264's) */
+    { HWVIDEO_BACKEND_V4L2, HWVIDEO_HEVC, HWVIDEO_KIND_STREAM, 4096, 2304, 0,
+      HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_DIRECT, "v4l2" },
 };
 #define NBACKENDS (int)(sizeof backends / sizeof backends[0])
 
@@ -140,6 +153,8 @@ static const char *backend_why_not(const backend_t *b, const hwvideo_config *c)
         return module_present("VCHIQ") ? NULL : "no VCHIQ module (not a Pi)";
     case HWVIDEO_BACKEND_CODA:
         return coda_why_not();
+    case HWVIDEO_BACKEND_V4L2:
+        return v4l2dec_why_not(c->codec);
     }
     return "unknown";
 }
@@ -225,6 +240,15 @@ static int open_backend(hwvideo *d, const backend_t *b, char *why, size_t whylen
         }
         return r;
     }
+    case HWVIDEO_BACKEND_V4L2: {
+        int r = v4l2dec_open(&d->v4, d->c.codec, d->c.width, d->c.height, d->c.out_buffers, why, whylen);
+        if (r != HWVIDEO_OK) {
+            char t[300];
+            snprintf(t, sizeof t, "v4l2: %s", why);
+            snprintf(why, whylen, "%.250s", t);
+        }
+        return r;
+    }
     case HWVIDEO_BACKEND_HEVCDEC: {
         hevcdec_config hc;
         int r;
@@ -275,8 +299,9 @@ int hwvideo_open(hwvideo **out, const hwvideo_config *c)
     d->next = open_list;
     open_list = d;
     if (d->c.log) {
-        char t[96];
-        snprintf(t, sizeof t, "hwvideo %s: %s", HWVIDEO_VERSION, d->caps.name);
+        char t[160];
+        if (d->v4) snprintf(t, sizeof t, "hwvideo %s: %s, %s", HWVIDEO_VERSION, d->caps.name, v4l2dec_device(d->v4));
+        else snprintf(t, sizeof t, "hwvideo %s: %s", HWVIDEO_VERSION, d->caps.name);
         d->c.log(d->c.log_handle, t);
     }
     *out = d;
@@ -293,6 +318,7 @@ void hwvideo_close(hwvideo *d)
     for (pp = &open_list; *pp; pp = &(*pp)->next) if (*pp == d) { *pp = d->next; break; }
     if (d->vc) vcdec_close(d->vc);      /* (frames still held stay readable: vcdec keeps them) */
     if (d->cd) coda_close(d->cd);       /* (and coda) */
+    if (d->v4) v4l2dec_close(d->v4);    /* (and v4l2: the device kept until they're released) */
     if (d->hd) hevcdec_close(d->hd);
     free(d);
 }
@@ -308,6 +334,7 @@ const char *hwvideo_error(const hwvideo *d)
     if (d->err[0]) return d->err;
     if (d->vc) return vcdec_error(d->vc);
     if (d->cd) return coda_error(d->cd);
+    if (d->v4) return v4l2dec_error(d->v4);
     if (d->hd) return hevcdec_error(d->hd);
     return "";
 }
@@ -340,6 +367,7 @@ int hwvideo_send(hwvideo *d, const void *data, size_t len, int64_t pts, int64_t 
     int r;
     if (not_stream(d)) return HWVIDEO_EINVAL;
     if (d->cd) r = coda_send(d->cd, data, len, pts, (flags & HWVIDEO_KEYFRAME) != 0);
+    else if (d->v4) r = v4l2dec_send(d->v4, data, len, pts);
     else r = from_vcdec(vcdec_send(d->vc, data, len, pts, dts,
                               (flags & HWVIDEO_KEYFRAME ? VCDEC_KEYFRAME : 0) | (flags & HWVIDEO_DISCONTINUITY ? VCDEC_DISCONTINUITY : 0)));
     if (r == HWVIDEO_OK) d->st.frames_in++;
@@ -350,6 +378,7 @@ int hwvideo_send_eos(hwvideo *d)
 {
     if (not_stream(d)) return HWVIDEO_EINVAL;
     if (d->cd) return coda_send_eos(d->cd);
+    if (d->v4) return v4l2dec_send_eos(d->v4);
     return from_vcdec(vcdec_send_eos(d->vc));
 }
 
@@ -359,6 +388,7 @@ int hwvideo_flush(hwvideo *d)
     d->drop_pts = HWVIDEO_NOPTS;
     d->behind = 0;
     if (d->cd) return coda_flush(d->cd);
+    if (d->v4) return v4l2dec_flush(d->v4);
     return from_vcdec(vcdec_flush(d->vc));
 }
 
@@ -392,7 +422,7 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
     for (;;) {
         hwvideo_frame *f = calloc(1, sizeof *f);
         vcdec_picture pic;
-        int r;
+        int r, layout = HWVIDEO_LAYOUT_I420;
         if (!f) { snprintf(d->err, sizeof d->err, "out of memory"); return HWVIDEO_ERROR; }
         if (d->cd) {
             coda_picture cp;
@@ -409,6 +439,15 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
             pic.width = cp.width; pic.height = cp.height; pic.pts = cp.pts;
             pic.flags = cp.keyframe ? VCDEC_PIC_KEYFRAME : 0;
             f->backend = HWVIDEO_BACKEND_CODA;
+        } else if (d->v4) {
+            v4l2dec_picture vp;
+            if ((r = v4l2dec_receive(d->v4, &vp)) != HWVIDEO_OK) { free(f); return r; }
+            f->vset = vp.set; f->vidx = vp.index;
+            for (int i = 0; i < 3; i++) { f->p[i] = (uint8_t *)vp.planes[i]; f->s[i] = vp.strides[i]; }
+            pic.width = vp.width; pic.height = vp.height; pic.pts = vp.pts;
+            pic.flags = 0;
+            layout = vp.layout;
+            f->backend = HWVIDEO_BACKEND_V4L2;
         } else {
             r = vcdec_receive_hold(d->vc, &pic, f->p, f->s, &f->hold);
             if (r != VCDEC_OK) { free(f); return from_vcdec(r); }
@@ -418,7 +457,7 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
         f->info.height = pic.height;
         f->info.pts = pic.pts;
         f->info.flags = pic.flags & VCDEC_PIC_KEYFRAME ? HWVIDEO_FRAME_KEYFRAME : 0;
-        f->info.layout = HWVIDEO_LAYOUT_I420;
+        f->info.layout = layout;
         f->info.bit_depth = 8;
         if (d->drop_pts != HWVIDEO_NOPTS && pic.pts != VCDEC_NOPTS && pic.pts < d->drop_pts) {
             d->st.dropped++;            /* late: decoded, not given */
@@ -459,7 +498,7 @@ void hwvideo_frame_info_get(const hwvideo_frame *f, hwvideo_frame_info *info) { 
 
 int hwvideo_frame_planes(const hwvideo_frame *f, const uint8_t *planes[3], int strides[3])
 {
-    if (!f->hold && !f->cd) return HWVIDEO_UNSUPPORTED;
+    if ((!f->hold && !f->cd && !f->vset) || f->info.layout != HWVIDEO_LAYOUT_I420) return HWVIDEO_UNSUPPORTED;
     for (int i = 0; i < 3; i++) { planes[i] = f->p[i]; strides[i] = f->s[i]; }
     return HWVIDEO_OK;
 }
@@ -485,6 +524,29 @@ static void copy_plane(uint8_t *dst, int ds, const uint8_t *src, int ss, int w, 
     for (int y = 0; y < h; y++) memcpy(dst + (size_t)y * ds, src + (size_t)y * ss, (size_t)w);
 }
 
+/* (0.6) the same, the source's samples step bytes apart (NV12's U or V: 2) */
+static void half_plane_step(uint8_t *dst, int ds, const uint8_t *src, int ss, int step, int sw, int sh, int ow, int oh)
+{
+    for (int y = 0; y < oh; y++) {
+        const uint8_t *r0 = src + (size_t)(2 * y < sh ? 2 * y : sh - 1) * ss;
+        const uint8_t *r1 = src + (size_t)(2 * y + 1 < sh ? 2 * y + 1 : sh - 1) * ss;
+        for (int x = 0; x < ow; x++) {
+            int x0 = (2 * x < sw ? 2 * x : sw - 1) * step, x1 = (2 * x + 1 < sw ? 2 * x + 1 : sw - 1) * step;
+            dst[(size_t)y * ds + x] = (uint8_t)((r0[x0] + r0[x1] + r1[x0] + r1[x1] + 2) >> 2);
+        }
+    }
+}
+
+/* (0.6) NV12's interleaved U and V, w x h pairs, apart */
+static void split_uv(uint8_t *u, int us, uint8_t *v, int vs, const uint8_t *src, int ss, int w, int h)
+{
+    for (int y = 0; y < h; y++) {
+        const uint8_t *s = src + (size_t)y * ss;
+        uint8_t *du = u + (size_t)y * us, *dv = v + (size_t)y * vs;
+        for (int x = 0; x < w; x++) { du[x] = s[2 * x]; dv[x] = s[2 * x + 1]; }
+    }
+}
+
 /* 2x2 rounded means of a w x h plane into (w/2) x (h/2) (the last column
    and row taken twice when odd: the edge clamped, as hevcdec's halving) */
 #ifndef HWVIDEO_HOST
@@ -492,14 +554,7 @@ static
 #endif
 void half_plane(uint8_t *dst, int ds, const uint8_t *src, int ss, int sw, int sh, int ow, int oh)
 {
-    for (int y = 0; y < oh; y++) {
-        const uint8_t *r0 = src + (size_t)(2 * y < sh ? 2 * y : sh - 1) * ss;
-        const uint8_t *r1 = src + (size_t)(2 * y + 1 < sh ? 2 * y + 1 : sh - 1) * ss;
-        for (int x = 0; x < ow; x++) {
-            int x0 = 2 * x < sw ? 2 * x : sw - 1, x1 = 2 * x + 1 < sw ? 2 * x + 1 : sw - 1;
-            dst[(size_t)y * ds + x] = (uint8_t)((r0[x0] + r0[x1] + r1[x0] + r1[x1] + 2) >> 2);
-        }
-    }
+    half_plane_step(dst, ds, src, ss, 1, sw, sh, ow, oh);
 }
 
 static int hevc_result(int r) { return r == HEVCDEC_OK ? HWVIDEO_OK : r == HEVCDEC_UNSUPPORTED ? HWVIDEO_UNSUPPORTED : HWVIDEO_ERROR; }
@@ -512,6 +567,10 @@ int hwvideo_frame_to_i420(hwvideo_frame *f, uint8_t *const planes[3], const int 
         return hevc_result(hevcdec_frame_to_i420(hevcdec_frame_decoder(f->hf), f->hf, planes, strides, f->x, f->y, w, h));
     }
     copy_plane(planes[0], strides[0], f->p[0], f->s[0], w, h);
+    if (f->info.layout == HWVIDEO_LAYOUT_NV12) {
+        split_uv(planes[1], strides[1], planes[2], strides[2], f->p[1], f->s[1], (w + 1) / 2, (h + 1) / 2);
+        return HWVIDEO_OK;
+    }
     copy_plane(planes[1], strides[1], f->p[1], f->s[1], (w + 1) / 2, (h + 1) / 2);
     copy_plane(planes[2], strides[2], f->p[2], f->s[2], (w + 1) / 2, (h + 1) / 2);
     return HWVIDEO_OK;
@@ -527,6 +586,11 @@ int hwvideo_frame_to_i420_half(hwvideo_frame *f, uint8_t *const planes[3], const
     }
     if (ow <= 0 || oh <= 0) return HWVIDEO_UNSUPPORTED;
     half_plane(planes[0], strides[0], f->p[0], f->s[0], w, h, ow, oh);
+    if (f->info.layout == HWVIDEO_LAYOUT_NV12) {
+        for (int i = 0; i < 2; i++)
+            half_plane_step(planes[1 + i], strides[1 + i], f->p[1] + i, f->s[1], 2, (w + 1) / 2, (h + 1) / 2, (ow + 1) / 2, (oh + 1) / 2);
+        return HWVIDEO_OK;
+    }
     for (int i = 1; i < 3; i++) half_plane(planes[i], strides[i], f->p[i], f->s[i], (w + 1) / 2, (h + 1) / 2, (ow + 1) / 2, (oh + 1) / 2);
     return HWVIDEO_OK;
 }
@@ -545,5 +609,6 @@ void hwvideo_frame_release(hwvideo_frame *f)
     if (!f) return;
     if (f->hold) vcdec_release(f->hold);
     if (f->cd) coda_release(f->cd, f->cbuf);
+    if (f->vset) v4l2dec_release(f->vset, f->vidx);
     free(f);
 }

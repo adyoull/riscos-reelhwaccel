@@ -46,6 +46,6 @@ echo "== unaligned accesses"
   hevcdec/rpivid_h265.c tools/hevcprobe/hevcprobe.c tools/hevctest/hevctest.c \
   tools/mmaldecode/mmaldecode.c tools/mmalprobe/mmalprobe.c tools/vcdectest/vcdectest.c \
   tools/vcenctest/vcenctest.c tools/vchiqprobe/vchiqprobe.c tools/smemprobe/smemprobe.c \
-  tools/codaprobe/codaprobe.c hwvideo/hwvideo.c hwvideo/coda.c tools/hwvtest/hwvtest.c || rc=1
+  tools/codaprobe/codaprobe.c hwvideo/hwvideo.c hwvideo/coda.c hwvideo/v4l2dec.c tools/hwvtest/hwvtest.c || rc=1
 [ $rc = 0 ] && echo "ci/build.sh: built, all checks passed" || echo "ci/build.sh: CHECKS FAILED"
 exit $rc

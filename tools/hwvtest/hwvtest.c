@@ -5,9 +5,10 @@
  * picture checked against FFmpeg's checksums. The decoder used is the
  * machine's own: the VideoCore on a Pi, the VPU on an ARMX6 (with NXP's
  * firmware named by ReelHWAccel$CODAFirmware, or in
- * Choices:ReelHWAccel.vpu_fw_imx6q, where !VPUFirmware puts it).
+ * Choices:ReelHWAccel.vpu_fw_imx6q, where !VPUFirmware puts it), or
+ * (0.1.7) under RISC OS on Linux, Linux's own decoder (V4L2).
  *
- *   hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]
+ *   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]
  *      -o file   also add the report to file
  *      -m n      stop after n pictures
  *      -b name   that backend only (else this machine's)
@@ -37,7 +38,7 @@
 #include "kernel.h"
 #include "../../hwvideo/hwvideo.h"
 
-#define HWVTEST_VERSION "0.1.6"
+#define HWVTEST_VERSION "0.1.7"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -160,10 +161,10 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-r") && n) { rounds = atoi(n) < 1 ? 1 : atoi(n) > 50 ? 50 : atoi(n); i++; }
         else if (!clip) clip = a;
         else if (!crc) crc = a;
-        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]\n"); return 2; }
+        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]\n"); return 2; }
     }
     if (noread) crc = NULL;
-    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]\n"); return 2; }
+    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]\n"); return 2; }
     if (report) out2 = fopen(report, "a");
     say("\n==== HWVTest %s (hwvideo %s): %s%s%s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "", noread ? ", -n" : "",
         skip == HWVIDEO_SKIP_NONREF ? ", -S n (non-reference pictures skipped)" : skip == HWVIDEO_SKIP_NONKEY ? ", -S k (all but I pictures skipped)" : "");
@@ -182,7 +183,8 @@ int probe_main(int argc, char **argv)
     c.height = want_h ? want_h : 1088;
     c.out_buffers = hold ? 6 : 0;
     c.log = hv_log;
-    if (backend) c.backend = !strcmp(backend, "coda") ? HWVIDEO_BACKEND_CODA : HWVIDEO_BACKEND_VCDEC;
+    if (backend) c.backend = !strcmp(backend, "coda") ? HWVIDEO_BACKEND_CODA : !strcmp(backend, "v4l2") ? HWVIDEO_BACKEND_V4L2 :
+                             HWVIDEO_BACKEND_VCDEC;
     say("Stream: %ld bytes, %d access units%s\n", len, nau, crc ? "" : " (no checksums: not checked)");
     if (hwvideo_probe(&c, &caps) != HWVIDEO_OK) {
         say("No hardware decoder: %s\n\nResult: no decoder here\n", caps.why_not);

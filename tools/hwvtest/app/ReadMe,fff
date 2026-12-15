@@ -8,6 +8,8 @@ time, as h264_reelhw does, and checks every picture against FFmpeg's.
 
   On a Raspberry Pi    the VideoCore (vcdec)
   On an R-Comp ARMX6   the i.MX6's VPU (coda): needs NXP's firmware
+  On RISC OS on Linux  Linux's own decoder (v4l2), whichever the machine
+                       has: a Pi 3 or 4's, a Windows Dev Kit 2023's, ...
   Anything else        "No hardware decoder", and why
 
 Run Test and send back Result: each clip should end "every picture
@@ -39,7 +41,7 @@ other program can use the VPU. Set ReelHWAccel$CODAKeep to 0 to have it
 stopped and given back at every close instead.
 
 Options (hwvtest at the command line):
-  hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]
+  hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]
   -o file   also add the report to file
   -m n      stop after n pictures
   -b name   that decoder only

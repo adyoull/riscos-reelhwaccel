@@ -10,8 +10,9 @@ decodes in software.
 | Backend | Hardware | Codecs | Kind |
 |---|---|---|---|
 | `vcdec` | Pi (VideoCore, VCHIQ/MMAL): Pi 2/3/4, native or ROL | H.264 (and MJPEG) | stream in, pictures out |
-| `coda` (to come) | i.MX6 VPU (CODA960): R-Comp ARMX6 | H.264 (MPEG-2, MPEG-4, VC-1 later) | stream in, pictures out |
+| `coda` | i.MX6 VPU (CODA960): R-Comp ARMX6 | H.264 (MPEG-2, MPEG-4, VC-1 later) | stream in, pictures out |
 | `hevcdec` | Pi 4 HEVC block; rpivid under ROL | HEVC 8/10-bit to 4K | parsed pictures in (stateless) |
+| `v4l2` (0.6) | RISC OS on Linux: Linux's own stateful decoder, whichever the machine has (bcm2835-codec on a Pi 3/4, Qualcomm venus/iris on a Windows Dev Kit 2023, ...) | H.264, HEVC 8-bit (what the device takes) | stream in, pictures out (I420 or NV12) |
 
 Two kinds, and the interface has to have both:
 
