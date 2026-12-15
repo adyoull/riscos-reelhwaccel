@@ -169,9 +169,9 @@ struct coda {
     uint32_t runs, cs_running, cs_between, run_end, starved, all_held;
     uint32_t armop_cci;                     /* the cache maintenance for cached picture buffers, or 0 (uncached) */
     int skip;                               /* (hwvideo 0.5) CODA_SKIP_...: pictures the VPU passes over undecoded */
-    uint32_t skipped, skip_odd;
+    uint32_t skipped, skip_odd;             /* (0.5) pictures skipped; runs with skipping on that said neither (logged once) */
     uint32_t run_fed;                       /* (0.5.1) when stream last came for the run under way */
-    uint32_t run_bits;                      /* (0.5.1) the skip bits the run under way was started with */             /* (0.5) pictures skipped; runs with skipping on that said neither (logged once) */
+    uint32_t run_bits;                      /* (0.5.1) the skip bits the run under way was started with */
     int w, h, w16, h16, vw, vh, left, top;  /* (w, h: the size asked for; w16, h16 the stream's) */
     void (*log)(void *, const char *);
     void *log_handle;
@@ -942,12 +942,15 @@ static int pic_finish(coda *c)
     /* (0.5) -2, nothing decoded: a picture skipped, when skipping is on and the VPU has read past the
        first access unit queued (its pts goes with it); otherwise (as at the end, draining, skipping or
        not: 5 runs at the end of the ARMX6's 1080p clip) nothing consumed, as Linux's coda_finish_decode */
-    if (cur == CUR_IDX_SKIPPED && c->skip && c->mcount && (int32_t)(c->outpos - c->meta[c->mhead].end) >= 0) {
+    /* (0.5.1) by the skip bits the run was started with, not the setting now: a player turns skipping on and
+       off while runs are under way (0.5 judged by the setting now, so a skipped picture's pts could stay
+       and every pts after it be one out, as on the ARMX6 with HWVTest -T) */
+    if (cur == CUR_IDX_SKIPPED && c->run_bits && c->mcount && (int32_t)(c->outpos - c->meta[c->mhead].end) >= 0) {
         c->mhead = (c->mhead + 1) % NMETA; c->mcount--;
         c->skipped++;
-    } else if (cur == CUR_IDX_SKIPPED && !c->skip) {
+    } else if (cur == CUR_IDX_SKIPPED && !c->run_bits) {
         /* (as 0.4.2: below, a run with nothing decoded or shown holds for more stream) */
-    } else if (c->skip && cur < CUR_IDX_SKIPPED && !c->skip_odd++)   /* (-1 and an idle -2 are ordinary) */
+    } else if (c->run_bits && cur < CUR_IDX_SKIPPED && !c->skip_odd++)   /* (-1 and an idle -2 are ordinary) */
         coda_log(c, "coda: with skipping on, a run said decoded frame %d", cur);
     if (cur >= 0 && cur < c->nframes) {        /* the decoded picture takes the first meta's pts */
         if (c->mcount) {
@@ -968,7 +971,7 @@ static int pic_finish(coda *c)
         shown = 1;
     }
     if (disp == -1 && c->eos) c->eof = 1;      /* nothing more to show */
-    else if (cur < 0 && !(cur == CUR_IDX_SKIPPED && c->skip) && !shown && !(disp >= 0 && disp < c->nframes) && !c->eos) c->hold = 1;   /* more stream needed */
+    else if (cur < 0 && !(cur == CUR_IDX_SKIPPED && c->run_bits) && !shown && !(disp >= 0 && disp < c->nframes) && !c->eos) c->hold = 1;   /* more stream needed */
     c->display_prev = disp;
     return shown;
 }
