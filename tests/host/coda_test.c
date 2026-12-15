@@ -50,6 +50,8 @@ static struct {
     const char *choices_fw;                   /* (0.4.1) the file Choices:ReelHWAccel.vpu_fw_imx6q is, or NULL */
     int skipped, skip_bits_seen;              /* (0.5) pictures passed over; DEC_PIC_OPTION's skip bits, or'd */
     int idle_at;                              /* (0.5) this run decodes nothing, reads nothing, and says -2 */
+    int stream_wait, skip_lookahead, waited;  /* (0.5.1) a run short of stream waits for more (as the VPU); a skip needs the next
+                                                 picture whole too; runs that waited */
     int delay, seq_ok, fb_ok, next_pic, shown_pics, pending_disp, nframes_set;
     int frame_pic[32], frame_order[32];       /* the picture each frame holds, and its place in decode order */
     uint32_t fy[32], w16, h16, ysize;
@@ -165,7 +167,12 @@ static int pic_run(void)                      /* -1: hangs */
     }
     /* (it reads ahead in chunks: a slice is only taken with more than 512 bytes past its end, 256-aligned) */
     if (found && !end && (int32_t)(avail - ((e + 255) & ~255u)) <= 512 - 256) found = 0;
-    if (!found && !end) { m.early_runs++; m.hung = 1; return -1; }   /* (it would wait for more) */
+    if (!found && !end) {
+        if (m.stream_wait) { m.waited++; return -2; }               /* (0.5.1) busy until there's more */
+        m.early_runs++; m.hung = 1; return -1;                       /* (it would wait for more) */
+    }
+    if (found && m.stream_wait && m.skip_lookahead && (R(0x194) >> 3 & 3) && !end &&
+        (int32_t)(avail - ((e + 255) & ~255u)) <= 512 + 2048) { m.waited++; return -2; }   /* (skipping reads 2 KB further on) */
     if (m.pending_disp >= 0) write_picture(m.frame_pic[m.pending_disp]);
     m.skip_bits_seen |= (int)(R(0x194) >> 3 & 3);
     if (m.idle_at && m.pic_runs == m.idle_at) {
@@ -217,7 +224,10 @@ static void run_pending(void)
     if (v == 0xf) R(0x1c0) = 0xf0203101;
     else if (v == 1) seq_init();
     else if (v == 2) { m.seq_ends++; m.seq_ok = m.fb_ok = 0; }
-    else if (v == 3) hang = pic_run();
+    else if (v == 3) {
+        hang = pic_run();
+        if (hang == -2) { m.pic_runs--; m.pending = 3; m.countdown = 1; return; }   /* (0.5.1) still waiting for stream: busy */
+    }
     else if (v == 4) set_frame_buf();
     if (!hang) R(0x160) = 0;
 }
@@ -740,6 +750,54 @@ int main(void)
         hwvideo_close(d);
         cleaned("skipping off");
     }
+    /* (hwvideo 0.5.1) Reel on the ARMX6: skipping on, fed a packet at a time, a run that wants more stream than was there
+       when it started (here: a skip reads on to the next picture). Sending tells the running VPU about the new stream (its
+       write pointer), so it goes on, rather than waiting a second and failing; the end of the stream reaches a run too */
+    for (int way = 0; way < 2; way++) {
+        reset_machine(); nonref_every = 3; m.stream_wait = 1; m.skip_lookahead = 1;
+        d = open_coda();
+        if (d) {
+            int kk = 0, err = 0, nwant = 0;
+            hwvideo_skip(d, HWVIDEO_SKIP_NONREF);
+            for (int k = 0; k < 30; k++) if (k % 10 == 0 || k % 3 != 2) nwant++;
+            ngot = wrong = 0;
+            while (kk < 30 && !err) {
+                if (hwvideo_send(d, au, make_au(kk, 10), (int64_t)kk * 1000, kk, kk % 10 == 0) == HWVIDEO_OK) kk++;
+                for (int poll = 0; poll < (way ? 1 : 4) && !err; poll++) { r = take(d, 0); if (r != HWVIDEO_AGAIN && r != HWVIDEO_OK) err = r; }
+            }
+            if (!err) { hwvideo_send_eos(d); for (int i = 0; i < 2000 && (r = take(d, 0)) == HWVIDEO_AGAIN; i++) {} }
+            CHECK(!err && r == HWVIDEO_EOF && ngot == nwant && !wrong && m.waited > 0, "fed slowly, skipping, a run waiting for stream (%s): "
+                  "%d (%s), %d frames (%d wanted), %d wrong, %d waits", way ? "1 poll a packet" : "4 polls a packet", err ? err : r,
+                  hwvideo_error(d), ngot, nwant, wrong, m.waited);
+            hwvideo_close(d);
+            cleaned("a run waiting for stream");
+        }
+    }
+    nonref_every = 0;
+
+    /* (0.5.1) a seek with a run waiting for stream: the run is told none is coming, so the flush doesn't wait a second
+       and fail; decoding goes on from the keyframe after */
+    reset_machine(); nonref_every = 3; m.stream_wait = 1; m.skip_lookahead = 1;
+    d = open_coda();
+    if (d) {
+        int kk = 0, waiting = 0;
+        hwvideo_skip(d, HWVIDEO_SKIP_NONREF);
+        ngot = wrong = 0;
+        while (kk < 12 && !waiting) {
+            hwvideo_send(d, au, make_au(kk, 10), (int64_t)kk * 1000, kk, kk % 10 == 0); kk++;
+            take(d, 0);
+            waiting = m.pending == 3 && m.waited > 0;
+        }
+        r = hwvideo_flush(d);
+        CHECK(waiting && r == HWVIDEO_OK, "flush with a run waiting for stream: %d (waiting %d, %s)", r, waiting, hwvideo_error(d));
+        ngot = 0;
+        r = feed(d, 20, 30, 1, 10);
+        CHECK(r == HWVIDEO_EOF && ngot > 0 && got[0] == 20 && !wrong, "after it: %d, %d frames from %d", r, ngot, ngot ? got[0] : -1);
+        hwvideo_close(d);
+        cleaned("flush with a run waiting");
+    }
+    nonref_every = 0;
+
     /* a run that says -2 having read nothing, mid-stream: not a skip, nothing consumed, skipping on or off */
     for (int way = 0; way < 2; way++) {
         reset_machine(); nonref_every = 3; m.idle_at = 6;
@@ -991,6 +1049,20 @@ int main(void)
             CHECK(r == 0 && strstr(rep, "-S n (non-reference") && strstr(rep, "Skipped: 7 pictures") && strstr(rep, "exactly the same: 18, different: 0") &&
                   strstr(rep, "Result: OK - every picture shown exactly one of FFmpeg's, in order"), "HWVTest -S n (%d):\n%s", r, rep);
             cleaned("HWVTest -S n");
+        }
+        {   /* (HWVTest 0.1.6) -T 3 -F 4: skipping toggled every 3 access units, fed as a player; pts checked */
+            char *avt[] = { "hwvtest", "-o", "/tmp/coda_test_hwv.out", "-T", "3", "-F", "4", "/tmp/coda_test.h264", "/tmp/coda_test.crc", NULL };
+            reset_machine(); m.stream_wait = 1; m.skip_lookahead = 1;
+            remove("/tmp/coda_test_hwv.out");
+            r = probe_main(9, avt);
+            f = fopen("/tmp/coda_test_hwv.out", "r");
+            got = f ? fread(rep, 1, sizeof rep - 1, f) : 0;
+            rep[got] = 0;
+            if (f) fclose(f);
+            CHECK(r == 0 && strstr(rep, "First, every picture decoded") && strstr(rep, "pts: 0 of the pictures shown not their own") &&
+                  strstr(rep, "Result: OK - every picture shown exactly one of FFmpeg's, in order, with its own pts") && m.waited > 0,
+                  "HWVTest -T 3 -F 4 (%d, %d waits):\n%s", r, m.waited, rep);
+            cleaned("HWVTest -T 3 -F 4");
         }
         remove("/tmp/coda_test.h264"); remove("/tmp/coda_test.crc"); remove("/tmp/coda_test_hwv.out");
     }

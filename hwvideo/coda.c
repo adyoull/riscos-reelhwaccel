@@ -169,7 +169,9 @@ struct coda {
     uint32_t runs, cs_running, cs_between, run_end, starved, all_held;
     uint32_t armop_cci;                     /* the cache maintenance for cached picture buffers, or 0 (uncached) */
     int skip;                               /* (hwvideo 0.5) CODA_SKIP_...: pictures the VPU passes over undecoded */
-    uint32_t skipped, skip_odd;             /* (0.5) pictures skipped; runs with skipping on that said neither (logged once) */
+    uint32_t skipped, skip_odd;
+    uint32_t run_fed;                       /* (0.5.1) when stream last came for the run under way */
+    uint32_t run_bits;                      /* (0.5.1) the skip bits the run under way was started with */             /* (0.5) pictures skipped; runs with skipping on that said neither (logged once) */
     int w, h, w16, h16, vw, vh, left, top;  /* (w, h: the size asked for; w16, h16 the stream's) */
     void (*log)(void *, const char *);
     void *log_handle;
@@ -451,6 +453,7 @@ static int command(coda *c, uint32_t param, uint32_t cmd)
 static int run_wait(coda *c)
 {
     if (c->run_out < 0) return HWVIDEO_OK;
+    wr(c->vpu, BIT_BIT_STREAM_PARAM, STREAM_END_FLAG);   /* (0.5.1) a run waiting for stream: none is coming */
     if (wait_not_busy(c)) return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (PIC_RUN, PC &%X)", (unsigned)rd(c->vpu, BIT_CUR_PC));
     return HWVIDEO_OK;
 }
@@ -756,6 +759,10 @@ int coda_send(coda *c, const void *data, size_t len, int64_t pts, int keyframe)
     c->meta[(c->mhead + c->mcount) % NMETA] = (meta_t){ c->in, pts, keyframe };
     c->mcount++;
     c->hold = 0;
+    /* (hwvideo 0.5.1) a run under way told of it, as Linux's coda_buf_queue does: a run that wants more
+       stream than was there when it started (skipping, on the ARMX6, read further on) waits for it, and
+       goes on once it's there (0.5 left it waiting: "stopped answering" after a second, in Reel) */
+    if (c->run_out >= 0) { wr(c->vpu, BIT_WR_PTR, c->bb.phys + (c->in & mask)); c->run_fed = now_cs(); }
     return HWVIDEO_OK;
 }
 
@@ -764,10 +771,20 @@ int coda_send_eos(coda *c)
     if (c->dead) return HWVIDEO_ERROR;
     c->eos = 1;
     c->hold = 0;
+    if (c->run_out >= 0) wr(c->vpu, BIT_BIT_STREAM_PARAM, STREAM_END_FLAG);   /* (0.5.1) a run under way: no more is coming */
     return HWVIDEO_OK;
 }
 
 /* the read pointer back from the VPU (coda_kfifo_sync_from_device) */
+/* (0.5.1) where the VPU has read to, now (for the timeout's message) */
+static uint32_t read_pos(coda *c)
+{
+    uint32_t rdp = rd(c->vpu, BIT_RD_PTR), mask = c->bb.size - 1;
+    uint32_t o = (c->in & ~mask) | (rdp - c->bb.phys);
+    if ((int32_t)(o - c->in) > 0) o -= c->bb.size;
+    return o;
+}
+
 static void sync_from_device(coda *c)
 {
     uint32_t rdp = rd(c->vpu, BIT_RD_PTR), mask = c->bb.size - 1;
@@ -889,7 +906,8 @@ static void pic_start(coda *c, int o)
     wr(c->vpu, 0x190, c->out[o].phys + ysize + ysize / 4);
     wr(c->vpu, 0x1b8, (uint32_t)c->w16);
     wr(c->vpu, 0x180, 1u << 4);                /* ROT_MIR_ENABLE */
-    wr(c->vpu, 0x194, 1u << 10 | skip_bits(c) << DEC_PIC_SKIP_SHIFT);
+    c->run_bits = skip_bits(c);
+    wr(c->vpu, 0x194, 1u << 10 | c->run_bits << DEC_PIC_SKIP_SHIFT);
     wr(c->vpu, 0x198, 0);
     wr(c->vpu, 0x1a0, 0);
     wr(c->vpu, 0x1a4, 0);
@@ -900,7 +918,7 @@ static void pic_start(coda *c, int o)
     cci(c, &c->out[o]);
     c->out_state[o] = 3;                       /* (the rotator's, until the run ends) */
     c->run_out = o;
-    c->run_t0 = now_cs();
+    c->run_t0 = c->run_fed = now_cs();
     if (c->runs++ && c->run_end) c->cs_between += c->run_t0 - c->run_end;
     command_start(c, c->eos ? STREAM_END_FLAG : 0, COMMAND_PIC_RUN);
 }
@@ -979,8 +997,11 @@ int coda_receive(coda *c, coda_picture *p)
         if (c->dead) return HWVIDEO_ERROR;
         if (c->run_out >= 0) {                 /* a run under way: done yet? */
             if (rd(c->vpu, BIT_BUSY)) {
-                if (now_cs() - c->run_t0 > 100)
-                    return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (PIC_RUN, PC &%X)", (unsigned)rd(c->vpu, BIT_CUR_PC));
+                /* (0.5.1) a second with nothing more sent: a run waiting for stream goes on while the program sends */
+                if (now_cs() - c->run_fed > 100)
+                    return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (PIC_RUN, PC &%X; %u bytes of stream not read, %d access units "
+                                "queued%s)", (unsigned)rd(c->vpu, BIT_CUR_PC), (unsigned)(c->in - read_pos(c)), c->mcount,
+                                c->run_bits ? ", skipping" : "");
                 return HWVIDEO_AGAIN;
             }
             c->run_end = now_cs();
@@ -1003,11 +1024,14 @@ int coda_receive(coda *c, coda_picture *p)
 
 /* (hwvideo 0.4.2) the run under way waited for, at most cs centiseconds:
    1 if one was under way (finished now, or still going after cs), 0 if
-   none (more stream or a released buffer is what's needed) */
+   none (more stream or a released buffer is what's needed), or (0.5.1)
+   when the VPU has read everything sent: then the program's next packet is
+   what's needed, and waiting would only hold it back */
 int coda_wait(coda *c, uint32_t cs)
 {
     uint32_t t0 = now_cs();
     if (c->dead || c->run_out < 0) return 0;
+    if (!c->eos && read_pos(c) == c->in) return 0;   /* (0.5.1) it has read everything sent: more stream is what it needs */
     while (rd(c->vpu, BIT_BUSY) && now_cs() - t0 < cs) {}
     return 1;
 }

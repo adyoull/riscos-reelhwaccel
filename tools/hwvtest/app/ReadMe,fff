@@ -39,7 +39,7 @@ other program can use the VPU. Set ReelHWAccel$CODAKeep to 0 to have it
 stopped and given back at every close instead.
 
 Options (hwvtest at the command line):
-  hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] clip.h264 [expected.crc]
+  hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]
   -o file   also add the report to file
   -m n      stop after n pictures
   -b name   that decoder only
@@ -50,6 +50,11 @@ Options (hwvtest at the command line):
   -S n|k    pictures skipped, not decoded (as a player that's behind
             asks): n non-reference ones, k all but I pictures. Each
             picture shown must still be exactly one of FFmpeg's, in order
+  -T n      skipping turned on and off every n access units (as a
+            player does when behind and caught up)
+  -F n      fed as a player: n receives for each access unit sent
+  With -S or -T, a first decode learns each picture's pts, and every
+  picture shown must carry its own.
   The system variable HWVTest$Verbose (set to anything) shows what the
   decoder does.
 

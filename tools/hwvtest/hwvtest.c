@@ -7,7 +7,7 @@
  * firmware named by ReelHWAccel$CODAFirmware, or in
  * Choices:ReelHWAccel.vpu_fw_imx6q, where !VPUFirmware puts it).
  *
- *   hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] clip.h264 [expected.crc]
+ *   hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]
  *      -o file   also add the report to file
  *      -m n      stop after n pictures
  *      -b name   that backend only (else this machine's)
@@ -19,6 +19,12 @@
  *      -S n|k    (0.1.5) skipping (hwvideo_skip): n non-reference pictures,
  *                k all but I pictures; each picture shown must be one of
  *                FFmpeg's, in order, and shown + skipped all of them
+ *      -T n      (0.1.6) skipping turned on and off every n access units
+ *                sent (as Reel does when behind and caught up)
+ *      -F n      (0.1.6) fed as a player: n receives for each access unit
+ *                sent (else one), so little is queued
+ *      (0.1.6) with -S or -T, a first decode with nothing skipped learns
+ *      each picture's pts, and every picture shown must have its own
  *
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
@@ -31,7 +37,7 @@
 #include "kernel.h"
 #include "../../hwvideo/hwvideo.h"
 
-#define HWVTEST_VERSION "0.1.5"
+#define HWVTEST_VERSION "0.1.6"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -137,7 +143,8 @@ int probe_main(int argc, char **argv)
     hwvideo_caps caps;
     hwvideo_frame *held[3];
     int nheld = 0;
-    int nskipped = 0;
+    int nskipped = 0, toggle = 0, feed = 1, ptscheck = 0, ptswrong = 0, tog_on = 0, iter = 0, skipping;
+    int64_t *ref_pts = NULL;
     uint32_t t0, t_open, cs_send = 0, cs_recv = 0, t_all = 0, cs_all;
     out2 = NULL; want = NULL; au_off = NULL;
     for (int i = 1; i < argc; i++) {
@@ -148,13 +155,15 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-H")) hold = 1;
         else if (!strcmp(a, "-n")) noread = 1;
         else if (!strcmp(a, "-S") && n) { skip = n[0] == 'k' ? HWVIDEO_SKIP_NONKEY : HWVIDEO_SKIP_NONREF; i++; }
+        else if (!strcmp(a, "-T") && n) { toggle = atoi(n) < 1 ? 1 : atoi(n); i++; }
+        else if (!strcmp(a, "-F") && n) { feed = atoi(n) < 1 ? 1 : atoi(n); i++; }
         else if (!strcmp(a, "-r") && n) { rounds = atoi(n) < 1 ? 1 : atoi(n) > 50 ? 50 : atoi(n); i++; }
         else if (!clip) clip = a;
         else if (!crc) crc = a;
-        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] clip.h264 [expected.crc]\n"); return 2; }
+        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]\n"); return 2; }
     }
     if (noread) crc = NULL;
-    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] clip.h264 [expected.crc]\n"); return 2; }
+    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]\n"); return 2; }
     if (report) out2 = fopen(report, "a");
     say("\n==== HWVTest %s (hwvideo %s): %s%s%s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "", noread ? ", -n" : "",
         skip == HWVIDEO_SKIP_NONREF ? ", -S n (non-reference pictures skipped)" : skip == HWVIDEO_SKIP_NONKEY ? ", -S k (all but I pictures skipped)" : "");
@@ -180,11 +189,17 @@ int probe_main(int argc, char **argv)
         goto out;
     }
     pic = malloc((size_t)c.width * (size_t)c.height * 2);
-    for (round = 1; round <= rounds; round++) {
-        shown = right = wrong = k = eos = 0;
+    if (toggle || feed > 1) say("Fed: %d receives an access unit%s\n", feed, toggle ? "; skipping turned on and off every" : "");
+    if (toggle) say("  %d access units\n", toggle);
+    ptscheck = crc && (skip || toggle) && (ref_pts = calloc((size_t)nwant + 1, sizeof *ref_pts)) != NULL;
+    for (round = ptscheck ? 0 : 1; round <= rounds; round++) {
+        skipping = round > 0 && (skip || toggle);
+        shown = right = wrong = k = eos = iter = ptswrong = tog_on = 0;
+        nskipped = 0;
         last_j = -1;
+        if (round == 0) say("\n-- First, every picture decoded, for the pts\n");
         cs_send = cs_recv = 0;
-        if (rounds > 1) say("\n-- Round %d of %d\n", round, rounds);
+        if (rounds > 1 && round > 0) say("\n-- Round %d of %d\n", round, rounds);
         t_open = t0 = now_cs();
         if ((r = hwvideo_open(&d, &c)) != HWVIDEO_OK) {
             say("Open: %d, %s\n\nResult: not opened\n", r, hwvideo_open_error());
@@ -193,15 +208,26 @@ int probe_main(int argc, char **argv)
         }
         hwvideo_get_caps(d, &caps);
         say("Decoder: %s, opened in %u cs\n", caps.name, (unsigned)(now_cs() - t0));
-        if (skip && (r = hwvideo_skip(d, skip)) != HWVIDEO_OK) { say("Skipping: %d, this decoder can't\n\nResult: not decoded\n", r); ret = 1; goto out; }
+        if (round > 0 && skip && !toggle) tog_on = 1;
+        if (round > 0 && skip && !toggle && (r = hwvideo_skip(d, skip)) != HWVIDEO_OK) { say("Skipping: %d, this decoder can't\n\nResult: not decoded\n", r); ret = 1; goto out; }
         t_all = last_progress = now_cs();
         for (;;) {
             hwvideo_frame *fr;
-            if (k < nau) {                        /* the next access unit, while there's room */
+            if (k < nau && round > 0 && iter++ % feed) {
+                /* (-F: this turn, only a receive) */
+            } else if (k < nau) {                  /* the next access unit, while there's room */
                 t0 = now_cs();
                 r = hwvideo_send(d, s + au_off[k], au_off[k + 1] - au_off[k], (int64_t)k * 1000, k, 0);
                 cs_send += now_cs() - t0;
-                if (r == HWVIDEO_OK) { k++; last_progress = now_cs(); }
+                if (r == HWVIDEO_OK) {
+                    k++; last_progress = now_cs();
+                    if (round > 0 && toggle && k % toggle == 0) {   /* (-T: on, off, on...) */
+                        tog_on = !tog_on;
+                        if (hwvideo_skip(d, tog_on ? (skip ? skip : HWVIDEO_SKIP_NONREF) : HWVIDEO_SKIP_NONE) != HWVIDEO_OK) {
+                            say("Skipping: this decoder can't\n"); r = HWVIDEO_UNSUPPORTED; break;
+                        }
+                    }
+                }
                 else if (r != HWVIDEO_AGAIN) { say("Send %d: %d, %s\n", k, r, hwvideo_error(d)); break; }
             } else if (!eos) {
                 if ((r = hwvideo_send_eos(d)) != HWVIDEO_OK) { say("End of stream: %d, %s\n", r, hwvideo_error(d)); break; }
@@ -230,10 +256,15 @@ int probe_main(int argc, char **argv)
                 st[0] = in.width; st[1] = st[2] = (in.width + 1) / 2;
                 if (hwvideo_frame_to_i420(fr, pl, st) != HWVIDEO_OK) { say("Picture %d: not converted\n", shown); wrong++; }
                 a = adler(0, pic, ysz + 2 * (size_t)st[1] * (size_t)((in.height + 1) / 2));
-                if (crc && skip) {               /* (skipping: one of FFmpeg's, after the last one matched) */
+                if (crc && round == 0 && shown < nwant && a == want[shown]) { right++; ref_pts[shown] = in.pts; }
+                else if (crc && skipping) {      /* (skipping: one of FFmpeg's, after the last one matched, with its own pts) */
                     int j = -1;
                     for (int q = last_j + 1; q < nwant && j < 0; q++) if (want[q] == a) j = q;
-                    if (j >= 0) { right++; last_j = j; }
+                    if (j >= 0) {
+                        right++; last_j = j;
+                        if (ptscheck && in.pts != ref_pts[j] && ptswrong++ < 5)
+                            say("Picture %d (FFmpeg's %d): pts %lld, should be %lld\n", shown, j, (long long)in.pts, (long long)ref_pts[j]);
+                    }
                     else if (wrong++ < 10) say("Picture %d (%dx%d): checksum &%08X, none of FFmpeg's after its picture %d\n", shown, in.width,
                                                in.height, (unsigned)a, last_j);
                 } else if (crc && shown < nwant && a == want[shown]) right++;
@@ -258,7 +289,7 @@ int probe_main(int argc, char **argv)
         }
         cs_all = now_cs() - t_all;
         while (nheld) hwvideo_frame_release(held[--nheld]);
-        if (skip) {
+        if (skipping) {
             hwvideo_stats st;
             hwvideo_get_stats(d, &st);
             nskipped = (int)st.skipped;
@@ -269,18 +300,19 @@ int probe_main(int argc, char **argv)
             cs_all ? (unsigned)(shown * 1000 / cs_all % 10) : 0u, (unsigned)cs_send, (unsigned)cs_recv);
         if (crc) say("FFmpeg's: %d pictures; exactly the same: %d, different: %d, missing: %d\n", nwant, right, wrong,
                      !maxpics && shown + nskipped < nwant ? nwant - shown - nskipped : 0);
-        ret = r != HWVIDEO_EOF || (crc && (wrong || (!maxpics && shown + nskipped != nwant) || right != shown));
+        if (ptscheck && round > 0) say("pts: %d of the pictures shown not their own\n", ptswrong);
+        ret = r != HWVIDEO_EOF || ptswrong || (crc && (wrong || (!maxpics && shown + nskipped != nwant) || right != shown));
         hwvideo_close(d);
         d = NULL;
         if (ret) { bad = 1; break; }
     }
     ret = bad;
     say("\nResult: %s\n", r != HWVIDEO_EOF ? "the decode went wrong (see above)" : !crc ? "OK - decoded (not checked)" :
-        ret ? "pictures differ from FFmpeg's (see above)" : skip ? "OK - every picture shown exactly one of FFmpeg's, in order" : rounds > 1 ? "OK - every picture exactly as FFmpeg's, every round" :
+        ret ? "pictures differ from FFmpeg's (see above)" : (skip || toggle) ? "OK - every picture shown exactly one of FFmpeg's, in order, with its own pts" : rounds > 1 ? "OK - every picture exactly as FFmpeg's, every round" :
         "OK - every picture exactly as FFmpeg's");
 out:
     hwvideo_close(d);
-    free(pic); free(s); free(want); free(au_off);
+    free(pic); free(s); free(want); free(au_off); free(ref_pts);
     want = NULL; au_off = NULL;
     if (out2) fclose(out2);
     out2 = NULL;

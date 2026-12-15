@@ -1,5 +1,18 @@
 # Changes
 
+## hwvideo 0.5.1: a run waiting for stream goes on when more is sent (2026-12-15; devkit 0.2.40, HWVTest 0.1.6)
+
+- **Found by riscos-ffmpeg** (Reel mwc23, devkit 0.2.39, 720p on the ARMX6 at full speed, skipping turned on and off as it fell behind and caught up): "coda: the VPU stopped answering (PIC_RUN, PC &AFB)" after 11 s, while Reel was still sending packets.
+- **Why (most likely):** hwvideo told the VPU where the stream ended (its write pointer) only when a run started. A run that wanted more than was there then waited for stream it was never told about, then timed out after a second. Linux's coda driver tells the running VPU at every buffer queued (coda_buf_queue), and sets the stream-end flag on a running run.
+- **Now (coda):**
+  - every send while a run is under way moves the VPU's write pointer;
+  - the end of the stream reaches a run under way, and so does a flush or close (no second's wait for a run waiting for stream);
+  - the one-second timeout counts from the later of the run's start and the last stream sent;
+  - the catch-up wait (0.4.2) doesn't wait on a run that has read everything sent;
+  - the timeout's message says how much stream was unread, how many access units were queued, and whether the run was skipping.
+- **Tests (coda_test):** the fake VPU waits for stream when a run is short of it, and (if asked) a skipping run needs 2 KB more. Fed a packet at a time with skipping on, 0.5 failed exactly as in Reel ("stopped answering"); 0.5.1 decodes every picture. Also: a flush with a run waiting for stream; HWVTest `-T 3 -F 4`. 5 new mutants: 4 caught, 1 the fake can't see (its read pointer only moves at a run's end).
+- **HWVTest 0.1.6:** `-T n` turns skipping on and off every n access units; `-F n` feeds as a player (n receives per access unit). With `-S` or `-T`, a first decode with nothing skipped learns each picture's pts, and every picture shown must carry its own: 0.1.5 didn't check pts.
+
 ## hwvideo 0.5: pictures skipped on the ARMX6's VPU (2026-12-15; devkit 0.2.39, HWVTest 0.1.5)
 
 - **`hwvideo_skip(d, mode)`** (`HWVIDEO_FEAT_SKIP_NONREF`, coda): from the next run, the VPU passes over pictures without decoding them:
