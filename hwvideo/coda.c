@@ -804,7 +804,10 @@ static void sync_to_device(coda *c)
 /* coda_job_ready */
 static int job_ready(coda *c)
 {
-    if (c->hold) return 0;
+    /* (0.5.2) held for more stream only while more can come in: with the queue full (64 access units, or
+       half the ring) a send is refused, nothing would clear the hold, and nothing more would be decoded
+       (ReelEGL on the ARMX6: "No picture from coda in 5 s") */
+    if (c->hold && c->mcount < NMETA && c->in - c->outpos < c->bb.size / 2) return 0;
     if (c->eos) return 1;
     if (c->mcount < 2) return 0;
     return (int32_t)(c->in - ((c->meta[c->mhead].end + 255) & ~255u)) > 512;

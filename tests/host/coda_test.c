@@ -798,6 +798,26 @@ int main(void)
     }
     nonref_every = 0;
 
+    /* (0.5.2) ReelEGL on the ARMX6: a run with nothing decoded or shown (here an idle -2, skipping off) holds the decoder
+       for more stream, while the queue is already full (64 access units: sends refused). The hold mustn't outlast a
+       full queue, or nothing more can come in and nothing more is decoded ("No picture from coda in 5 s") */
+    reset_machine(); m.idle_at = 3;
+    d = open_coda();
+    if (d) {
+        int kk = 0, stuck = 0;
+        ngot = wrong = 0;
+        while (kk < 100 && hwvideo_send(d, au, make_au(kk, 10), (int64_t)kk * 1000, kk, kk % 10 == 0) == HWVIDEO_OK) kk++;
+        for (int i = 0; i < 3000 && kk < 100; i++) {
+            if (hwvideo_send(d, au, make_au(kk, 10), (int64_t)kk * 1000, kk, kk % 10 == 0) == HWVIDEO_OK) kk++;
+            take(d, 0);
+        }
+        stuck = kk < 100;
+        if (!stuck) { hwvideo_send_eos(d); for (int i = 0; i < 3000 && (r = take(d, 0)) == HWVIDEO_AGAIN; i++) {} }
+        CHECK(!stuck && r == HWVIDEO_EOF && seq_is(0, 100) && !wrong, "a hold with the queue full: %d sent, %d frames, %d wrong", kk, ngot, wrong);
+        hwvideo_close(d);
+        cleaned("a hold with the queue full");
+    }
+
     /* a run that says -2 having read nothing, mid-stream: not a skip, nothing consumed, skipping on or off */
     for (int way = 0; way < 2; way++) {
         reset_machine(); nonref_every = 3; m.idle_at = 6;

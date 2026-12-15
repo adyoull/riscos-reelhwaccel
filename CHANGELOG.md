@@ -1,5 +1,14 @@
 # Changes
 
+## hwvideo 0.5.2: a hold for more stream can't outlast a full queue (2026-12-15; devkit 0.2.41)
+
+- **Found in ReelEGL on the ARMX6** (owner: Reel used the VPU but ReelEGL said the hardware failed and went to the ARM). ReelEGL's log (its build had hwvideo 0.5, network playback) said "No picture from coda in 5 s", 5 s after it stopped skipping ("caught up"). The close line counted 1,929,540 calls with no run "for want of stream", while 1 MB of stream was buffered.
+- **Why:** a run that decodes nothing holds the decoder until more stream is sent (as Linux's `hold`). But when coda's queue was already full (64 access units, or the ring), every send was refused, so nothing cleared the hold and nothing more was decoded. Linux never meets this: its hold is lifted by buffers waiting outside the bitstream ring.
+  - In ReelEGL the run that decoded nothing was most likely 0.5's mistake fixed in 0.5.1 (a skipped picture judged by the setting when the run finished, just as skipping was turned off). But any run with nothing decoded while the queue is full would do the same.
+- **Now:** the hold applies only while more stream can come in (fewer than 64 access units queued and the ring less than half full).
+- **Tests:** coda_test, a run with nothing decoded or shown while the queue is full: 0.5.1 stuck after 66 sent, 0 pictures; 0.5.2 decodes all 100, right. 3 mutants caught.
+- **On the ARMX6 (HWVTest 0.1.6 built with 0.5.2):** 1080p with skipping toggled every 3, 10 and 1 access units, 360p toggled, and plain 1080p: every picture exact, in order, with its own pts.
+
 ## hwvideo 0.5.1: a run waiting for stream goes on when more is sent (2026-12-15; devkit 0.2.40, HWVTest 0.1.6)
 
 - **Found by riscos-ffmpeg** (Reel mwc23, devkit 0.2.39, 720p on the ARMX6 at full speed, skipping turned on and off as it fell behind and caught up): "coda: the VPU stopped answering (PIC_RUN, PC &AFB)" after 11 s, while Reel was still sending packets.
