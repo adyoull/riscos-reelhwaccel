@@ -5,7 +5,8 @@
 | three at a time, and once unread (-n: the decoding alone timed). Then
 | three decoders in turn (-r 3), the firmware kept running between them,
 | and again with ReelHWAccel$CODAKeep 0 (loaded each time), to compare
-| the time to the first picture.
+| the time to the first picture. Then 1080p with non-reference pictures
+| skipped (-S n), and with all but I pictures skipped (-S k).
 | Reports to Result.
 | (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
 RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
@@ -24,3 +25,5 @@ Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -r 3 -m 30 <HWVTest$Dir>.clips
 Set ReelHWAccel$CODAKeep 0
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -r 3 -m 30 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
 Unset ReelHWAccel$CODAKeep
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -S n <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -S k <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc

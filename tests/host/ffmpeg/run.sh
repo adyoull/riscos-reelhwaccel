@@ -95,10 +95,16 @@ for way in "" "-ss 0.24" "-zero_copy 0"; do
   exp=$want
   [ "$way" = "-ss 0.24" ] && exp=$(echo "$want" | cut -d' ' -f7-)
   [ "$got" = "$exp" ] || { echo "FAIL: ffmpeg -c:v h264_reelhw $way: $got"; bad=1; }
-  grep -q "H.264 on vcdec (hwvideo 0.4.2)" "$O/reelhw.err" || { echo "FAIL: h264_reelhw $way didn't say vcdec"; bad=1; }
+  grep -q "H.264 on vcdec (hwvideo 0.5)" "$O/reelhw.err" || { echo "FAIL: h264_reelhw $way didn't say vcdec"; bad=1; }
   grep -q "fake_vc: 0 failures" "$O/reelhw.err" && ! grep -q FAIL "$O/reelhw.err" ||
     { echo "FAIL: the fake after h264_reelhw $way:"; cat "$O/reelhw.err"; bad=1; }
 done
+# (hwvideo 0.5) skip_frame: vcdec can't skip, so every picture still comes, and the log says so
+FAKE_VC_REPORT=1 "$TOP/tests/qemu/aligntrap.sh" "$B/ffmpeg" -nostdin -loglevel verbose -skip_frame noref -c:v h264_reelhw \
+  -i /tmp/mmaldecode_test.mp4 -f framecrc - > "$O/reelhw_skip.crc" 2> "$O/reelhw_skip.err" || { echo "FAIL: h264_reelhw -skip_frame nonref"; bad=1; }
+got=$(awk -F', ' '!/^#/{print $6}' "$O/reelhw_skip.crc" | tr '\n' ' ')
+[ "$got" = "$want" ] || { echo "FAIL: h264_reelhw -skip_frame nonref on vcdec: $got"; bad=1; }
+grep -q "skip_frame: vcdec decodes every picture" "$O/reelhw_skip.err" || { echo "FAIL: h264_reelhw -skip_frame didn't say vcdec decodes every picture"; bad=1; }
 if env 'ReelHWAccel$Backend=coda' "$TOP/tests/qemu/aligntrap.sh" "$B/ffmpeg" -nostdin -loglevel verbose -c:v h264_reelhw \
      -i /tmp/mmaldecode_test.mp4 -f framecrc - > /dev/null 2> "$O/reelhw_coda.err"; then
   echo "FAIL: h264_reelhw decoded with ReelHWAccel\$Backend=coda"; bad=1

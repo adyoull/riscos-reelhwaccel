@@ -33,6 +33,12 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
 int coda_send(coda *c, const void *data, size_t len, int64_t pts, int keyframe);
 int coda_send_eos(coda *c);
 int coda_receive(coda *c, coda_picture *p);
+/* (0.5) pictures the VPU passes over undecoded: CODA_SKIP_NONE, _NONREF (non-reference), _NONKEY (all but I) */
+#define CODA_SKIP_NONE   0
+#define CODA_SKIP_NONREF 1
+#define CODA_SKIP_NONKEY 2
+void coda_skip(coda *c, int mode);
+uint32_t coda_skipped(const coda *c);
 int coda_wait(coda *c, uint32_t cs);       /* (0.4.2) the run under way waited for: 1 if there was one */
 void coda_release(coda *c, int buf);    /* (after coda_close too: the last release frees it) */
 int coda_flush(coda *c);

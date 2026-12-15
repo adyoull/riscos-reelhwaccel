@@ -1,5 +1,22 @@
 # Changes
 
+## hwvideo 0.5: pictures skipped on the ARMX6's VPU (2026-12-15; devkit 0.2.39, HWVTest 0.1.5)
+
+- **`hwvideo_skip(d, mode)`** (`HWVIDEO_FEAT_SKIP_NONREF`, coda): from the next run, the VPU passes over pictures without decoding them:
+  - `HWVIDEO_SKIP_NONREF`: non-reference pictures (nothing refers to them, so every picture shown stays right);
+  - `HWVIDEO_SKIP_NONKEY`: all but I pictures;
+  - counted in `hwvideo_stats.skipped` and in a close line "coda: N pictures skipped (not decoded)".
+- **How:** CMD_DEC_PIC_OPTION's skip-frame bits 3-4 (Linux's `CODA_SKIP_FRAME_MODE`), with NXP's imx-lib values: 2 non-reference, 1 all but I. A skipped picture says decoded frame -2; its access unit and pts are taken off the queue only when skipping is on and the VPU has read past it. The VPU also says -2 for its last runs at the end of a stream (draining), skipping or not, and those consume nothing, as Linux treats them. `ReelHWAccel$CODASkipBits` overrides the non-reference value.
+- **On the ARMX6 (HWVTest 0.1.5):** every picture shown exactly FFmpeg's, in order.
+  - 1080p `-S n`: 91 shown, 59 skipped (the clip's 59 non-reference pictures). The VPU ran 502 cs for the clip, against 845 cs decoding everything.
+  - 1080p `-S k`: 3 shown, 147 skipped; the VPU ran 41 cs.
+  - 360p `-S n`: 39 shown, 21 skipped.
+  - Decoding everything is unchanged: 150/150.
+- **h264_reelhw (patch 0004):** honours `skip_frame`: NONREF and BIDIR skip non-reference pictures; NONINTRA and above skip all but I pictures. vcdec can't skip, decodes every picture as before, and says so at verbose level.
+- **Also checked on the ARMX6:** hwvideo 0.4.1's firmware name through a path variable (`HWVT:vpu_fw_imx6q`), and the `Choices:` fallback with !VPUFirmware's install: 60/60 both ways.
+- **Tests:** the fake VPU skips by the mode bits (nal_ref_idc 0, or not IDR), says -2 for runs at the end and, if asked, for an idle run mid-stream. coda_test covers: non-reference and all-but-I skipping with pts checked; queued then polled; off; an idle -2 run with skipping on and off; HWVTest `-S n`. The FFmpeg test runs `-skip_frame noref` on vcdec. 9 mutants caught, 1 equivalent.
+- **HWVTest 0.1.5:** `-S n|k`. Each picture shown must be one of FFmpeg's, in order, and shown + skipped must be all of them. Test runs 1080p both ways.
+
 ## hwvideo 0.4.2: late pictures caught up within a receive again (2026-12-15; devkit 0.2.38)
 
 - **Found by riscos-ffmpeg in Reel on the ARMX6** (devkit 0.2.37): once `drop_before` was set, no picture came out again for the whole file, although the VPU decoded every one.

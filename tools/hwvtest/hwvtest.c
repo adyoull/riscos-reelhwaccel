@@ -7,7 +7,7 @@
  * firmware named by ReelHWAccel$CODAFirmware, or in
  * Choices:ReelHWAccel.vpu_fw_imx6q, where !VPUFirmware puts it).
  *
- *   hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] clip.h264 [expected.crc]
+ *   hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] clip.h264 [expected.crc]
  *      -o file   also add the report to file
  *      -m n      stop after n pictures
  *      -b name   that backend only (else this machine's)
@@ -16,6 +16,9 @@
  *      -r n      (0.1.3) n rounds, each a new decoder (hwvideo 0.4's coda
  *                keeps the firmware running between them): the time to
  *                open and to the first picture, each round
+ *      -S n|k    (0.1.5) skipping (hwvideo_skip): n non-reference pictures,
+ *                k all but I pictures; each picture shown must be one of
+ *                FFmpeg's, in order, and shown + skipped all of them
  *
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
@@ -28,7 +31,7 @@
 #include "kernel.h"
 #include "../../hwvideo/hwvideo.h"
 
-#define HWVTEST_VERSION "0.1.4"
+#define HWVTEST_VERSION "0.1.5"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -58,7 +61,7 @@ static void hv_log(void *h, const char *t)
 {
     (void)h;
     if (getenv("HWVTest$Verbose") || strstr(t, " runs; the VPU running") || strstr(t, "opened in") ||
-        strstr(t, "frames ready in")) say("  (%s)\n", t);   /* (0.1.2: where the time went, always) */
+        strstr(t, "frames ready in") || strstr(t, "skipped") || strstr(t, "skipping on")) say("  (%s)\n", t);   /* (0.1.2: where the time went, always) */
 }
 
 static uint32_t adler(uint32_t a, const uint8_t *p, size_t n)
@@ -124,7 +127,7 @@ static int read_crc(const char *name)
 int probe_main(int argc, char **argv)
 {
     const char *report = NULL, *clip = NULL, *crc = NULL, *backend = NULL;
-    int rounds = 1, round, bad = 0, maxpics = 0, hold = 0, noread = 0, ret = 1, shown = 0, right = 0, wrong = 0, k = 0, eos = 0, r = 0;
+    int skip = HWVIDEO_SKIP_NONE, last_j = -1, rounds = 1, round, bad = 0, maxpics = 0, hold = 0, noread = 0, ret = 1, shown = 0, right = 0, wrong = 0, k = 0, eos = 0, r = 0;
     uint32_t last_progress;
     uint8_t *s = NULL, *pic = NULL;
     long len = 0;
@@ -134,6 +137,7 @@ int probe_main(int argc, char **argv)
     hwvideo_caps caps;
     hwvideo_frame *held[3];
     int nheld = 0;
+    int nskipped = 0;
     uint32_t t0, t_open, cs_send = 0, cs_recv = 0, t_all = 0, cs_all;
     out2 = NULL; want = NULL; au_off = NULL;
     for (int i = 1; i < argc; i++) {
@@ -143,15 +147,17 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-b") && n) { backend = n; i++; }
         else if (!strcmp(a, "-H")) hold = 1;
         else if (!strcmp(a, "-n")) noread = 1;
+        else if (!strcmp(a, "-S") && n) { skip = n[0] == 'k' ? HWVIDEO_SKIP_NONKEY : HWVIDEO_SKIP_NONREF; i++; }
         else if (!strcmp(a, "-r") && n) { rounds = atoi(n) < 1 ? 1 : atoi(n) > 50 ? 50 : atoi(n); i++; }
         else if (!clip) clip = a;
         else if (!crc) crc = a;
-        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] clip.h264 [expected.crc]\n"); return 2; }
+        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] clip.h264 [expected.crc]\n"); return 2; }
     }
     if (noread) crc = NULL;
-    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] clip.h264 [expected.crc]\n"); return 2; }
+    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] [-S n|k] clip.h264 [expected.crc]\n"); return 2; }
     if (report) out2 = fopen(report, "a");
-    say("\n==== HWVTest %s (hwvideo %s): %s%s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "", noread ? ", -n" : "");
+    say("\n==== HWVTest %s (hwvideo %s): %s%s%s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "", noread ? ", -n" : "",
+        skip == HWVIDEO_SKIP_NONREF ? ", -S n (non-reference pictures skipped)" : skip == HWVIDEO_SKIP_NONKEY ? ", -S k (all but I pictures skipped)" : "");
     if (!(f = fopen(clip, "rb")) || fseek(f, 0, SEEK_END) || (len = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) ||
         !(s = malloc((size_t)len)) || fread(s, 1, (size_t)len, f) != (size_t)len) {
         say("Can't read %s (%s)\n\nResult: not decoded\n", clip, f ? "short" : strerror(errno));
@@ -176,6 +182,7 @@ int probe_main(int argc, char **argv)
     pic = malloc((size_t)c.width * (size_t)c.height * 2);
     for (round = 1; round <= rounds; round++) {
         shown = right = wrong = k = eos = 0;
+        last_j = -1;
         cs_send = cs_recv = 0;
         if (rounds > 1) say("\n-- Round %d of %d\n", round, rounds);
         t_open = t0 = now_cs();
@@ -186,6 +193,7 @@ int probe_main(int argc, char **argv)
         }
         hwvideo_get_caps(d, &caps);
         say("Decoder: %s, opened in %u cs\n", caps.name, (unsigned)(now_cs() - t0));
+        if (skip && (r = hwvideo_skip(d, skip)) != HWVIDEO_OK) { say("Skipping: %d, this decoder can't\n\nResult: not decoded\n", r); ret = 1; goto out; }
         t_all = last_progress = now_cs();
         for (;;) {
             hwvideo_frame *fr;
@@ -222,7 +230,13 @@ int probe_main(int argc, char **argv)
                 st[0] = in.width; st[1] = st[2] = (in.width + 1) / 2;
                 if (hwvideo_frame_to_i420(fr, pl, st) != HWVIDEO_OK) { say("Picture %d: not converted\n", shown); wrong++; }
                 a = adler(0, pic, ysz + 2 * (size_t)st[1] * (size_t)((in.height + 1) / 2));
-                if (crc && shown < nwant && a == want[shown]) right++;
+                if (crc && skip) {               /* (skipping: one of FFmpeg's, after the last one matched) */
+                    int j = -1;
+                    for (int q = last_j + 1; q < nwant && j < 0; q++) if (want[q] == a) j = q;
+                    if (j >= 0) { right++; last_j = j; }
+                    else if (wrong++ < 10) say("Picture %d (%dx%d): checksum &%08X, none of FFmpeg's after its picture %d\n", shown, in.width,
+                                               in.height, (unsigned)a, last_j);
+                } else if (crc && shown < nwant && a == want[shown]) right++;
                 else if (crc) {
                     int j = -1;
                     for (int q = 0; q < nwant && j < 0; q++) if (want[q] == a) j = q;
@@ -244,19 +258,25 @@ int probe_main(int argc, char **argv)
         }
         cs_all = now_cs() - t_all;
         while (nheld) hwvideo_frame_release(held[--nheld]);
+        if (skip) {
+            hwvideo_stats st;
+            hwvideo_get_stats(d, &st);
+            nskipped = (int)st.skipped;
+            say("Skipped: %d pictures (not decoded)\n", nskipped);
+        }
         say("Decoded: %d pictures in %u cs overall, %s (%u.%u pictures a second); %u cs in send, "
             "%u cs in receive\n", shown, (unsigned)cs_all, noread ? "not read" : "each converted to I420 and checked", cs_all ? (unsigned)(shown * 100 / cs_all) : 0u,
             cs_all ? (unsigned)(shown * 1000 / cs_all % 10) : 0u, (unsigned)cs_send, (unsigned)cs_recv);
         if (crc) say("FFmpeg's: %d pictures; exactly the same: %d, different: %d, missing: %d\n", nwant, right, wrong,
-                     !maxpics && shown < nwant ? nwant - shown : 0);
-        ret = r != HWVIDEO_EOF || (crc && (wrong || (!maxpics && shown != nwant) || right != shown));
+                     !maxpics && shown + nskipped < nwant ? nwant - shown - nskipped : 0);
+        ret = r != HWVIDEO_EOF || (crc && (wrong || (!maxpics && shown + nskipped != nwant) || right != shown));
         hwvideo_close(d);
         d = NULL;
         if (ret) { bad = 1; break; }
     }
     ret = bad;
     say("\nResult: %s\n", r != HWVIDEO_EOF ? "the decode went wrong (see above)" : !crc ? "OK - decoded (not checked)" :
-        ret ? "pictures differ from FFmpeg's (see above)" : rounds > 1 ? "OK - every picture exactly as FFmpeg's, every round" :
+        ret ? "pictures differ from FFmpeg's (see above)" : skip ? "OK - every picture shown exactly one of FFmpeg's, in order" : rounds > 1 ? "OK - every picture exactly as FFmpeg's, every round" :
         "OK - every picture exactly as FFmpeg's");
 out:
     hwvideo_close(d);

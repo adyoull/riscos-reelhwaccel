@@ -130,6 +130,16 @@ void hwv_coda_call(uint32_t fn, uint32_t r0, uint32_t r1);
 #define GDI_WPROT_RGN_EN   0x10ac
 #define GDI_BUS_CTRL       0x10f0
 #define GDI_BUS_STATUS     0x10f4
+/* (hwvideo 0.5) CMD_DEC_PIC_OPTION's skip-frame mode, bits 3-4 (Linux's
+   coda_regs.h: CODA_SKIP_FRAME_MODE (0x3 << 3)); its values as NXP's
+   imx-lib's DecParam.skipframeMode: 1 every picture but I (IDR), 2
+   non-reference pictures. A skipped picture says decoded frame -2.
+   ReelHWAccel$CODASkipBits overrides the value used for non-reference
+   skipping, for trying on the ARMX6 */
+#define DEC_PIC_SKIP_SHIFT 3
+#define SKIP_MODE_NONKEY   1u
+#define SKIP_MODE_NONREF   2u
+#define CUR_IDX_SKIPPED    (-2)
 
 typedef struct { void *p; uint32_t phys, size, cap, area, pages; int cached; } buf_t;   /* (size: as asked; cap: the pages') */
 typedef struct { uint32_t end; int64_t pts; int key; } meta_t;
@@ -158,6 +168,8 @@ struct coda {
     /* (hwvideo 0.3.1) where the time goes, logged at close */
     uint32_t runs, cs_running, cs_between, run_end, starved, all_held;
     uint32_t armop_cci;                     /* the cache maintenance for cached picture buffers, or 0 (uncached) */
+    int skip;                               /* (hwvideo 0.5) CODA_SKIP_...: pictures the VPU passes over undecoded */
+    uint32_t skipped, skip_odd;             /* (0.5) pictures skipped; runs with skipping on that said neither (logged once) */
     int w, h, w16, h16, vw, vh, left, top;  /* (w, h: the size asked for; w16, h16 the stream's) */
     void (*log)(void *, const char *);
     void *log_handle;
@@ -853,6 +865,16 @@ static int start_decoding(coda *c)
     return HWVIDEO_OK;
 }
 
+/* (hwvideo 0.5) the skip-frame mode for the next run */
+static uint32_t skip_bits(const coda *c)
+{
+    const char *v;
+    if (c->skip == CODA_SKIP_NONKEY) return SKIP_MODE_NONKEY;
+    if (c->skip != CODA_SKIP_NONREF) return 0;
+    if ((v = getenv("ReelHWAccel$CODASkipBits")) != NULL && *v >= '0' && *v <= '3') return (uint32_t)(*v - '0');
+    return SKIP_MODE_NONREF;
+}
+
 /* (hwvideo 0.3) a PIC_RUN into output buffer o started; not waited for */
 static void pic_start(coda *c, int o)
 {
@@ -867,7 +889,7 @@ static void pic_start(coda *c, int o)
     wr(c->vpu, 0x190, c->out[o].phys + ysize + ysize / 4);
     wr(c->vpu, 0x1b8, (uint32_t)c->w16);
     wr(c->vpu, 0x180, 1u << 4);                /* ROT_MIR_ENABLE */
-    wr(c->vpu, 0x194, 1u << 10);
+    wr(c->vpu, 0x194, 1u << 10 | skip_bits(c) << DEC_PIC_SKIP_SHIFT);
     wr(c->vpu, 0x198, 0);
     wr(c->vpu, 0x1a0, 0);
     wr(c->vpu, 0x1a4, 0);
@@ -899,6 +921,16 @@ static int pic_finish(coda *c)
     cur = (int)rd(c->vpu, 0x1dc);
     disp = (int)rd(c->vpu, 0x1c4);
     if (!(ok & 1)) coda_log(c, "coda: a picture failed (success &%X)", (unsigned)ok);
+    /* (0.5) -2, nothing decoded: a picture skipped, when skipping is on and the VPU has read past the
+       first access unit queued (its pts goes with it); otherwise (as at the end, draining, skipping or
+       not: 5 runs at the end of the ARMX6's 1080p clip) nothing consumed, as Linux's coda_finish_decode */
+    if (cur == CUR_IDX_SKIPPED && c->skip && c->mcount && (int32_t)(c->outpos - c->meta[c->mhead].end) >= 0) {
+        c->mhead = (c->mhead + 1) % NMETA; c->mcount--;
+        c->skipped++;
+    } else if (cur == CUR_IDX_SKIPPED && !c->skip) {
+        /* (as 0.4.2: below, a run with nothing decoded or shown holds for more stream) */
+    } else if (c->skip && cur < CUR_IDX_SKIPPED && !c->skip_odd++)   /* (-1 and an idle -2 are ordinary) */
+        coda_log(c, "coda: with skipping on, a run said decoded frame %d", cur);
     if (cur >= 0 && cur < c->nframes) {        /* the decoded picture takes the first meta's pts */
         if (c->mcount) {
             c->frame_pts[cur] = c->meta[c->mhead].pts;
@@ -918,7 +950,7 @@ static int pic_finish(coda *c)
         shown = 1;
     }
     if (disp == -1 && c->eos) c->eof = 1;      /* nothing more to show */
-    else if (cur < 0 && !shown && !(disp >= 0 && disp < c->nframes) && !c->eos) c->hold = 1;   /* more stream needed */
+    else if (cur < 0 && !(cur == CUR_IDX_SKIPPED && c->skip) && !shown && !(disp >= 0 && disp < c->nframes) && !c->eos) c->hold = 1;   /* more stream needed */
     c->display_prev = disp;
     return shown;
 }
@@ -980,6 +1012,9 @@ int coda_wait(coda *c, uint32_t cs)
     return 1;
 }
 
+void coda_skip(coda *c, int mode) { c->skip = mode; }
+uint32_t coda_skipped(const coda *c) { return c->skipped; }
+
 void coda_release(coda *c, int buf)
 {
     if (!c || buf < 0 || buf >= MAX_OUT || c->out_state[buf] != 2) return;
@@ -1014,6 +1049,7 @@ void coda_close(coda *c)
         coda_log(c, "coda: %u runs; the VPU running %u cs, idle between runs %u cs; no run for want of stream %u times, "
                  "with every picture buffer held %u times", (unsigned)c->runs, (unsigned)c->cs_running, (unsigned)c->cs_between,
                  (unsigned)c->starved, (unsigned)c->all_held);
+    if (c->skipped) coda_log(c, "coda: %u pictures skipped (not decoded)", (unsigned)c->skipped);
     if (!c->dead && run_wait(c) == HWVIDEO_OK && c->run_out >= 0) { command_done(c); c->run_out = -1; }
     if (c->seq && !c->dead) command(c, 0, COMMAND_SEQ_END);
     if (!c->dead && keeping()) keep_hw(c);     /* (hwvideo 0.4) left running for the next */

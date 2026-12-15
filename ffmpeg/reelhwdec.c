@@ -62,6 +62,7 @@ typedef struct ReelHWContext {
     int draining, eos_sent;
     int failed;                             /* the AVERROR every call returns from now on */
     int64_t drop_set;                       /* the drop_before given to hwvideo */
+    int skip_set;                           /* the skip mode given to hwvideo (from skip_frame), or -1 */
     char *backend;                          /* option: "" any, "vcdec", "coda" */
     int zero_copy;                          /* option */
     int out_buffers;                        /* option */
@@ -161,6 +162,7 @@ static av_cold int reelhw_init(AVCodecContext *avctx)
     }
     hwvideo_get_caps(s->d, &s->caps);
     s->drop_set = AV_NOPTS_VALUE;
+    s->skip_set = -1;
     avctx->pix_fmt = AV_PIX_FMT_YUV420P;
     av_log(avctx, AV_LOG_VERBOSE, "H.264 on %s (hwvideo %s), %dx%d, %d buffers%s\n", s->caps.name, HWVIDEO_VERSION, w, h,
            c.out_buffers, s->zero_copy ? ", zero-copy" : "");
@@ -288,6 +290,17 @@ static int reelhw_receive_frame(AVCodecContext *avctx, AVFrame *frame)
     if (s->drop_before != s->drop_set) {    /* (the option may be changed between calls) */
         s->drop_set = s->drop_before;
         hwvideo_drop_before(s->d, s->drop_before == AV_NOPTS_VALUE ? HWVIDEO_NOPTS : s->drop_before);
+    }
+    {   /* skip_frame, as it is now (a player that's behind sets AVDISCARD_NONREF): non-reference pictures
+           (NONREF, BIDIR), or all but I pictures (NONINTRA and above), passed over undecoded where the
+           decoder can (coda); elsewhere decoded as before */
+        int mode = avctx->skip_frame >= AVDISCARD_NONINTRA ? HWVIDEO_SKIP_NONKEY :
+                   avctx->skip_frame >= AVDISCARD_NONREF ? HWVIDEO_SKIP_NONREF : HWVIDEO_SKIP_NONE;
+        if (mode != s->skip_set) {
+            if (hwvideo_skip(s->d, mode) == HWVIDEO_UNSUPPORTED)
+                av_log(avctx, AV_LOG_VERBOSE, "skip_frame: %s decodes every picture\n", s->caps.name);
+            s->skip_set = mode;
+        }
     }
     for (;;) {
         hwvideo_frame *f;

@@ -48,6 +48,8 @@ static struct {
     int no_armop, ccis, early_reads, overlaps;
     int pi, rol, ixs_looked;                  /* (0.4.1) VCHIQ / NativeSupport present; the i.MX6's registers looked at */
     const char *choices_fw;                   /* (0.4.1) the file Choices:ReelHWAccel.vpu_fw_imx6q is, or NULL */
+    int skipped, skip_bits_seen;              /* (0.5) pictures passed over; DEC_PIC_OPTION's skip bits, or'd */
+    int idle_at;                              /* (0.5) this run decodes nothing, reads nothing, and says -2 */
     int delay, seq_ok, fb_ok, next_pic, shown_pics, pending_disp, nframes_set;
     int frame_pic[32], frame_order[32];       /* the picture each frame holds, and its place in decode order */
     uint32_t fy[32], w16, h16, ysize;
@@ -165,6 +167,28 @@ static int pic_run(void)                      /* -1: hangs */
     if (found && !end && (int32_t)(avail - ((e + 255) & ~255u)) <= 512 - 256) found = 0;
     if (!found && !end) { m.early_runs++; m.hung = 1; return -1; }   /* (it would wait for more) */
     if (m.pending_disp >= 0) write_picture(m.frame_pic[m.pending_disp]);
+    m.skip_bits_seen |= (int)(R(0x194) >> 3 & 3);
+    if (m.idle_at && m.pic_runs == m.idle_at) {
+        R(0x150) = dis; R(0x1dc) = (uint32_t)-2; R(0x1c4) = (uint32_t)-3; R(0x1d8) = 1; m.pending_disp = -3;
+        return 0;
+    }
+    if (found) {   /* (0.5) skip-frame mode, bits 3-4: 2 non-reference pictures (nal_ref_idc 0), 1 all but IDR; -2 said */
+        uint32_t mode = R(0x194) >> 3 & 3, hdr = ring_at(R(0x120) - ring_base + s + 3);
+        if ((mode == 2 && !(hdr & 0x60)) || (mode == 1 && (hdr & 31) != 5)) {
+            R(0x120) = ring_base + (R(0x120) - ring_base + e) % ring_size;
+            m.skipped++;
+            R(0x150) = dis;
+            R(0x1dc) = (uint32_t)-2;
+            R(0x1d8) = 1;
+            if (m.shown_pics < m.next_pic && m.next_pic - m.shown_pics > m.delay) {
+                for (int i = 0; i < m.fb_ok; i++) if ((dis >> i & 1) && m.frame_order[i] == m.shown_pics) { show = i; break; }
+                m.shown_pics++;
+            } else show = -3;
+            R(0x1c4) = (uint32_t)show;
+            m.pending_disp = show;
+            return 0;
+        }
+    }
     if (found) {
         for (int i = 0; i < m.fb_ok && frame < 0; i++) if (!(dis >> i & 1)) frame = i;
         if (frame < 0) { m.no_free++; R(0x1dc) = (uint32_t)-1; R(0x1c4) = (uint32_t)-3; R(0x1d8) = 1; m.pending_disp = -3; return 0; }
@@ -174,7 +198,7 @@ static int pic_run(void)                      /* -1: hangs */
         R(0x120) = ring_base + (R(0x120) - ring_base + e) % ring_size;
     }
     R(0x150) = dis;
-    R(0x1dc) = (uint32_t)frame;
+    R(0x1dc) = (uint32_t)(found ? frame : -2);   /* (nothing left to decode, at the end: -2, as the ARMX6 says) */
     R(0x1d8) = 1;
     if (m.shown_pics < m.next_pic && (end && !found ? 1 : m.next_pic - m.shown_pics > m.delay)) {
         for (int i = 0; i < m.fb_ok; i++) if ((dis >> i & 1) && m.frame_order[i] == m.shown_pics) { show = i; break; }
@@ -355,13 +379,14 @@ static void reset_machine(void)
 
 /* ---- streams: access units as Annex B; the first of each GOP with an SPS and PPS ---- */
 static uint8_t au[2048];
+static int nonref_every;   /* (0.5) every n'th picture (not a GOP's first) non-reference (nal_ref_idc 0), or 0 */
 static size_t make_au(int k, int gop)
 {
     static const uint8_t ps[] = { 0, 0, 0, 1, 0x67, 0x64, 0, 0x28, 0xac, 0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80 };
     size_t n = 0, fill = 60 + (size_t)(k * 37) % 400;
     if (k % gop == 0) { memcpy(au, ps, sizeof ps); n = sizeof ps; }
     au[n++] = 0; au[n++] = 0; au[n++] = 0; au[n++] = 1;
-    au[n++] = k % gop == 0 ? 0x65 : 0x41;
+    au[n++] = k % gop == 0 ? 0x65 : nonref_every && k % nonref_every == nonref_every - 1 ? 0x01 : 0x41;
     au[n++] = (uint8_t)(0x80 | (k % 100 + 1));   /* (first_mb_in_slice 0, as a real slice; and the picture's number, for the fake to draw) */
     for (size_t i = 0; i < fill; i++) au[n++] = (uint8_t)(0x80 | (i & 0x7f));
     return n;
@@ -660,6 +685,83 @@ int main(void)
         cleaned("catching up");
     }
 
+    /* (hwvideo 0.5) skipping: non-reference pictures (every third, not a GOP's first) passed over by the VPU,
+       the rest right, in order, with their own pts; then every picture but the IDRs; and off again */
+    reset_machine(); nonref_every = 3;
+    d = open_coda();
+    if (d) {
+        hwvideo_stats st;
+        int want[30], nwant = 0, same = 1;
+        for (int k = 0; k < 30; k++) if (k % 10 == 0 || k % 3 != 2) want[nwant++] = k;
+        CHECK(hwvideo_skip(d, HWVIDEO_SKIP_NONREF) == HWVIDEO_OK, "skip non-reference");
+        ngot = wrong = 0;
+        r = feed(d, 0, 30, 1, 10);
+        hwvideo_get_stats(d, &st);
+        for (int i = 0; i < nwant && i < ngot; i++) same &= got[i] == want[i];
+        CHECK(r == HWVIDEO_EOF && ngot == nwant && same && !wrong && m.skipped == 30 - nwant && (int)st.skipped == 30 - nwant &&
+              m.skip_bits_seen == 2 && !m.early_runs, "skip non-reference: %d, %d frames (%d wanted), %d wrong, %d skipped (%d said), bits %d",
+              r, ngot, nwant, wrong, m.skipped, (int)st.skipped, m.skip_bits_seen);
+        hwvideo_close(d);
+        cleaned("skip non-reference");
+    }
+    reset_machine(); nonref_every = 3;   /* (everything queued first, then only polled: a skip doesn't wait for more stream) */
+    d = open_coda();
+    if (d) {
+        int kk = 0;
+        hwvideo_skip(d, HWVIDEO_SKIP_NONREF);
+        while (kk < 30 && hwvideo_send(d, au, make_au(kk, 10), (int64_t)kk * 1000, kk, kk % 10 == 0) == HWVIDEO_OK) kk++;
+        ngot = wrong = 0;
+        for (int i = 0; i < 400; i++) take(d, 0);
+        CHECK(kk == 30 && ngot >= 17 && !wrong, "skipping, queued then polled: %d sent, %d frames before the end, %d wrong", kk, ngot, wrong);
+        hwvideo_close(d);
+        cleaned("skipping, queued then polled");
+    }
+    reset_machine(); nonref_every = 3;
+    d = open_coda();
+    if (d) {
+        CHECK(hwvideo_skip(d, HWVIDEO_SKIP_NONKEY) == HWVIDEO_OK, "skip all but keyframes");
+        ngot = wrong = 0;
+        r = feed(d, 0, 30, 1, 10);
+        CHECK(r == HWVIDEO_EOF && ngot == 3 && got[0] == 0 && got[1] == 10 && got[2] == 20 && !wrong && m.skipped == 27 && m.skip_bits_seen == 1,
+              "skip all but keyframes: %d, %d frames, %d wrong, %d skipped, bits %d", r, ngot, wrong, m.skipped, m.skip_bits_seen);
+        hwvideo_close(d);
+        cleaned("skip all but keyframes");
+    }
+    reset_machine(); nonref_every = 3;
+    d = open_coda();
+    if (d) {
+        ngot = wrong = 0;
+        hwvideo_stats st;
+        r = feed(d, 0, 30, 1, 10);       /* (off: the default; the end's -2 runs not counted) */
+        hwvideo_get_stats(d, &st);
+        CHECK(r == HWVIDEO_EOF && seq_is(0, 30) && !wrong && !m.skipped && !m.skip_bits_seen && !st.skipped,
+              "skipping off: %d, %d frames, %d skipped (%d said)", r, ngot, m.skipped, (int)st.skipped);
+        CHECK(hwvideo_skip(d, 7) == HWVIDEO_EINVAL, "a skip mode that isn't one");
+        hwvideo_close(d);
+        cleaned("skipping off");
+    }
+    /* a run that says -2 having read nothing, mid-stream: not a skip, nothing consumed, skipping on or off */
+    for (int way = 0; way < 2; way++) {
+        reset_machine(); nonref_every = 3; m.idle_at = 6;
+        d = open_coda();
+        if (d) {
+            hwvideo_stats st;
+            int nwant = 0, same = 1, want[30];
+            for (int k = 0; k < 30; k++) if (!way || k % 10 == 0 || k % 3 != 2) want[nwant++] = k;
+            hwvideo_skip(d, way ? HWVIDEO_SKIP_NONREF : HWVIDEO_SKIP_NONE);
+            ngot = wrong = 0;
+            r = feed(d, 0, 30, 1, 10);
+            hwvideo_get_stats(d, &st);
+            for (int i = 0; i < nwant && i < ngot; i++) same &= got[i] == want[i];
+            CHECK(r == HWVIDEO_EOF && ngot == nwant && same && !wrong && (int)st.skipped == m.skipped && m.pic_runs > 6,
+                  "an idle -2 run, skipping %s: %d, %d frames (%d wanted), %d wrong, %d skipped (%d said)", way ? "on" : "off", r, ngot,
+                  nwant, wrong, m.skipped, (int)st.skipped);
+            hwvideo_close(d);
+            cleaned("an idle -2 run");
+        }
+    }
+    nonref_every = 0;
+
     /* late frames dropped */
     reset_machine();
     d = open_coda();
@@ -871,6 +973,24 @@ int main(void)
                   strstr(rep, "First picture: 64x48, ") && strstr(rep, "Result: OK - every picture exactly as FFmpeg's, every round"),
                   "HWVTest -r 3 (%d, %d starts):\n%s", r, m.starts, rep);
             cleaned("HWVTest -r 3");
+        }
+        {   /* (HWVTest 0.1.5) -S n on a clip with non-reference pictures: those skipped, the rest FFmpeg's in order */
+            char *avs[] = { "hwvtest", "-o", "/tmp/coda_test_hwv.out", "-S", "n", "/tmp/coda_test.h264", "/tmp/coda_test.crc", NULL };
+            nonref_every = 3;
+            f = fopen("/tmp/coda_test.h264", "wb");
+            for (int i = 0; i < 25; i++) fwrite(au, 1, make_au(i, 10), f);
+            fclose(f);
+            nonref_every = 0;
+            reset_machine();
+            remove("/tmp/coda_test_hwv.out");
+            r = probe_main(7, avs);
+            f = fopen("/tmp/coda_test_hwv.out", "r");
+            got = f ? fread(rep, 1, sizeof rep - 1, f) : 0;
+            rep[got] = 0;
+            if (f) fclose(f);
+            CHECK(r == 0 && strstr(rep, "-S n (non-reference") && strstr(rep, "Skipped: 7 pictures") && strstr(rep, "exactly the same: 18, different: 0") &&
+                  strstr(rep, "Result: OK - every picture shown exactly one of FFmpeg's, in order"), "HWVTest -S n (%d):\n%s", r, rep);
+            cleaned("HWVTest -S n");
         }
         remove("/tmp/coda_test.h264"); remove("/tmp/coda_test.crc"); remove("/tmp/coda_test_hwv.out");
     }

@@ -103,7 +103,7 @@ static const backend_t backends[] = {
     { HWVIDEO_BACKEND_VCDEC, HWVIDEO_H264, HWVIDEO_KIND_STREAM, 1920, 1088, 0,
       HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_DIRECT, "vcdec" },
     { HWVIDEO_BACKEND_CODA, HWVIDEO_H264, HWVIDEO_KIND_STREAM, 1920, 1088, 0,
-      HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF, "coda" },
+      HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_SKIP_NONREF, "coda" },
     /* HEVC: the Pi 4's block (or Linux's rpivid under RISC OS on Linux) */
     { HWVIDEO_BACKEND_HEVCDEC, HWVIDEO_HEVC, HWVIDEO_KIND_PICTURE, 4096, 2304, 1,
       HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_10BIT | HWVIDEO_FEAT_OTHER_CORES | HWVIDEO_FEAT_PREALLOC, "hevcdec" },
@@ -317,6 +317,7 @@ void hwvideo_get_stats(const hwvideo *d, hwvideo_stats *s)
         s->waits = h.waits;
         s->cs_wait = h.cs_wait;
     }
+    if (d->cd) s->skipped = coda_skipped(d->cd);
 }
 
 /* ---- stream decoders ---- */
@@ -369,6 +370,14 @@ int hwvideo_drop_before(hwvideo *d, int64_t pts)
    VPU runs a picture a call, and a program calling at about the picture
    rate never catches up, so every picture stays late */
 #define CATCH_UP_CS 20
+
+int hwvideo_skip(hwvideo *d, int mode)
+{
+    if (not_stream(d) || mode < HWVIDEO_SKIP_NONE || mode > HWVIDEO_SKIP_NONKEY) return HWVIDEO_EINVAL;
+    if (!d->cd) return mode == HWVIDEO_SKIP_NONE ? HWVIDEO_OK : HWVIDEO_UNSUPPORTED;
+    coda_skip(d->cd, mode == HWVIDEO_SKIP_NONREF ? CODA_SKIP_NONREF : mode == HWVIDEO_SKIP_NONKEY ? CODA_SKIP_NONKEY : CODA_SKIP_NONE);
+    return HWVIDEO_OK;
+}
 
 int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
 {
