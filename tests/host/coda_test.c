@@ -46,6 +46,8 @@ static struct {
     int gdi_stops, starts;
     int busy_delay, countdown, pending;       /* (hwvideo 0.3) BUSY reads a command takes; the command under way */
     int no_armop, ccis, early_reads, overlaps;
+    int pi, rol, ixs_looked;                  /* (0.4.1) VCHIQ / NativeSupport present; the i.MX6's registers looked at */
+    const char *choices_fw;                   /* (0.4.1) the file Choices:ReelHWAccel.vpu_fw_imx6q is, or NULL */
     int delay, seq_ok, fb_ok, next_pic, shown_pics, pending_disp, nframes_set;
     int frame_pic[32], frame_order[32];       /* the picture each frame holds, and its place in decode order */
     uint32_t fy[32], w16, h16, ysize;
@@ -239,7 +241,7 @@ uint32_t hwv_coda_read(uint32_t a)
     if (p >= 0x02040000u && p < 0x0207C000u) return vpu_access(p - 0x02040000u, 0, 0);
     if (p == 0x020C4000u + 0x80) return m.ccgr6;
     if (p == 0x020C8000u + 0x140) return m.pmu_core;
-    if (p == 0x020C8000u + 0x260) return m.digprog;
+    if (p == 0x020C8000u + 0x260) { m.ixs_looked++; return m.digprog; }
     if (p == 0x020D8000u) { uint32_t v = m.src_scr; m.src_scr &= ~4u; return v; }
     CHECK(0, "a read of &%08X", (unsigned)a);
     return 0;
@@ -266,11 +268,22 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
     switch (n) {
     case 0x42: r->r[0] = (long)(now++); return NULL;
     case 0x1E:
-        if (r->r[0] == 18) return &err;      /* no VCHIQ: not a Pi */
+        if (r->r[0] == 18) {                 /* no VCHIQ (not a Pi) nor NativeSupport (not RISC OS on Linux), unless asked */
+            const char *nm = (const char *)(uintptr_t)r->r[1];
+            return (m.pi && !strcmp(nm, "VCHIQ")) || (m.rol && !strcmp(nm, "NativeSupport")) ? NULL : &err;
+        }
         if (r->r[0] == 6) { CHECK(!stub_live, "a second handler"); stub_live = 1; r->r[2] = (long)STUB; return NULL; }
         if (r->r[0] == 7) { CHECK(stub_live, "handler freed twice"); stub_live = 0; return NULL; }
         break;
     case 0x6E: return NULL;
+    case 0x29: {                              /* OS_FSControl 37: Choices: read through, the rest as given */
+        const char *nm = (const char *)(uintptr_t)r->r[1];
+        CHECK(r->r[0] == 37, "OS_FSControl %ld", r->r[0]);
+        if (!strncmp(nm, "Choices:", 8)) { if (!m.choices_fw) return &err; nm = m.choices_fw; }
+        snprintf((char *)(uintptr_t)r->r[2], (size_t)r->r[5], "%s", nm);
+        r->r[5] = (long)(r->r[5] - (long)strlen(nm) - 1);
+        return NULL;
+    }
     case 0x6B:                                /* OS_MMUControl 2: the ARMop */
         if (m.no_armop) return &err;
         CHECK(r->r[0] == (2 | 21 << 8), "OS_MMUControl &%lX", r->r[0]);
@@ -451,6 +464,29 @@ int main(void)
     CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "can't read the firmware"), "no firmware file: %s", k.why_not);
     reset_machine(); m.digprog = 0x00410000;
     CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "not an i.MX6"), "not an i.MX6: %s", k.why_not);
+
+    /* (hwvideo 0.4.1) no variable: Choices:ReelHWAccel.vpu_fw_imx6q (where !VPUFirmware puts it) */
+    reset_machine(); unsetenv("ReelHWAccel$CODAFirmware");
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "there's no Choices:ReelHWAccel.vpu_fw_imx6q") &&
+          strstr(k.why_not, "!VPUFirmware") && !m.ixs_looked, "no variable, nothing in Choices: %s", k.why_not);
+    m.choices_fw = "/tmp/coda_test_fw";
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_OK && k.backend == HWVIDEO_BACKEND_CODA, "no variable, the firmware in Choices: %s", k.why_not ? k.why_not : "");
+    d = open_coda();
+    if (d) {
+        ngot = wrong = 0;
+        r = feed(d, 0, 12, 1, 10);
+        CHECK(r == HWVIDEO_EOF && seq_is(0, 12) && !wrong && m.downs > 0, "from Choices: %d, %d frames, %d wrong", r, ngot, wrong);
+        hwvideo_close(d);
+        cleaned("firmware from Choices");
+    }
+    /* a Pi, or RISC OS on Linux, with the firmware there: the i.MX6's registers never looked at */
+    reset_machine(); m.pi = 1;
+    hwvideo_config_init(&c); c.codec = HWVIDEO_H264; c.width = 1920; c.height = 1080; c.backend = HWVIDEO_BACKEND_CODA;
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "a Raspberry Pi") && !m.ixs_looked, "on a Pi: %s", k.why_not);
+    reset_machine(); m.rol = 1;
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_UNSUPPORTED && strstr(k.why_not, "RISC OS on Linux") && !m.ixs_looked, "on ROL: %s", k.why_not);
+    reset_machine();
+    hwvideo_config_init(&c); c.codec = HWVIDEO_H264; c.width = 1920; c.height = 1080;
 
     /* a whole decode: 30 pictures, shown 2 runs late, 4 frames; every frame right and in order */
     reset_machine();

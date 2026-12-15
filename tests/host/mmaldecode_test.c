@@ -1155,6 +1155,12 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
     if (swi_hook && swi_hook(n, r, &he)) return he;
     switch (n) {
     case 0x42: R[0] = time_cs++; return NULL;
+    case 0x29:                                 /* OS_FSControl 37 (hwvideo 0.4.1's coda): Choices: isn't there; the rest as given */
+        CHECK(R[0] == 37, "OS_FSControl %u", (unsigned)R[0]);
+        if (!strncmp((const char *)(uintptr_t)R[1], "Choices:", 8)) return &err;
+        snprintf((char *)(uintptr_t)R[2], (size_t)R[5], "%s", (const char *)(uintptr_t)R[1]);
+        R[5] -= strlen((const char *)(uintptr_t)R[1]) + 1;
+        return NULL;
     case 0x591C5: {                          /* BCMSupport_SendTempPropertyBuffer: VC memory */
         uint32_t *b = (uint32_t *)(uintptr_t)R[0];
         CHECK(b[2] == 0x00010006, "property tag %08X", b[2]);

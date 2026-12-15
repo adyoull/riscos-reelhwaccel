@@ -22,7 +22,7 @@ so a program asks for one decoder and needn't know which:
 | Machine | Decoder used |
 |---|---|
 | Raspberry Pi (VCHIQ) | the VideoCore (vcdec): the same as `h264_vchiq` |
-| R-Comp ARMX6 (i.MX6) | (0.2.34) the VPU (coda), when `ReelHWAccel$CODAFirmware` names NXP's `vpu_fw_imx6q` (not included: NXP's licence) |
+| R-Comp ARMX6 (i.MX6) | (0.2.34) the VPU (coda), with NXP's `vpu_fw_imx6q` (not included: NXP's licence): named by `ReelHWAccel$CODAFirmware`, else (0.2.37) `Choices:ReelHWAccel.vpu_fw_imx6q`, where the Reel package's `!VPUFirmware` installs it |
 | Anything else | refused, so the caller uses `h264` |
 
 - **Configure:** `--enable-reelhw` (GPL), with the devkit's include and lib. Link `-lhwvideo -lhevcdec -lvcdec`.
@@ -48,6 +48,7 @@ so a program asks for one decoder and needn't know which:
     - `hwvideo_close_all` gives it all back, and so does the program's exit. Until then no other program can use the VPU (it is refused and falls back).
     - `ReelHWAccel$CODAKeep` set to `0` stops the VPU and gives everything back at every close, as before.
     - The log says "coda: the firmware still running, opened in N cs" and "coda: N frames ready in N cs (N kept from before)".
+  - **(0.2.37, hwvideo 0.4.1) The firmware's file:** `ReelHWAccel$CODAFirmware` if set, else `Choices:ReelHWAccel.vpu_fw_imx6q` (path variables are read with OS_FSControl 37 first). Users without it run `!VPUFirmware`. coda never looks at the i.MX6's registers on a Pi (VCHIQ present) or under RISC OS on Linux (NativeSupport), even with the file there.
   - **(0.2.36) The close line:** "coda: N runs; the VPU running N cs, idle between runs N cs; no run for want of stream N times, with every picture buffer held N times" says where a decode's time went.
   - **Seeking:** a flush (a seek) ends the sequence and starts again at the next keyframe with its SPS.
 - **`h264_vchiq` stays** as it is, for programs that ask for the VideoCore by name.

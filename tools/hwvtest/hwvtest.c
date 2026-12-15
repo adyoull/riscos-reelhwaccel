@@ -4,7 +4,8 @@
  * hwvideo an access unit at a time, as FFmpeg's h264_reelhw does, every
  * picture checked against FFmpeg's checksums. The decoder used is the
  * machine's own: the VideoCore on a Pi, the VPU on an ARMX6 (with NXP's
- * firmware named by ReelHWAccel$CODAFirmware).
+ * firmware named by ReelHWAccel$CODAFirmware, or in
+ * Choices:ReelHWAccel.vpu_fw_imx6q, where !VPUFirmware puts it).
  *
  *   hwvtest [-o file] [-m n] [-b vcdec|coda] [-H] [-n] [-r n] clip.h264 [expected.crc]
  *      -o file   also add the report to file
@@ -27,7 +28,7 @@
 #include "kernel.h"
 #include "../../hwvideo/hwvideo.h"
 
-#define HWVTEST_VERSION "0.1.3"
+#define HWVTEST_VERSION "0.1.4"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);

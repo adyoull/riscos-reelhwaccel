@@ -1,5 +1,15 @@
 # Changes
 
+## hwvideo 0.4.1: the firmware found where !VPUFirmware puts it (2026-12-15; devkit 0.2.37, HWVTest 0.1.4)
+
+- **Asked for by riscos-ffmpeg** (their `!VPUFirmware`, in the Reel package, fetches NXP's firmware, shows NXP's licence and installs it in `<Choices$Write>.ReelHWAccel`):
+  - with `ReelHWAccel$CODAFirmware` unset, coda uses `Choices:ReelHWAccel.vpu_fw_imx6q` if it's there;
+  - the name, either way, is made whole with OS_FSControl 37 first, so a path variable such as `Choices:` works;
+  - the refusal says where it looked and names `!VPUFirmware`.
+- **Not on a Pi or RISC OS on Linux:** with the firmware there, coda still never looks at the i.MX6's registers when VCHIQ or NativeSupport is loaded.
+- **Tests (coda_test):** no variable and nothing in Choices (refused, nothing looked at); the firmware in Choices (chosen, decodes right); a Pi and RISC OS on Linux with the file (refused, nothing looked at). 5 mutants, all caught.
+- **HWVTest 0.1.4:** built with hwvideo 0.4.1; the ReadMe points at `!VPUFirmware`.
+
 ## hwvideo 0.4: the VPU kept running between decoders (2026-12-14; devkit 0.2.36, HWVTest 0.1.3)
 
 - **Kept between decoders (coda), as Linux keeps it:**

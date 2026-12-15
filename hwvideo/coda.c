@@ -19,8 +19,9 @@
  *  - a flush ends the sequence (SEQ_END) and starts again at the next
  *    keyframe's SPS.
  * Polled (the busy flag, at most a second a command); the firmware
- * (NXP's vpu_fw_imx6q, named by ReelHWAccel$CODAFirmware) is loaded at
- * the first open. One decoder at a time.
+ * (NXP's vpu_fw_imx6q, named by ReelHWAccel$CODAFirmware, else (0.4.1)
+ * Choices:ReelHWAccel.vpu_fw_imx6q, where the Reel package's !VPUFirmware
+ * installs it) is loaded at the first open. One decoder at a time.
  *
  * (hwvideo 0.4) As Linux, which loads the firmware once and keeps the VPU
  * running: at close the firmware is left running and the memory kept
@@ -58,6 +59,8 @@ void hwv_coda_call(uint32_t fn, uint32_t r0, uint32_t r1);
 #define OS_DynamicArea       0x66
 #define OS_SynchroniseCodeAreas 0x6E
 #define OS_MMUControl        0x6B
+#define OS_FSControl         0x29
+#define CHOICES_FIRMWARE     "Choices:ReelHWAccel.vpu_fw_imx6q"   /* (hwvideo 0.4.1: where !VPUFirmware puts it) */
 #define ARMOP_CACHE_CLEAN_INVALIDATE_RANGE 21
 #define DA_NOT_DRAGGABLE     (1u << 7)
 #define DA_SPECIFIC_PAGES    (1u << 8)
@@ -503,15 +506,50 @@ static int load_firmware(coda *c, const char *name)
     return HWVIDEO_OK;
 }
 
+/* (hwvideo 0.4.1) the firmware's file, made whole (OS_FSControl 37, so a
+   path variable such as Choices: is read now): ReelHWAccel$CODAFirmware's,
+   else Choices:ReelHWAccel.vpu_fw_imx6q if it's there; NULL if neither */
+static const char *firmware_name(int *named)
+{
+    static char whole[1024];
+    const char *fw = getenv("ReelHWAccel$CODAFirmware");
+    _kernel_swi_regs r;
+    FILE *f;
+    *named = fw && *fw;
+    if (!*named) fw = CHOICES_FIRMWARE;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 37; r.r[1] = (long)(uintptr_t)fw; r.r[2] = (long)(uintptr_t)whole; r.r[5] = sizeof whole;
+    if (cswi(OS_FSControl, &r) || r.r[5] <= 0) snprintf(whole, sizeof whole, "%s", fw);
+    if (!*named) {
+        if (!(f = fopen(whole, "rb"))) return NULL;
+        fclose(f);
+    }
+    return whole;
+}
+
+static int module_here(const char *name)
+{
+    _kernel_swi_regs r;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 18; r.r[1] = (long)(uintptr_t)name;
+    return cswi(OS_Module, &r) == NULL;
+}
+
 const char *coda_why_not(void)
 {
-    static char why[200];
-    const char *fw = getenv("ReelHWAccel$CODAFirmware");
+    static char why[1100];
+    const char *fw;
     FILE *f;
+    int named;
     uint32_t anatop, digprog;
-    if (!fw || !*fw) return "ReelHWAccel$CODAFirmware isn't set (NXP's vpu_fw_imx6q, on an ARMX6)";
+    if (!(fw = firmware_name(&named)))
+        return "ReelHWAccel$CODAFirmware isn't set, and there's no " CHOICES_FIRMWARE " (NXP's firmware, on an ARMX6: "
+               "!VPUFirmware in the Reel package fetches it)";
     if (!(f = fopen(fw, "rb"))) { snprintf(why, sizeof why, "can't read the firmware %s", fw); return why; }
     fclose(f);
+    /* (0.4.1) not a Pi, nor RISC OS on Linux: the i.MX6's addresses aren't looked at there */
+    if (module_here("VCHIQ")) return "a Raspberry Pi (VCHIQ), not an i.MX6";
+    if (module_here("NativeSupport")) return "RISC OS on Linux, not an i.MX6";
     if (!(anatop = map_io(ANATOP_PHYS, 0x1000))) return "the i.MX6's registers can't be mapped";
     digprog = rd(anatop, ANATOP_DIGPROG);
     if (digprog >> 16 != 0x63 && digprog >> 16 != 0x61) { snprintf(why, sizeof why, "not an i.MX6 (DIGPROG &%08X)", (unsigned)digprog); return why; }
@@ -600,7 +638,7 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
 {
     coda *c;
     const char *no = coda_why_not();
-    int r;
+    int r, named;
     *out = NULL;
     if (no) { snprintf(why, whylen, "%s", no); return HWVIDEO_UNSUPPORTED; }
     if (busy) { snprintf(why, whylen, "the VPU is in use by another decoder"); return HWVIDEO_UNSUPPORTED; }
@@ -658,7 +696,7 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
     }
     busy = 1;
     if (!c->warm &&
-        ((r = load_firmware(c, getenv("ReelHWAccel$CODAFirmware"))) != HWVIDEO_OK ||
+        ((r = load_firmware(c, firmware_name(&named))) != HWVIDEO_OK ||
          (r = alloc(c, &c->bb, BB_SIZE, "stream")) != HWVIDEO_OK || (r = alloc(c, &c->work, WORK_BUF_SIZE, "work")) != HWVIDEO_OK ||
          (r = alloc(c, &c->para, PARA_BUF_SIZE, "parameters")) != HWVIDEO_OK)) {
         snprintf(why, whylen, "%s", c->err);

@@ -12,7 +12,7 @@
   - encodes H.264, MPEG-4 and JPEG;
   - no HEVC or VP9.
 - **Linux's driver** is `drivers/media/platform/chips-media/coda` (GPL-2.0), a V4L2 stateful mem2mem device.
-- **Firmware:** NXP's `vpu_fw_imx6q.bin` (`vpu_fw_imx6d.bin` on a DualLite or Solo).
+- **Firmware:** NXP's `vpu_fw_imx6q.bin` (`vpu_fw_imx6d.bin` on a DualLite or Solo). Users get it with `!VPUFirmware` (in the Reel package: it fetches NXP's package and shows NXP's licence), which puts it in `Choices:ReelHWAccel.vpu_fw_imx6q`; hwvideo looks there when `ReelHWAccel$CODAFirmware` is unset.
   - It isn't in linux-firmware (Ubuntu's linux-firmware-misc has only imx/sdma). It's in NXP's firmware-imx package, under NXP's licence.
   - So it isn't shipped here.
   - Linux accepts versions 2.1.5, 2.1.9, 2.3.10 and 3.1.1 (product &F020).

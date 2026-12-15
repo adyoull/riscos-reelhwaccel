@@ -16,11 +16,17 @@ exactly as FFmpeg's".
 The ARMX6's firmware
 --------------------
 The VPU runs NXP's firmware, which can't be included: it's NXP's, under
-NXP's licence. It's in NXP's "firmware-imx" package (a self-extracting
-file from nxp.com that asks you to accept NXP's licence), as
-firmware/vpu/vpu_fw_imx6q.bin (vpu_fw_imx6d.bin on a DualLite or Solo).
-Copy it into this directory as vpu_fw_imx6q (no extension): Test then
-sets ReelHWAccel$CODAFirmware to it, which is how hwvideo finds it.
+NXP's licence. The easiest way to get it is !VPUFirmware, in the Reel
+package: it fetches NXP's package, shows you NXP's licence, and once you
+accept it puts the firmware in Choices:ReelHWAccel.vpu_fw_imx6q, where
+hwvideo looks for it.
+
+Or fetch it yourself: it's in NXP's "firmware-imx" package (a
+self-extracting file from nxp.com that asks you to accept NXP's
+licence), as firmware/vpu/vpu_fw_imx6q.bin (vpu_fw_imx6d.bin on a
+DualLite or Solo). Copy it into this directory as vpu_fw_imx6q (no
+extension): Test then sets ReelHWAccel$CODAFirmware to it, which hwvideo
+uses before Choices.
 
 Between decoders
 ----------------
