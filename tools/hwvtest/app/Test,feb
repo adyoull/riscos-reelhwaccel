@@ -1,6 +1,7 @@
 | Test: the three clips through hwvideo, as FFmpeg's h264_reelhw would
 | decode them, on this machine's hardware decoder (the VideoCore on a Pi;
-| the VPU on an ARMX6, with NXP's vpu_fw_imx6q in this directory), every
+| the VPU on an ARMX6, with NXP's vpu_fw_imx6q in this directory; under
+| RISC OS on Linux, Linux's own decoder), every
 | picture checked against FFmpeg's. The 1080p clip again with frames held
 | three at a time, and once unread (-n: the decoding alone timed). Then
 | three decoders in turn (-r 3), the firmware kept running between them,
