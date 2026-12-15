@@ -969,6 +969,17 @@ int coda_receive(coda *c, coda_picture *p)
     }
 }
 
+/* (hwvideo 0.4.2) the run under way waited for, at most cs centiseconds:
+   1 if one was under way (finished now, or still going after cs), 0 if
+   none (more stream or a released buffer is what's needed) */
+int coda_wait(coda *c, uint32_t cs)
+{
+    uint32_t t0 = now_cs();
+    if (c->dead || c->run_out < 0) return 0;
+    while (rd(c->vpu, BIT_BUSY) && now_cs() - t0 < cs) {}
+    return 1;
+}
+
 void coda_release(coda *c, int buf)
 {
     if (!c || buf < 0 || buf >= MAX_OUT || c->out_state[buf] != 2) return;

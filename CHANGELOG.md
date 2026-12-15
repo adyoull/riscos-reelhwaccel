@@ -1,5 +1,13 @@
 # Changes
 
+## hwvideo 0.4.2: late pictures caught up within a receive again (2026-12-15; devkit 0.2.38)
+
+- **Found by riscos-ffmpeg in Reel on the ARMX6** (devkit 0.2.37): once `drop_before` was set, no picture came out again for the whole file, although the VPU decoded every one.
+  - Since hwvideo 0.3, a receive starts a run and returns; the VPU then runs one picture per call. Reel calls about once a picture time (733 runs in 20 s, idle between runs 35 cs), so the decoder kept pace with the clock but never gained on it. Having started 0.88 s behind, every picture was late and dropped.
+  - hwvideo 0.2's receive waited for each run, so its drop loop ran pictures back to back until one was on time.
+- **Now (coda):** once a picture has been dropped as late, a receive waits for the run under way and goes on to the next, until a picture is on time, or for at most 20 cs a call (then AGAIN, and the next call carries on). Once a picture is given, receive is back to not waiting.
+- **Tests (coda_test):** a decoder 30 pictures behind gives the first on-time picture after 15 calls (68 without catching up).
+
 ## hwvideo 0.4.1: the firmware found where !VPUFirmware puts it (2026-12-15; devkit 0.2.37, HWVTest 0.1.4)
 
 - **Asked for by riscos-ffmpeg** (their `!VPUFirmware`, in the Reel package, fetches NXP's firmware, shows NXP's licence and installs it in `<Choices$Write>.ReelHWAccel`):

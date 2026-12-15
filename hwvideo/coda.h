@@ -33,6 +33,7 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
 int coda_send(coda *c, const void *data, size_t len, int64_t pts, int keyframe);
 int coda_send_eos(coda *c);
 int coda_receive(coda *c, coda_picture *p);
+int coda_wait(coda *c, uint32_t cs);       /* (0.4.2) the run under way waited for: 1 if there was one */
 void coda_release(coda *c, int buf);    /* (after coda_close too: the last release frees it) */
 int coda_flush(coda *c);
 void coda_close(coda *c);

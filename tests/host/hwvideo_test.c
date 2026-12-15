@@ -159,7 +159,7 @@ static void decoding(void)
     setup_planes(0, 0);
     ngot = wrong_pics = 0;
     r = hwvideo_open(&d, &c);
-    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.4.1: vcdec"), "open: %d %s", r, hwvideo_open_error());
+    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.4.2: vcdec"), "open: %d %s", r, hwvideo_open_error());
     if (!d) return;
     r = hv_feed(d, 1);
     hwvideo_get_stats(d, &s);

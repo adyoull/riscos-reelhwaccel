@@ -52,6 +52,7 @@ static _kernel_oserror *hv_swi(int n, _kernel_swi_regs *r) { return _kernel_swi(
 #endif
 
 #define OS_Module 0x1E
+#define OS_ReadMonotonicTime 0x42
 
 struct hwvideo {
     hwvideo_config c;
@@ -60,6 +61,7 @@ struct hwvideo {
     coda *cd;
     hevcdec *hd;
     int64_t drop_pts;               /* (vcdec) frames before this are released, not given */
+    int behind;                     /* (0.4.2) the last picture was dropped as late: catching up */
     hwvideo_stats st;
     char err[256];
     hwvideo *next;                  /* the open decoders (hwvideo_close_all) */
@@ -350,6 +352,7 @@ int hwvideo_flush(hwvideo *d)
 {
     if (not_stream(d)) return HWVIDEO_EINVAL;
     d->drop_pts = HWVIDEO_NOPTS;
+    d->behind = 0;
     if (d->cd) return coda_flush(d->cd);
     return from_vcdec(vcdec_flush(d->vc));
 }
@@ -361,8 +364,16 @@ int hwvideo_drop_before(hwvideo *d, int64_t pts)
     return HWVIDEO_OK;
 }
 
+/* (0.4.2) how long one receive may spend catching up on late pictures
+   (coda): its runs one after another, as hwvideo 0.2's did; without it the
+   VPU runs a picture a call, and a program calling at about the picture
+   rate never catches up, so every picture stays late */
+#define CATCH_UP_CS 20
+
 int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
 {
+    uint32_t t0 = 0;
+    int timed = 0;
     *out = NULL;
     if (not_stream(d)) return HWVIDEO_EINVAL;
     for (;;) {
@@ -372,7 +383,14 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
         if (!f) { snprintf(d->err, sizeof d->err, "out of memory"); return HWVIDEO_ERROR; }
         if (d->cd) {
             coda_picture cp;
-            if ((r = coda_receive(d->cd, &cp)) != HWVIDEO_OK) { free(f); return r; }
+            if ((r = coda_receive(d->cd, &cp)) == HWVIDEO_AGAIN && d->behind) {
+                _kernel_swi_regs t;
+                memset(&t, 0, sizeof t);
+                hv_swi(OS_ReadMonotonicTime, &t);
+                if (!timed) { t0 = (uint32_t)t.r[0]; timed = 1; }
+                if ((uint32_t)t.r[0] - t0 < CATCH_UP_CS && coda_wait(d->cd, CATCH_UP_CS - ((uint32_t)t.r[0] - t0))) { free(f); continue; }
+            }
+            if (r != HWVIDEO_OK) { free(f); return r; }
             f->cd = d->cd; f->cbuf = cp.buf;
             for (int i = 0; i < 3; i++) { f->p[i] = (uint8_t *)cp.planes[i]; f->s[i] = cp.strides[i]; }
             pic.width = cp.width; pic.height = cp.height; pic.pts = cp.pts;
@@ -391,9 +409,11 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
         f->info.bit_depth = 8;
         if (d->drop_pts != HWVIDEO_NOPTS && pic.pts != VCDEC_NOPTS && pic.pts < d->drop_pts) {
             d->st.dropped++;            /* late: decoded, not given */
+            d->behind = 1;
             hwvideo_frame_release(f);
             continue;
         }
+        d->behind = 0;
         d->st.frames_out++;
         *out = f;
         return HWVIDEO_OK;

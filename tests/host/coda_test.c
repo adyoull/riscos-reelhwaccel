@@ -419,6 +419,9 @@ static int feed(hwvideo *d, int from, int to, int eos, int gop)
     return r;
 }
 
+#ifndef CATCH_UP_CALLS
+#define CATCH_UP_CALLS 20   /* (68 without catching up; 15 with, the fake's clock moving a centisecond a look) */
+#endif
 static int seq_is(int from, int n) { if (ngot != n) return 0; for (int i = 0; i < n; i++) if (got[i] != from + i) return 0; return 1; }
 
 static hwvideo *open_coda(void)
@@ -635,6 +638,26 @@ int main(void)
         CHECK(r == HWVIDEO_EOF && seq_is(0, 20) && !wrong, "slow VPU: %d, %d frames, %d wrong", r, ngot, wrong);
         hwvideo_close(d);
         cleaned("slow VPU");
+    }
+
+    /* (hwvideo 0.4.2) far behind (Reel on the ARMX6, drop_before ahead of everything decoded): a receive runs
+       picture after picture until one is on time, rather than one a call, so a program calling at about the
+       picture rate catches up */
+    reset_machine();
+    d = open_coda();
+    if (d) {
+        hwvideo_frame *f = NULL;
+        int calls = 0, kk = 0;
+        while (kk < 40 && hwvideo_send(d, au, make_au(kk, 10), (int64_t)kk * 1000, kk, kk % 10 == 0) == HWVIDEO_OK) kk++;
+        hwvideo_send_eos(d);
+        hwvideo_drop_before(d, 30 * 1000);
+        while ((r = hwvideo_receive(d, &f)) == HWVIDEO_AGAIN && calls < 200) calls++;
+        printf("caught up after %d calls\n", calls);
+        CHECK(r == HWVIDEO_OK && f && pic_right(f, 30) && calls <= CATCH_UP_CALLS, "behind: %d after %d calls (picture %s)", r, calls,
+              f ? "given" : "none");
+        if (f) hwvideo_frame_release(f);
+        hwvideo_close(d);
+        cleaned("catching up");
     }
 
     /* late frames dropped */
