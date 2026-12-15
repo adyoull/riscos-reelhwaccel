@@ -15,6 +15,7 @@
 #include "coda.h"
 #ifndef HWVIDEO_NO_HEVC
 #include "../hevcdec/hwhevcdec.h"
+#include "../hevcdec/hevcdec_lsys.h"
 #else                                   /* (built without the HEVC block: H.264 only, no libhevcdec needed;
                                            every hevcdec call refuses) */
 typedef struct hevcdec hevcdec;
@@ -129,8 +130,11 @@ static const char *backend_why_not(const backend_t *b, const hwvideo_config *c)
     case HWVIDEO_BACKEND_HEVCDEC:
 #ifdef HWVIDEO_NO_HEVC
         return "not in this build (H.264 only)";
+#else
+        /* (a Pi: the HEVC block, through RISC OS's VCHIQ; or (0.5.3) RISC OS on Linux: Linux's rpivid, which
+           hevcdec drives itself; either is checked properly at open) */
+        return module_present("VCHIQ") || hevcdec_lsys_available() ? NULL : "neither a Pi's VCHIQ module nor RISC OS on Linux";
 #endif
-        /* fall through */
     case HWVIDEO_BACKEND_VCDEC:
         /* (a Pi: the VideoCore's VCHIQ; the HEVC block itself is checked at open) */
         return module_present("VCHIQ") ? NULL : "no VCHIQ module (not a Pi)";

@@ -29,6 +29,8 @@ int hevcdec_open(hevcdec **out, const hevcdec_config *c)
     return HEVCDEC_OK;
 }
 const char *hevcdec_open_error(void) { return "no HEVC block (stand-in)"; }
+static int fake_lsys;                   /* (0.5.3) RISC OS on Linux: Linux's system calls there */
+int hevcdec_lsys_available(void) { return fake_lsys; }
 void hevcdec_close(hevcdec *d) { d->open = 0; hd_closed++; }
 const char *hevcdec_error(const hevcdec *d) { (void)d; return ""; }
 void hevcdec_get_stats(const hevcdec *d, hevcdec_stats *s) { (void)d; memset(s, 0, sizeof *s); s->cs_wait = 7; }
@@ -159,7 +161,7 @@ static void decoding(void)
     setup_planes(0, 0);
     ngot = wrong_pics = 0;
     r = hwvideo_open(&d, &c);
-    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.5.2: vcdec"), "open: %d %s", r, hwvideo_open_error());
+    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.5.3: vcdec"), "open: %d %s", r, hwvideo_open_error());
     if (!d) return;
     r = hv_feed(d, 1);
     hwvideo_get_stats(d, &s);
@@ -223,6 +225,19 @@ static void hevc_frames(void)
     int st[3] = { 64, 32, 32 };
     reset_fake();
     cfg(&c, HWVIDEO_HEVC, 3840, 2160, 10);
+    {   /* (0.5.3) RISC OS on Linux: no VCHIQ, but Linux's rpivid through hevcdec: HEVC offered; H.264 still refused */
+        hwvideo_caps kk;
+        hwvideo_config h;
+        fake_no_vchiq = 1; fake_lsys = 1;
+        CHECK(hwvideo_probe(&c, &kk) == HWVIDEO_OK && kk.backend == HWVIDEO_BACKEND_HEVCDEC, "ROL: HEVC offered (%s)",
+              kk.why_not ? kk.why_not : "");
+        cfg(&h, HWVIDEO_H264, 1920, 1080, 8);
+        CHECK(hwvideo_probe(&h, &kk) == HWVIDEO_UNSUPPORTED && strstr(kk.why_not, "vcdec: no VCHIQ"), "ROL: H.264 not (%s)", kk.why_not);
+        fake_lsys = 0;
+        CHECK(hwvideo_probe(&c, &kk) == HWVIDEO_UNSUPPORTED && strstr(kk.why_not, "hevcdec: neither a Pi's VCHIQ module nor RISC OS on Linux"),
+              "neither: %s", kk.why_not);
+        fake_no_vchiq = 0;
+    }
     CHECK(hwvideo_open(&d, &c) == HWVIDEO_OK && d && hwvideo_hevcdec(d) == &the_hd && hd_depth == 10, "HEVC open (%d-bit)", hd_depth);
     if (!d) return;
     CHECK(hwvideo_send(d, aubuf, 10, 0, 0, 0) == HWVIDEO_EINVAL && strstr(hwvideo_error(d), "picture decoder"), "send to HEVC");

@@ -1,5 +1,10 @@
 # Changes
 
+## hwvideo 0.5.3 (not released yet): HEVC offered on RISC OS on Linux; IPUProbe 0.01
+
+- **hwvideo on ROL:** the HEVCDEC backend is offered when Linux's system calls are there (hevcdec drives Linux's rpivid itself, since hevcdec 0.1.15), not only with a Pi's VCHIQ module. Before, hwvideo refused HEVC on ROL ("no VCHIQ module (not a Pi)") although hevcdec could decode it. (FFmpeg's hevc_hwdec, which calls hevcdec directly, was never affected.) hwvideo_test: ROL offers HEVC and still refuses H.264; mutant caught.
+- **IPUProbe 0.01** (`tools/ipuprobe`, read only): the i.MX6's IPU clocks, IPU_CONF, IDMAC channels, IC and DP state for each IPU, and VideoOverlay_Create's answers. On the ARMX6: IMXVideo 0.28 implements no overlays (every create: "GraphicsV call failed"); IPU1 drives the screen (DP, DI0, DC, DMFC; channels 23 and 27); **IPU2 is clocked and unused**.
+
 ## hwvideo 0.5.2: a hold for more stream can't outlast a full queue (2026-12-15; devkit 0.2.41)
 
 - **Found in ReelEGL on the ARMX6** (owner: Reel used the VPU but ReelEGL said the hardware failed and went to the ARM). ReelEGL's log (its build had hwvideo 0.5, network playback) said "No picture from coda in 5 s", 5 s after it stopped skipping ("caught up"). The close line counted 1,929,540 calls with no run "for want of stream", while 1 MB of stream was buffered.
