@@ -11,7 +11,29 @@
  * Nothing is written. An IPU whose clock is off isn't read (it could
  * hang the bus).
  *
- *   ipuprobe [-o file]
+ * (0.02) -c: IPU2 converts and scales, as Linux's ipu-image-convert drives
+ * the Image Converter's post-processing task (PP), on IPU2 only (the ARMX6's
+ * display is IPU1's; IPU2 must be clocked and unused, else nothing is
+ * done):
+ *  - memory -> IC PP -> memory: IDMAC channel 11 reads NV12, the IC converts
+ *    YCbCr to RGB (its CSC1, coefficients as Linux's ipu-ic-csc.c) and
+ *    resizes, channel 22 writes 32bpp with bytes R, G, B, T in memory (the
+ *    ARMX6 desktop's "32 bpp TBGR"; DRM's XBGR8888);
+ *  - the IC's output is at most 1024x1024, so pictures go in tiles (the
+ *    resizer per tile, as Linux's), one after another, the ARM starting each
+ *    when the last has finished (its end-of-frame flag polled);
+ *  - every result checked against a conversion done here in floating point
+ *    (the largest difference per channel, and how many are more than 3 out),
+ *    and scaled pictures against a bilinear scaling of that, with the
+ *    columns and rows beside the tiles' edges counted apart (seams);
+ *  - timed: pictures a second with the ARM only waiting, and the ARM's
+ *    memory copying rate alone and while IPU2 converts (how much the ARM is
+ *    left);
+ *  - a tile that doesn't finish in a second is stopped and the run ends.
+ * Linux's drivers/gpu/ipu-v3 (ipu-common.c, ipu-cpmem.c, ipu-ic.c,
+ * ipu-ic-csc.c, ipu-image-convert.c; GPL-2.0) were the reference, not copied.
+ *
+ *   ipuprobe [-o file] [-c]
  *
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
@@ -19,11 +41,16 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <math.h>
 #include "kernel.h"
+#include "../../common/contig.h"
 
-#define IPUPROBE_VERSION "0.01"
+#define IPUPROBE_VERSION "0.02"
 
 uint32_t coda_svc_read(uint32_t addr);     /* (CODAProbe's: a word read in SVC mode) */
+void coda_svc_write(uint32_t addr, uint32_t value);
+void coda_svc_copy(void *dst, const void *src, uint32_t n);
 
 #define OS_Memory      0x68
 #define CCM_PHYS       0x020C4000u
@@ -141,10 +168,21 @@ static void try_overlay(const char *what, int log2bpp, int modeflags, int ncolou
     if (destroy >= 0) { int id = r.r[0]; memset(&r, 0, sizeof r); r.r[0] = id; _kernel_swi(destroy | 0x20000, &r, &r); }
 }
 
+#include "ipuconv.c"
+
 int main(int argc, char **argv)
 {
     uint32_t ccm, g;
-    if (argc == 3 && !strcmp(argv[1], "-o")) out2 = fopen(argv[2], "a");
+    int conv = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-o") && i + 1 < argc) out2 = fopen(argv[++i], "a");
+        else if (!strcmp(argv[i], "-c")) conv = 1;
+    }
+    if (conv) {
+        int r = convert_main();
+        if (out2) fclose(out2);
+        return r;
+    }
     say("\n==== IPUProbe %s: the i.MX6's IPUs, looked at (nothing written)\n", IPUPROBE_VERSION);
     if (!(ccm = map_io(CCM_PHYS, 0x1000))) { say("The CCM can't be mapped (not an i.MX6?)\n"); return 1; }
     g = coda_svc_read(ccm + CCM_CCGR3);

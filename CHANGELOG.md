@@ -1,5 +1,15 @@
 # Changes
 
+## IPUProbe 0.02 (not released): the i.MX6's IPU2 converting and scaling video (16 Dec)
+
+- **`ipuprobe -c`** drives IPU2's Image Converter (post-processing task) as Linux's ipu-image-convert does: memory → IC → memory, NV12 in (IDMAC channel 11), the IC's colour conversion and resizer, 32bpp out (channel 22) with bytes R, G, B, T (the ARMX6 desktop's "32 bpp TBGR"). Tiles of at most 1024 a side (the IC's output limit), one after another, each started when the last has finished. IPU2 only, and only if clocked and unused; IPU1 (the display) isn't touched; a tile not finished in a second is stopped. Every result is checked against a floating-point conversion (bilinear when scaled), with the columns and rows by the tiles' edges counted apart.
+- **On the ARMX6 (TestAgent2, quiet):** everything right; IPU2 left as found; the display undisturbed.
+  - Colours: BT.601 and BT.709, video and full range, all within 3 of the reference (full range within 1); the byte order is the desktop's (a red square: bytes 254, 1, 0, 0).
+  - **No visible seams:** beside the tiles' edges the difference is the same as elsewhere (1080p 2x2 tiles: mean 1.47 against 1.23, none more than 3 out).
+  - Speed, the ARM only waiting: **720p 1:1 18.2 ms (55 a second); 720p → 1080p 38.1 ms (26 a second); 1080p 1:1 41.2 ms (24 a second); 1080p → 960x540 13.5 ms (74 a second).** About 50 megapixels a second written.
+  - **The ARM is left free:** copying memory at about 1 GB/s alone and the same while IPU2 converts.
+- Linux's drivers/gpu/ipu-v3 (6.8, from Ubuntu's linux-source package) was the reference for the registers, the channel parameter memory, the resizer and the conversion tables; none of its code is copied.
+
 ## hwvideo 0.6.1 (not released yet): checked on the Pi 4 under ROL (bcm2835-codec); HWVTest 0.1.8
 
 - **Checked on the owner's Pi 4 under ROL (TestAgent, 15–16 Dec; `IXFS:$.riscos.HardDisc4.Test.RHV4`).** HWVTest 0.1.7 (hwvideo 0.6): the device was found (`bcm2835-codec (/dev/video10)`) and 1080p decoded at 88 pictures a second unread, but every checked run got no pictures. Fixed and measured:
