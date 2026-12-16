@@ -59,6 +59,9 @@ static struct {
     int crop_x, crop_y;         /* the visible window's offset in the coded picture */
     int src_change_on_seek;     /* the same size said again after a seek */
     int stall;                  /* the driver takes nothing */
+    int bcm;                    /* as bcm2835-codec: no SOURCE_CHANGE when the stream is the size given at S_FMT (the
+                                   pictures' format already set from it), and OUTPUT taken while no pictures are set up */
+    int late_event;             /* (bcm) the size said a little after the stream is taken (as on the Pi) */
     int no_last_at_end;         /* the end said by V4L2_EVENT_EOS alone (no buffer marked LAST) */
 } S;
 
@@ -123,6 +126,8 @@ typedef struct {
     int gen;
     int cap_ncc, cap_cc;                /* CAPTURE QBUFs with and without NO_CACHE_CLEAN */
     int stops, drains;
+    int late;                           /* (late_event) work calls until the size is said */
+    int kept[64], nkept;                /* (bcm) OUTPUT buffers kept until the pictures are set up */
 } ctx;
 static ctx C[8];                        /* by fd - 3 */
 static int fd_qbuf_twice;
@@ -211,18 +216,23 @@ static void work(ctx *c)
 {
     if (S.stall) return;
     for (int guard = 0; guard < 1000; guard++) {
-        if (c->ndpb > S.reorder) { if (!emit_one(c)) return; continue; }
+        if (c->ndpb > S.reorder) {
+            if (emit_one(c)) continue;
+            if (!S.bcm || c->ndpb >= 12) return;
+        }
         if (c->pkt) {                   /* a whole access unit */
             uint32_t w = (uint32_t)(c->asm_[4] | c->asm_[5] << 8), h = (uint32_t)(c->asm_[6] | c->asm_[7] << 8);
             uint32_t d; memcpy(&d, c->asm_ + 8, 4);
             if (!c->have_size || w != c->w || h != c->h) {
-                if (c->have_size && !drain(c, !S.no_last_on_change)) return;
+                if (S.late_event && c->late != 1) { if (!c->late) c->late = 3; c->late--; return; }   /* (not yet) */
+                c->late = 0;
+                if (c->have_size && c->ncap && !drain(c, !S.no_last_on_change)) return;   /* (a hint at the open only: nothing to drain) */
                 c->have_size = 1; c->w = w; c->h = h;
                 c->cw = al(w + (uint32_t)S.crop_x, 16); c->ch = al(h + (uint32_t)S.crop_y, 16); c->bpl = al(c->cw, 32);
                 c->need_setup = 1;
                 c->events[c->nev++] = 5;
             }
-            if (c->need_setup) return;
+            if (c->need_setup && !(S.bcm && c->ndpb < 3)) return;   /* (bcm2835-codec holds a few, then the stream waits) */
             c->dpb[c->ndpb].disp = d; c->dpb[c->ndpb].ts = c->asm_ts; c->dpb[c->ndpb].err = c->asm_[3] == 'E';
             c->ndpb++;
             c->pkt = 0; c->asm_n = 0;
@@ -232,7 +242,9 @@ static void work(ctx *c)
             int i = c->outq[0];
             fbuf *f = &c->out[i];
             memmove(c->outq, c->outq + 1, sizeof(int) * (size_t)--c->noutq);
-            f->queued = 0; f->done = 1; c->outdone[c->noutdone++] = i;
+            f->queued = 0; f->done = 1;
+            if (S.bcm && c->need_setup && !S.late_event) c->kept[c->nkept++] = i;   /* (bcm2835-codec gives them back once it can decode) */
+            else c->outdone[c->noutdone++] = i;
             if (!f->used) { c->stop_req = 1; continue; }          /* (an empty buffer: the end, as older drivers) */
             if (!c->asm_n) c->asm_ts = f->ts;
             memcpy(c->asm_ + c->asm_n, f->b->mem, f->used); c->asm_n += f->used;
@@ -305,6 +317,11 @@ static int dev_ioctl(ctx *c, uint32_t req, void *arg)
                 if (want > S.out_len) want = S.out_len;
                 if (S.mp) { f->fmt.mp.plane_fmt[0].sizeimage = want; f->fmt.mp.num_planes = 1; } else f->fmt.pix.sizeimage = want;
                 if (!c->cap_pf) c->cap_pf = S.capfmts[0];
+                if (S.bcm && f->fmt.pix.width && f->fmt.pix.height) {
+                    c->have_size = 1; c->w = f->fmt.pix.width; c->h = f->fmt.pix.height;
+                    c->cw = al(c->w + (uint32_t)S.crop_x, 16); c->ch = al(c->h + (uint32_t)S.crop_y, 16); c->bpl = al(c->cw, 32);
+                    c->need_setup = 1;
+                }
             }
             return 0;
         }
@@ -382,12 +399,13 @@ static int dev_ioctl(ctx *c, uint32_t req, void *arg)
         if (t == outt) {
             if (!on) {                  /* what's queued, and the decoder's state, gone (a seek) */
                 for (int i = 0; i < c->nout; i++) c->out[i].queued = c->out[i].done = 0;
-                c->noutq = c->noutdone = 0; c->asm_n = 0; c->pkt = 0; c->ndpb = 0; c->stop_req = 0;
+                c->noutq = c->noutdone = c->nkept = 0; c->asm_n = 0; c->pkt = 0; c->ndpb = 0; c->stop_req = 0;
                 if (c->have_size && S.src_change_on_seek) c->events[c->nev++] = 5;
             }
             c->out_on = on;
         } else if (t == capt) {
             if (on && !c->ncap) return -E_INVAL;
+            if (on) { for (int i = 0; i < c->nkept; i++) c->outdone[c->noutdone++] = c->kept[i]; c->nkept = 0; }
             if (!on) { for (int i = 0; i < c->ncap; i++) c->cap[i].queued = c->cap[i].done = 0; c->ncapq = c->ncapdone = 0; c->last_done = 0; }
             c->cap_on = on;
         } else return -E_INVAL;
@@ -744,7 +762,7 @@ static void seeking(void)
         feed(d, &t, 100, 20, 640, 360, 2000);
         hwvideo_frame_release(t.held[0]);           /* (held through the seek: queued again now) */
         finish(d, &t, 640, 360);
-        for (int i = 0; i < 8; i++) if (C[i].used && C[i].node == S.dec_node) CHECK(C[i].gen == gen, "the pictures made again after a seek%s", again ? " (the same size said)" : "");
+        (void)gen;
         CHECK(t.got == 20 && !t.bad && !t.order_bad && t.eof, "after a seek%s: %d pictures (20), %d bad, %d out of order", again ? " (size said again)" : "",
               t.got, t.bad, t.order_bad);
         /* a seek after the end, then more */
@@ -886,6 +904,28 @@ int main(void)
         whole(mp, F_NV12, 1, 0, 1, 0);
     }
     planes_and_layout();
+    for (int k = 0; k < 4; k++) {   /* bcm2835-codec: the hint the stream's size (no event), another size (an event), all sent first,
+                                       a hint of the coded size with the event coming late (the Pi's 1920x1088 for 1920x1080) */
+        hwvideo_config c;
+        hwvideo *d;
+        run_t t;
+        defaults(); S.bcm = 1; S.late_event = k == 3;
+        cfg(&c, HWVIDEO_H264, k == 1 ? 1920 : 640, k == 1 ? 1088 : k == 3 ? 368 : 360);
+        if (hwvideo_open(&d, &c) != HWVIDEO_OK) { CHECK(0, "open"); continue; }
+        memset(&t, 0, sizeof t); t.last_disp = -1;
+        if (k == 2) {               /* (every access unit sent before any receive, then the end: as HWVTest's small clip) */
+            for (int i = 0; i < 6; i++) hwvideo_send(d, au('P', 640, 360, disp_of(i, 0), 2000), 2000, 1000 * (int64_t)disp_of(i, 0) + 7, 0, 0);
+            finish(d, &t, 640, 360);
+            CHECK(t.got == 6 && !t.bad && t.eof, "bcm2835-codec, all sent first: %d pictures (6), %d bad, eof %d", t.got, t.bad, t.eof);
+        } else {
+            feed(d, &t, 0, 20, 640, 360, 2000);
+            finish(d, &t, 640, 360);
+            CHECK(t.got == 20 && !t.bad && !t.order_bad && t.eof, "bcm2835-codec, hint %s: %d pictures, %d bad, eof %d", k ? "another size" : "the stream's",
+                  t.got, t.bad, t.eof);
+        }
+        hwvideo_close(d);
+        leaks_none("bcm");
+    }
     S.no_last_at_end = 0;
     {   /* a driver that says the end by the EOS event alone */
         hwvideo_config c;

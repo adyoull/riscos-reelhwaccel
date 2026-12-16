@@ -1,5 +1,18 @@
 # Changes
 
+## hwvideo 0.6.1 (not released yet): checked on the Pi 4 under ROL (bcm2835-codec); HWVTest 0.1.8
+
+- **Checked on the owner's Pi 4 under ROL (TestAgent, 15–16 Dec; `IXFS:$.riscos.HardDisc4.Test.RHV4`).** HWVTest 0.1.7 (hwvideo 0.6): the device was found (`bcm2835-codec (/dev/video10)`) and 1080p decoded at 88 pictures a second unread, but every checked run got no pictures. Fixed and measured:
+  - **No size event when the stream is the size given at the open:** bcm2835-codec sends no V4L2_EVENT_SOURCE_CHANGE then (its pictures' format is already right), and holds the stream until there are pictures to decode into. 0.6 waited for ever (1080p) or, once the driver had taken everything, took the end for an empty stream (360p). Now, once the driver has taken all that was sent, refuses more, or has the end, with no size said, the pictures are set up from G_FMT.
+  - **Every size event after set-up sets the pictures up again** (0.6 skipped one with the same coded size): bcm2835-codec ends the pictures before it with an empty LAST buffer, which 0.6 then took for the end (seen with 1920x1088 given for a 1920x1080 stream).
+  - Setting the pictures up at the open (as FFmpeg's v4l2_m2m does) was tried and dropped: with a size at the open other than the stream's, bcm2835-codec then sometimes never said the new size (18 of 80 runs got nothing).
+  - **The Pi's VideoCore is within rounding of FFmpeg, not exact** (as vcdec on native RISC OS: a few values 1 out). HWVTest 0.1.8 takes block-mean signatures (`expected.sig`, as VCDecTest) and counts such pictures "within rounding"; for a picture that differs it names the FFmpeg picture it's within rounding of.
+  - **Result (HWVTest 0.1.8, many runs):** 360p, 426x240, 1080p, 1080p holding three, 1080p fed as a player, three decoders in turn: every picture within rounding, in order. 1080p checked 41–46 pictures a second (the copy out of write-combined pictures), 88 unread; first picture 9–23 cs after the open.
+  - **Open (not ours, as far as can be told):** about 2–5% of runs on the short clips lose one of the first six access units: the driver gives back every stream buffer without error, but no picture comes for it, and the pictures after it are wrong until the next keyframe. Unchanged by a barrier after the copy, by starting the pictures before the stream, by using the stream buffers in turn, and by 25-a-second timestamps. Asked of ROL (LinuxCodec drives the same device the same way).
+- **Logs:** each set-up (`v4l2: pictures WxH FMT, lines of N, N buffers of N bytes (write-combined|cacheable), visible WxH at X,Y[, without a size event]`) and at close the pictures given, any the driver marked in error or empty, stream buffers back in error, set-ups, and any access unit (of the first 512) whose picture never came.
+- **Fake:** bcm2835-codec's ways (no event for the open's size; the stream held until pictures are set up; a late event). Mutants: no fallback, no fallback on a refused send, and skipping same-size events all caught; the fallback taken before every buffer is back survives (it only sets up sooner).
+- **HWVTest 0.1.8:** `-w file` (the first picture as I420), `expected.sig`, `-b v4l2`.
+
 ## hwvideo 0.6 (not released yet): Linux's own decoders under RISC OS on Linux (v4l2); HWVTest 0.1.7
 
 - **The owner's aim:** under ROL, hardware decoding on whatever machine ROL runs on (Pi 4 and 5, Windows Dev Kit 2023, Pinebooks), not only the Pi 4. So hwvideo now asks Linux, not the board: each `/dev/video*` is asked what it is (QUERYCAP: a memory-to-memory device) and what it takes (ENUM_FMT: H.264 or HEVC on its OUTPUT side, I420 or NV12 on its CAPTURE side).

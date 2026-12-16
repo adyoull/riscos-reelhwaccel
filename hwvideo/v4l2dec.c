@@ -18,7 +18,9 @@
  *    in several if bigger than one; its timestamp a count (tv_sec), the
  *    pts kept here, as the driver copies the timestamp to the picture;
  *  - V4L2_EVENT_SOURCE_CHANGE says the stream's size: the CAPTURE side is
- *    set up then (G_FMT, I420 if it has it else NV12, the visible window
+ *    set up then (or, (0.6) if the driver has taken all that was sent and
+ *    said nothing, from G_FMT: bcm2835-codec says nothing when the stream
+ *    is the size given at the open) (G_FMT, I420 if it has it else NV12, the visible window
  *    from G_SELECTION, V4L2_CID_MIN_BUFFERS_FOR_CAPTURE plus what the
  *    program may hold), its buffers mapped, queued and streamed. A later
  *    change of size: the pictures before it (to the one marked LAST) are
@@ -197,6 +199,15 @@ struct v4l2dec {
     uint32_t pixfmt, coded_w, coded_h, bpl, vis_x, vis_y, vis_w, vis_h;
     int extra;                               /* CAPTURE buffers beyond the driver's minimum (the program's) */
     uint32_t seq;
+    uint32_t sent;                           /* access units sent since the open or a seek */
+    int sent_event;                          /* the driver has said a size (V4L2_EVENT_SOURCE_CHANGE) */
+    int no_event;                            /* the pictures set up without a SOURCE_CHANGE (bcm2835-codec) */
+    int refused;                             /* a send refused for want of a buffer since the open or a seek */
+    void (*log)(void *, const char *);
+    void *log_handle;
+    unsigned n_given, n_error, n_empty, n_setups;  /* for the close line */
+    unsigned n_out_error;                    /* stream buffers the driver gave back marked in error */
+    uint8_t back[NPTS];                      /* a picture has come back with this timestamp (the first NPTS sent) */
     int64_t pts[NPTS];
     int dead;
     char name[64];
@@ -405,10 +416,20 @@ static int setup_capture(v4l2dec *x)
     if ((r = streamon(x, x->cap_t, 1)) < 0) return fail(x, "starting the pictures", r);
     x->state = 1;
     x->change = 0;
+    x->n_setups++;
+    if (x->log) {
+        char t[200];
+        snprintf(t, sizeof t, "v4l2: pictures %ux%u %.4s, lines of %u, %u buffers of %u bytes (%s), visible %ux%u at %u,%u%s",
+                 (unsigned)x->coded_w, (unsigned)x->coded_h, (const char *)&x->pixfmt, (unsigned)x->bpl, s->n, (unsigned)s->b[0].len,
+                 x->noncoherent ? "cacheable" : "write-combined", (unsigned)x->vis_w, (unsigned)x->vis_h, (unsigned)x->vis_x,
+                 (unsigned)x->vis_y, x->state == 1 && !x->sent_event ? ", without a size event" : "");
+        x->log(x->log_handle, t);
+    }
     return HWVIDEO_OK;
 }
 
-int v4l2dec_open(v4l2dec **out, int codec, int width, int height, int out_buffers, char *why, size_t whylen)
+int v4l2dec_open(v4l2dec **out, int codec, int width, int height, int out_buffers, void (*log)(void *, const char *), void *log_handle,
+                 char *why, size_t whylen)
 {
     v4l2dec *x;
     struct v_format f;
@@ -423,6 +444,7 @@ int v4l2dec_open(v4l2dec **out, int codec, int width, int height, int out_buffer
     if (!(x->dev = calloc(1, sizeof *x->dev))) { xclose(fd); free(x); snprintf(why, whylen, "out of memory"); return HWVIDEO_ERROR; }
     x->dev->fd = fd; x->dev->refs = 1;
     x->mp = mp; x->codec = codec;
+    x->log = log; x->log_handle = log_handle;
     x->out_t = mp ? T_OUTPUT_MPLANE : T_OUTPUT;
     x->cap_t = mp ? T_CAPTURE_MPLANE : T_CAPTURE;
     x->extra = (out_buffers > 0 ? out_buffers : 2) + 1;
@@ -466,6 +488,7 @@ static void reap_output(v4l2dec *x)
         struct v_plane pl;
         buf_init(x, &b, &pl, x->out_t, 0);
         if (xioctl(x->dev->fd, VIDIOC_DQBUF, &b) < 0) return;
+        if (b.flags & FLAG_ERROR) x->n_out_error++;
         if (b.index < (uint32_t)x->nout) x->out[b.index].busy = 0;
     }
 }
@@ -503,19 +526,14 @@ static int events(v4l2dec *x)
         if (xioctl(x->dev->fd, VIDIOC_DQEVENT, &e) < 0) break;
         if (e.type == EVENT_EOS) x->eos_event = 1;
         else if (e.type == EVENT_SOURCE_CHANGE) {
+            x->sent_event = 1;
             if (x->state == 0) {
                 int r = setup_capture(x);
                 if (r != HWVIDEO_OK) return r;
-            } else {
-                /* (the same size again, as some drivers say after a seek: nothing to do) */
-                struct v_format f;
-                memset(&f, 0, sizeof f);
-                f.type = x->cap_t;
-                if (xioctl(x->dev->fd, VIDIOC_G_FMT, &f) == 0 && f.fmt.pix.width == x->coded_w && f.fmt.pix.height == x->coded_h &&
-                    fmt_bpl(x, &f) == x->bpl && f.fmt.pix.pixelformat == x->pixfmt)
-                    continue;
+            } else
+                /* (set up again even for the same format: the visible window may differ, and bcm2835-codec ends the
+                   pictures before it with an empty LAST buffer, which must not be taken for the end) */
                 x->change = 1;
-            }
         }
     }
     return HWVIDEO_OK;
@@ -533,9 +551,10 @@ int v4l2dec_send(v4l2dec *x, const void *data, size_t len, int64_t pts)
     for (int i = 1; i < x->nout; i++) if (x->out[i].len < blen) blen = x->out[i].len;
     need = (uint32_t)((len + blen - 1) / blen);
     if (need > (uint32_t)x->nout) { snprintf(x->err, sizeof x->err, "%s: a packet of %u bytes: more than its buffers hold", x->name, (unsigned)len); return HWVIDEO_ERROR; }
-    if ((uint32_t)free_out(x) < need) return HWVIDEO_AGAIN;
+    if ((uint32_t)free_out(x) < need) { x->refused = 1; return HWVIDEO_AGAIN; }
     if (++x->seq == 0) x->seq = 1;              /* (0: no timestamp) */
     x->pts[x->seq & (NPTS - 1)] = pts;
+    x->sent++;
     while (len) {
         uint32_t n = len > blen ? blen : (uint32_t)len;
         int r = queue_out(x, p, n, x->seq);
@@ -579,8 +598,21 @@ int v4l2dec_receive(v4l2dec *x, v4l2dec_picture *p)
     if (x->eos && !x->stop_sent && give_end(x) < 0) return HWVIDEO_ERROR;
     if ((r = events(x)) != HWVIDEO_OK) return r;
     if (x->state == 2) return HWVIDEO_EOF;
+    if (x->state == 0 && x->sent && (free_out(x) == x->nout || x->refused || x->eos)) {
+        /* the driver has taken all that was sent, or has no room for more, or has the end, and has said no
+           size: bcm2835-codec says none when the stream's size is the one given at the open (the pictures'
+           format is already right; it holds the stream until there are pictures to decode into), so set up
+           from it, as FFmpeg's v4l2_m2m does at its open */
+        struct v_format f;
+        memset(&f, 0, sizeof f);
+        f.type = x->cap_t;
+        if (xioctl(x->dev->fd, VIDIOC_G_FMT, &f) == 0 && f.fmt.pix.width && f.fmt.pix.height) {
+            if ((r = setup_capture(x)) != HWVIDEO_OK) return r;
+            x->no_event = 1;
+        }
+    }
     if (x->state == 0) {
-        /* (the end before any size: nothing decodable, once the driver has taken it all) */
+        /* (the end before any size: nothing decodable) */
         if (x->stop_sent && (x->eos_event || free_out(x) == x->nout)) { x->state = 2; return HWVIDEO_EOF; }
         return HWVIDEO_AGAIN;
     }
@@ -620,6 +652,7 @@ int v4l2dec_receive(v4l2dec *x, v4l2dec_picture *p)
             goto picture;
         }
         if (!used || (b.flags & FLAG_ERROR)) {  /* (nothing to show: straight back) */
+            if (b.flags & FLAG_ERROR) x->n_error++; else x->n_empty++;
             if ((r = qbuf_cap(x, (int)b.index)) < 0) return fail(x, "queueing a picture again", r);
             continue;
         }
@@ -643,6 +676,8 @@ picture:
             p->strides[1] = p->strides[2] = (int)cs;
         }
         p->set = s; p->index = (int)b.index;
+        x->n_given++;
+        if (ts && ts <= NPTS) x->back[ts - 1] = 1;
         s->b[b.index].held = 1;
         s->refs++;
         if (x->change == 2) {                   /* (the last picture of the old size given: the new size now) */
@@ -674,6 +709,7 @@ int v4l2dec_flush(v4l2dec *x)
     for (int i = 0; i < x->nout; i++) x->out[i].busy = 0;
     if ((r = streamon(x, x->out_t, 1)) < 0) return fail(x, "starting the stream again", r);
     x->eos = x->stop_sent = x->stop_empty = x->eos_event = 0;
+    x->sent = 0; x->refused = 0;
     if (x->set) {
         streamon(x, x->cap_t, 0);
         if (x->change) return setup_capture(x);
@@ -688,6 +724,17 @@ int v4l2dec_flush(v4l2dec *x)
 void v4l2dec_close(v4l2dec *x)
 {
     if (!x) return;
+    if (x->log && x->dev) {
+        char t[300];
+        int n = snprintf(t, sizeof t, "v4l2: %u pictures given; %u the driver marked in error, %u empty (passed over); %u stream buffers "
+                         "back in error; pictures set up %u times", x->n_given, x->n_error, x->n_empty, x->n_out_error, x->n_setups);
+        if (x->n_setups == 1 && !x->change) {   /* (access units, by number from 1, whose picture never came: of the first 512) */
+            int k = 0;
+            for (uint32_t i = 1; i <= x->seq && i <= NPTS && n < (int)sizeof t - 12; i++)
+                if (!x->back[i - 1]) n += snprintf(t + n, sizeof t - (size_t)n, "%s%u", k++ ? "," : "; no picture for access unit ", (unsigned)i);
+        }
+        x->log(x->log_handle, t);
+    }
     if (x->dev) {
         streamon(x, x->out_t, 0);
         if (x->set) streamon(x, x->cap_t, 0);

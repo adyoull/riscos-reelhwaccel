@@ -33,6 +33,9 @@ $FFMPEG -v error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -frames:v 150 -c
   -level 4.1 -crf 26 -bf 3 -g 50 -pix_fmt yuv420p -f h264 "$C/hd/h264"
 for c in small odd hd; do
   $FFMPEG -v error -y -f h264 -i "$C/$c/h264" -f framecrc -pix_fmt yuv420p "$C/$c/crc"
+  # (0.1.8) block-mean signatures: "within rounding" (the Pi's VideoCore isn't always bit-exact)
+  dims=$(grep '^#dimensions 0:' "$C/$c/crc" | sed 's/.*: *//')
+  $FFMPEG -v error -f h264 -i "$C/$c/h264" -f rawvideo -pix_fmt yuv420p - | python3 "$TOP/tools/mmaldecode/mksig.py" ${dims%x*} ${dims#*x} > "$C/$c/sig"
 done
 mkdir -p "$TOP/dist"
 rm -f "$TOP/dist/HWVTest-$V.zip"

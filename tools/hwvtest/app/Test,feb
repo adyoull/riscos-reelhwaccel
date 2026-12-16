@@ -2,7 +2,8 @@
 | decode them, on this machine's hardware decoder (the VideoCore on a Pi;
 | the VPU on an ARMX6, with NXP's vpu_fw_imx6q in this directory; under
 | RISC OS on Linux, Linux's own decoder), every
-| picture checked against FFmpeg's. The 1080p clip again with frames held
+| picture checked against FFmpeg's (the Pi's VideoCore, under RISC OS on
+| Linux, within rounding of it). The 1080p clip again with frames held
 | three at a time, and once unread (-n: the decoding alone timed). Then
 | three decoders in turn (-r 3), the firmware kept running between them,
 | and again with ReelHWAccel$CODAKeep 0 (loaded each time), to compare
@@ -17,14 +18,14 @@ RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it
 Set HWVTest$Dir <Obey$Dir>
 IfThere <HWVTest$Dir>.vpu_fw_imx6q Then Set ReelHWAccel$CODAFirmware <HWVTest$Dir>.vpu_fw_imx6q
 WimpSlot -min 32768K -max 32768K
-Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.small.h264 <HWVTest$Dir>.clips.small.crc
-Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.odd.h264 <HWVTest$Dir>.clips.odd.crc
-Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
-Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -H <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.small.h264 <HWVTest$Dir>.clips.small.crc <HWVTest$Dir>.clips.small.sig
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.odd.h264 <HWVTest$Dir>.clips.odd.crc <HWVTest$Dir>.clips.odd.sig
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -H <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -n <HWVTest$Dir>.clips.hd.h264
-Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -r 3 -m 30 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -r 3 -m 30 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
 Set ReelHWAccel$CODAKeep 0
-Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -r 3 -m 30 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -r 3 -m 30 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
 Unset ReelHWAccel$CODAKeep
-Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -S n <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
-Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -S k <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -S n <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -S k <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig

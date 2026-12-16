@@ -30,7 +30,8 @@ typedef struct {
 const char *v4l2dec_why_not(int codec);
 
 /* results are hwvideo's (HWVIDEO_OK, _AGAIN, _EOF, _ERROR, _UNSUPPORTED, _EINVAL) */
-int v4l2dec_open(v4l2dec **out, int codec, int width, int height, int out_buffers, char *why, size_t whylen);
+int v4l2dec_open(v4l2dec **out, int codec, int width, int height, int out_buffers, void (*log)(void *, const char *),
+                 void *log_handle, char *why, size_t whylen);
 int v4l2dec_send(v4l2dec *x, const void *data, size_t len, int64_t pts);
 int v4l2dec_send_eos(v4l2dec *x);
 int v4l2dec_receive(v4l2dec *x, v4l2dec_picture *p);

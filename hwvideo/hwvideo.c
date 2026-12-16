@@ -241,7 +241,7 @@ static int open_backend(hwvideo *d, const backend_t *b, char *why, size_t whylen
         return r;
     }
     case HWVIDEO_BACKEND_V4L2: {
-        int r = v4l2dec_open(&d->v4, d->c.codec, d->c.width, d->c.height, d->c.out_buffers, why, whylen);
+        int r = v4l2dec_open(&d->v4, d->c.codec, d->c.width, d->c.height, d->c.out_buffers, d->c.log, d->c.log_handle, why, whylen);
         if (r != HWVIDEO_OK) {
             char t[300];
             snprintf(t, sizeof t, "v4l2: %s", why);
