@@ -24,6 +24,8 @@ ${CROSS}gcc $F -static -o "$TMP/hwvtest.elf" "$HERE/hwvtest.c" "$TMP/hwvideo.o" 
 "$ELF2AIF" -e "$TMP/hwvtest.elf" "$TMP/HWVTest/hwvtest,ff8" >/dev/null
 [ -z "${KEEP_ELF:-}" ] || { mkdir -p "$KEEP_ELF"; cp "$TMP/hwvtest.elf" "$KEEP_ELF/"; }   # for ci/checks.sh
 cp "$HERE"/app/* "$TMP/HWVTest/"
+"$TOP/hwvideo/ipum/build.sh" "$TMP/ipum" >/dev/null   # (0.1.18) the HWVideoIPU module: IPU2's interrupt for -g
+cp "$TMP/ipum/HWVideoIPU,ffa" "$TMP/HWVTest/"
 C="$TMP/HWVTest/clips"
 mkdir -p "$C/small" "$C/odd" "$C/hd"
 $FFMPEG -v error -y -f lavfi -i testsrc2=size=640x360:rate=25 -frames:v 60 -c:v libx264 -profile:v main -bf 2 -g 20 \

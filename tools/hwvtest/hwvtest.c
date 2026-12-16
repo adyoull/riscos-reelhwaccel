@@ -46,7 +46,7 @@
 #include "../../hwvideo/hwvideo.h"
 #include "../../hwvideo/ipu.h"
 
-#define HWVTEST_VERSION "0.1.17"
+#define HWVTEST_VERSION "0.1.18"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -196,6 +196,7 @@ static int close_to(const uint8_t *p, int w, int h, int j)
 static int rgb_w, rgb_h, rgb_n, rgb_checked, rgb_worst, rgb_refused, rgb_wx, rgb_wy, rgb_wc, rgb_got, rgb_want;
 static const char *rgb_dump;
 static int rgb_along;                         /* (0.1.16) -A */
+static int rgb_by_module;                     /* (0.1.18) HWVideoIPU's poll word there at the first start */
 static hwvideo_frame *rgb_held;               /* (-A) the frame being converted */
 static uint32_t rgb_wait_cs;                  /* (-A) time spent waiting for IPU2 to finish */
 static uint32_t rgb_cs, rgb_polls;
@@ -290,6 +291,7 @@ static int rgb_one(hwvideo_frame *fr, const uint8_t *i420, int iw, int ih)
         if (!rgb_mem && !(rgb_mem = hwvideo_rgb_alloc((size_t)rgb_w * rgb_h * 4))) {
             say("RGB: no memory for it (%s)\n", hwvideo_rgb_error()); rgb_refused = 1; return 0;
         }
+        if (!rgb_n && !rgb_held) rgb_by_module = hwvideo_rgb_pollword() != NULL;
         if ((r = hwvideo_frame_to_rgb_start(fr, rgb_mem, rgb_w * 4, rgb_w, rgb_h, 0)) != HWVIDEO_OK) {
             say("RGB: not in hardware (%d: %s)\n", r, hwvideo_rgb_error()); rgb_refused = 1; return 0;
         }
@@ -300,6 +302,7 @@ static int rgb_one(hwvideo_frame *fr, const uint8_t *i420, int iw, int ih)
         say("RGB: no memory for it (%s)\n", hwvideo_rgb_error()); rgb_refused = 1; return 0;
     }
     t0 = now_cs();
+    if (!rgb_n) rgb_by_module = hwvideo_rgb_pollword() != NULL;
     if ((r = hwvideo_frame_to_rgb_start(fr, rgb_mem, rgb_w * 4, rgb_w, rgb_h, 0)) != HWVIDEO_OK) {
         say("RGB: not in hardware (%d: %s)\n", r, hwvideo_rgb_error()); rgb_refused = 1; return 0;
     }
@@ -505,6 +508,8 @@ int probe_main(int argc, char **argv)
             nskipped = (int)st.skipped;
             say("Skipped: %d pictures (not decoded)\n", nskipped);
         }
+        if (rgb_w && rgb_n)
+            say("RGB: the tiles started by %s\n", rgb_by_module ? "HWVideoIPU's interrupt (IPU2's end of frame)" : "polling (no HWVideoIPU)");
         if (rgb_w && rgb_n && rgb_along)
             say("RGB (IPU2, alongside decoding): %d pictures converted to %dx%d; %u cs in all waiting for IPU2 to finish (%u polls)\n",
                 rgb_n, rgb_w, rgb_h, (unsigned)rgb_wait_cs, (unsigned)rgb_polls);

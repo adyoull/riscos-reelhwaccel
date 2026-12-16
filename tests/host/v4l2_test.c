@@ -491,6 +491,7 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
 uint32_t hwv_coda_read(uint32_t addr) { (void)addr; abort(); }
 void hwv_coda_write(uint32_t addr, uint32_t v) { (void)addr; (void)v; abort(); }
 void hwv_coda_call(uint32_t fn, uint32_t r0, uint32_t r1) { (void)fn; (void)r0; (void)r1; abort(); }
+void hwv_coda_copy(void *dst, const void *src, uint32_t n) { (void)dst; (void)src; (void)n; abort(); }
 
 /* ---- the stream ---- */
 static uint8_t *au(int kind, int w, int h, uint32_t disp, uint32_t len)

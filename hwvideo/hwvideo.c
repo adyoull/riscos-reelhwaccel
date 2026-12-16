@@ -674,6 +674,7 @@ int hwvideo_rgb_poll(void)
 }
 
 void hwvideo_rgb_stop(void) { ipu_stop(); }
+volatile const uint32_t *hwvideo_rgb_pollword(void) { return ipu_pollword(); }
 const char *hwvideo_rgb_error(void) { return rgb_err; }
 
 void *hwvideo_rgb_alloc(size_t size)

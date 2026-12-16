@@ -1,5 +1,26 @@
 # Changes
 
+## devkit 0.2.45 (r91): hwvideo 0.8 and the HWVideoIPU module: IPU2's interrupt starts the tiles; HWVTest 0.1.18
+
+- **Asked by riscos-ffmpeg** (Reel null-polls 7,000–14,000 times a second while IPU2 converts), and agreed by the owner.
+- **HWVideoIPU** (`hwvideo/ipum/`, in the devkit's `modules/` and HWVTest's zip): a small freestanding module, built as hevchw/module (no relocations).
+  - **The interrupt:** it claims IPU2's "sync" interrupt (GIC_SPI 8, ID 40, from Linux's imx6q.dtsi). It finds RISC OS's device number by claiming and enabling each candidate in turn and keeping only the one that turns on ID 40 at the GIC; nothing someone else had enabled is ever disabled. On the ARMX6 that's device 40.
+  - **What the handler does:** when both channels of a tile have ended, it carries out the next tile's register writes; after the last tile it gives IPU2 up and sets a poll word.
+  - **Hangs:** a ticker (10 cs) gives up a conversion whose tile hasn't ended in a second.
+  - `*HWVideoIPU` shows the device number and counts.
+  - Not yet allocated by ROOL: the module and command name, and the error numbers &81A5C0–C1 (provisional).
+- **hwvideo 0.8:**
+  - A conversion is now written out first as a list of register operations, tile by tile (`hwvideo/ipum.h`). With the module loaded (found by OS_Module 18, its magic, version and "ready"), the list is copied into the module's workspace and the module runs it. Without it, `hwvideo_rgb_poll` runs it as before.
+  - `hwvideo_rgb_pollword()` gives the module's poll word (in the RMA), for Wimp_Poll with bit 22, or NULL without the module. `hwvideo_rgb_poll` says how a conversion ended and clears the word.
+  - `hwvideo_rgb_stop` with the module: finished at the tile's end by the module; reset if it doesn't come.
+- **On the ARMX6 (HWVTest 0.1.18, TestAgent2):**
+  - The module found device 40.
+  - 810 conversions ran by its interrupt (2,610 tiles, 5,217 interrupts, none unexpected, none given up). Every picture was within 4 of floating point, and every decode exactly FFmpeg's.
+  - Speeds by interrupt: 1080p to 1920x1080 41.9 ms, to 1280x720 27.3 ms, to 640x360 16.8 ms. With decoding alongside, 15.6–15.7 a second, as when polled.
+  - RMKill and RMLoad worked between programs, which fell back to polling while it was out. The desktop was fine throughout.
+- **Tests:** the module's core is compiled into coda_test (IPUM_HOST): its interrupt is raised when the fake IPU2 ends a tile with INT_CTRL_1 letting it through, and its ticker runs every ten clock reads. Covered: conversions at 4 sizes with nothing polled (the poll word only), a hang given up by the ticker (IPU2 reset after), a stop, and a module that isn't ready. Mutants caught: finishing at one channel's end, no poll word, no timeout, the word not cleared, INT_CTRL_1 not set, or not cleared at the finish, no reset after a hang, a stop ignored. One survives: the handler not clearing the end bits itself, which the next tile's writes clear anyway.
+- **HWVTest 0.1.18:** says whether the tiles were started by HWVideoIPU's interrupt or by polling. The zip has the module (RMLoad it).
+
 ## devkit 0.2.44 (r90): hwvideo 0.7.1, IPU2's tiles moved on while the program waits in the decoder; HWVTest 0.1.17
 
 - **Asked by riscos-ffmpeg** (Reel with IPU2 at 1080p: each conversion took 70–104 ms instead of about 35, because Reel's main thread was inside h264_reelhw's receive_frame, which loops while the VPU's input is full, and nothing started the next tile). **hwvideo_send, hwvideo_receive and coda's catch-up wait now move a conversion under way on** (one register read when nothing is due). A hang seen there is kept for the program's next `hwvideo_rgb_poll`.

@@ -442,9 +442,37 @@ static void ip_reset(void)
     CM(0x8000) = 0x2f;                         /* (IDMAC_CONF as the ARMX6's) */
 }
 
+/* ---- (hwvideo 0.8) the HWVideoIPU module's core, as its interrupt handler and ticker would run it: its
+   workspace in host memory (reached directly), the interrupt when the fake IPU2 ends a tile with INT_CTRL_1
+   letting it through, the ticker every ten looks at the clock (ip_advance: time for the fake, since the program
+   then only reads the module's state) ---- */
+#define IPUM_HOST
+#include "../../hwvideo/ipum/ipum.c"
+static ipum_ws *modws;
+static int adv_count, stop_advances;          /* (stop_advances: the clock read moves the fake, for a stop's wait) */
+static int in_modws(uint32_t a) { return modws && a >= (uint32_t)(uintptr_t)modws && a < (uint32_t)(uintptr_t)modws + sizeof *modws; }
+static void ip_advance(void)
+{
+    if (!modws) return;
+    if (++adv_count % 10 == 0) ipum_tick(modws);
+    if (ip.busy && ip.hang) ip.wedged = 1;
+    if (ip.busy && !ip.wedged && ip.countdown-- <= 0) {
+        if (!ip.out_done) { CM(0x200) |= 1u << 22; ip.out_done = 1; ip.countdown = ip.lag; }
+        if (ip.out_done && ip.countdown <= 0) { CM(0x200) |= 1u << 11; ip.busy = 0; ip.out_done = 0; }
+    }
+    if (CM(0x200) & CM(0x03c)) ipum_irq(modws);  /* (the line is level: raised while a bit it lets through is set) */
+}
+
+void hwv_coda_copy(void *dst, const void *src, uint32_t n)
+{
+    CHECK(in_modws((uint32_t)(uintptr_t)dst) && in_modws((uint32_t)(uintptr_t)dst + n - 1), "a copy outside the module's workspace");
+    memcpy(dst, src, n);
+}
+
 uint32_t hwv_coda_read(uint32_t a)
 {
     uint32_t p = a - LOG;
+    if (in_modws(a)) return *(volatile uint32_t *)(uintptr_t)a;
     if (p >= 0x02040000u && p < 0x0207C000u) return vpu_access(p - 0x02040000u, 0, 0);
     if (p == 0x020C4000u + 0x80) return m.ccgr6;
     if (p == 0x020C8000u + 0x140) return m.pmu_core;
@@ -459,6 +487,7 @@ uint32_t hwv_coda_read(uint32_t a)
 void hwv_coda_write(uint32_t a, uint32_t v)
 {
     uint32_t p = a - LOG;
+    if (in_modws(a)) { *(volatile uint32_t *)(uintptr_t)a = v; return; }
     if (a == STUB || a == STUB + 4) { CHECK(stub_live && v == 0xe1a0f00eu, "the pools' handler"); return; }
     if (p >= 0x02040000u && p < 0x0207C000u) { vpu_access(p - 0x02040000u, 1, v); return; }
     if (p == 0x020C4000u + 0x80) { m.ccgr6 = v; return; }
@@ -486,10 +515,11 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
     static _kernel_oserror err = { 1, "fake error" };
     uint32_t *b = (uint32_t *)(uintptr_t)r->r[1];
     switch (n) {
-    case 0x42: r->r[0] = (long)(now++); return NULL;
+    case 0x42: if (stop_advances) ip_advance(); r->r[0] = (long)(now++); return NULL;
     case 0x1E:
         if (r->r[0] == 18) {                 /* no VCHIQ (not a Pi) nor NativeSupport (not RISC OS on Linux), unless asked */
             const char *nm = (const char *)(uintptr_t)r->r[1];
+            if (modws && !strcmp(nm, IPUM_NAME)) { r->r[4] = (long)(uintptr_t)modws; return NULL; }
             return (m.pi && !strcmp(nm, "VCHIQ")) || (m.rol && !strcmp(nm, "NativeSupport")) ? NULL : &err;
         }
         if (r->r[0] == 6) { CHECK(!stub_live, "a second handler"); stub_live = 1; r->r[2] = (long)STUB; return NULL; }
@@ -699,7 +729,7 @@ static int rgb_done(int *polls)
 {
     int r;
     *polls = 0;
-    while ((r = hwvideo_rgb_poll()) == 0 && ++*polls < 100000) {}
+    while ((r = hwvideo_rgb_poll()) == 0 && ++*polls < 100000) ip_advance();
     return r;
 }
 
@@ -859,6 +889,63 @@ static void rgb_tests(void)
             CHECK(worst <= 4, "hwvideo_rgb_alloc's memory: worst %d", worst);
         }
         hwvideo_rgb_free(mem);
+    }
+    {   /* (0.8) with the HWVideoIPU module: its interrupt starts the tiles (the program only looks at the module's
+           state), the poll word set when one ends and cleared by the poll; the same pictures; a hang given up by its
+           ticker (IPU2 reset after); a stop finished at the tile's end; not used when it says it isn't ready */
+        static const struct { int ow, oh; int tiles; } mc[4] = { { 1920, 1080, 4 }, { 216, 120, 1 }, { 432, 240, 1 }, { 1368, 768, 2 } };
+        /* (216x120 shrinks: the read ends after the write, so finishing at the write's end would stop the read part way) */
+        volatile const uint32_t *pw;
+        modws = calloc(1, sizeof *modws);
+        modws->magic = IPUM_MAGIC; modws->version = IPUM_VERSION; modws->ready = 1;
+        pw = hwvideo_rgb_pollword();
+        CHECK(pw == &modws->pollword, "the module's poll word: %p", (void *)pw);
+        for (int i = 0; i < 4; i++) {
+            int t0 = ip.tiles, m0 = (int)modws->tiles_run, set_seen = 0, worst2;
+            double mean2;
+            memset(scr, 0x55, 1920 * 1080 * 4);
+            CHECK(hwvideo_frame_to_rgb_start(f, scr, mc[i].ow * 4, mc[i].ow, mc[i].oh, 0) == HWVIDEO_OK, "module %dx%d: not started", mc[i].ow, mc[i].oh);
+            CHECK(*pw == 0 && modws->state == IPUM_RUNNING, "module %dx%d: poll word %u, state %u at the start", mc[i].ow, mc[i].oh, *pw, modws->state);
+            for (int n = 0; n < 100000 && !*pw; n++) ip_advance();    /* (nothing polled: the interrupts alone) */
+            set_seen = *pw != 0;
+            r = hwvideo_rgb_poll();
+            mean2 = rgb_check(f, scr, mc[i].ow * 4, mc[i].ow, mc[i].oh, 0, 0, &worst2);
+            CHECK(set_seen && r == 1 && *pw == 0 && ip.tiles - t0 == mc[i].tiles && (int)modws->tiles_run - m0 == mc[i].tiles &&
+                  worst2 <= 4 && mean2 < 1.0 && CM(0x000) == 0 && IC(0x000) == 0 && !(CM(0x03c) & ((1u << 11) | (1u << 22))),
+                  "module %dx%d: word %d, poll %d, %d tiles (%d by the module), worst %d, IPU2 %X/%X, INT_CTRL %X", mc[i].ow, mc[i].oh,
+                  set_seen, r, ip.tiles - t0, (int)modws->tiles_run - m0, worst2, (unsigned)CM(0x000), (unsigned)IC(0x000), (unsigned)CM(0x03c));
+        }
+        {   /* a hang: the module's ticker gives up within its timeout; the poll says so; IPU2 reset; then fine again */
+            int resets0 = ip.resets;
+            CHECK(hwvideo_frame_to_rgb_start(f, scr, 1920 * 4, 1920, 1080, 0) == HWVIDEO_OK, "module hang: not started");
+            ip.hang = 1;
+            for (int n = 0; n < 1000 && !*pw; n++) ip_advance();
+            ip.hang = 0;
+            r = hwvideo_rgb_poll();
+            CHECK(*pw == 0 && r == HWVIDEO_ERROR && modws->hangs == 1 && ip.resets == resets0 + 1 && !ip.wedged && CM(0x000) == 0,
+                  "module hang: poll %d, %u hangs, %d resets", r, modws->hangs, ip.resets - resets0);
+            CHECK(hwvideo_frame_to_rgb_start(f, scr, 432 * 4, 432, 240, 0) == HWVIDEO_OK && rgb_done(&polls) == 1, "module, after the hang: %s",
+                  hwvideo_rgb_error());
+        }
+        {   /* stopped part way: finished at the tile's end by the module (the stop waits, the clock moving the fake) */
+            int t0;
+            CHECK(hwvideo_frame_to_rgb_start(f, scr, 1920 * 4, 1920, 1080, 0) == HWVIDEO_OK, "module stop: not started");
+            t0 = ip.tiles;
+            stop_advances = 1;
+            hwvideo_rgb_stop();
+            stop_advances = 0;
+            CHECK(modws->state == IPUM_IDLE && modws->result == IPUM_STOPPED && ip.tiles - t0 == 0 && !ip.wedged && CM(0x000) == 0 &&
+                  *pw == 0 && hwvideo_rgb_poll() == 1, "module stop: state %u, result %u, %d more tiles", modws->state, modws->result, ip.tiles - t0);
+        }
+        {   /* a module that isn't ready (no interrupt): not used, polled as before */
+            int m0 = (int)modws->tiles_run;
+            modws->ready = 0;
+            CHECK(!hwvideo_rgb_pollword(), "a module not ready: its poll word given");
+            CHECK(hwvideo_frame_to_rgb_start(f, scr, 1920 * 4, 1920, 1080, 0) == HWVIDEO_OK && rgb_done(&polls) == 1 && (int)modws->tiles_run == m0,
+                  "a module not ready: used (%d tiles)", (int)modws->tiles_run - m0);
+        }
+        free(modws);
+        modws = NULL;
     }
     {   /* the frame found from its Y plane (an AVFrame's data[0] with h264_reelhw's zero_copy); not once released */
         const uint8_t *pp[3];

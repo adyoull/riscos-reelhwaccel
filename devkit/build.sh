@@ -7,7 +7,7 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOP=$(cd "$HERE/.." && pwd)
 . "$TOP/common/toolchain.sh"
-V=${1:-0.2.44}
+V=${1:-0.2.45}
 TMP=$(mktemp -d)
 D=$TMP/riscos-reelhwaccel-devkit-$V
 mkdir -p "$D/include" "$D/lib" "$D/ffmpeg"
@@ -22,6 +22,9 @@ cp "$TOP/hevcdec/hwhevcdec.h" "$TOP/hevcdec/hevc_ctrls.h" "$D/include/"
 CROSS=$CROSS "$TOP/hwvideo/build.sh" "$TMP/wbuild"       # (0.2.33) hwvideo: one interface over both
 cp "$TMP/wbuild/libhwvideo.a" "$D/lib/"
 cp "$TOP/hwvideo/hwvideo.h" "$D/include/"
+mkdir -p "$D/modules"                                    # (0.2.45) HWVideoIPU: IPU2's interrupt, for the ARMX6
+"$TOP/hwvideo/ipum/build.sh" "$TMP/ipum" >/dev/null
+cp "$TMP/ipum/HWVideoIPU,ffa" "$D/modules/"
 cp "$HERE/README.md" "$TOP/COPYING" "$D/"
 # the packaged library must link on its own: both objects in it, a program built with GCCSDK
 [ "$(${CROSS}ar t "$D/lib/libvcdec.a" | tr '\n' ' ')" = "vcdec.o vcenc.o vcmmal.o vcdec_copy.o " ] ||

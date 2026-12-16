@@ -40,6 +40,14 @@ is all given back when the program ends. While a program keeps it, no
 other program can use the VPU. Set ReelHWAccel$CODAKeep to 0 to have it
 stopped and given back at every close instead.
 
+IPU2's interrupt (HWVideoIPU)
+-----------------------------
+On an ARMX6, -g has IPU2 convert each picture to RGB. With the HWVideoIPU
+module loaded (it's in this directory: RMLoad it), IPU2's end-of-frame
+interrupt starts each part of a conversion, so a program can sleep until
+it's done; without it hwvideo starts them when polled. *HWVideoIPU says
+whether it found IPU2's interrupt. The report says which was used.
+
 Options (hwvtest at the command line):
   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]
   -o file   also add the report to file

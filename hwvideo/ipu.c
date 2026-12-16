@@ -23,15 +23,18 @@
  *
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
+#include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include "kernel.h"
 #include "hwvideo.h"
 #include "ipu.h"
+#include "ipum.h"
 
 uint32_t hwv_coda_read(uint32_t addr);       /* (coda_svc.S: SVC mode, DSB) */
 void hwv_coda_write(uint32_t addr, uint32_t value);
+void hwv_coda_copy(void *dst, const void *src, uint32_t n);
 
 #ifdef HWVIDEO_HOST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -40,6 +43,7 @@ static _kernel_oserror *iswi(int n, _kernel_swi_regs *r) { return probe_swi(n, r
 static _kernel_oserror *iswi(int n, _kernel_swi_regs *r) { return _kernel_swi(n, r, r); }
 #endif
 
+#define OS_Module            0x1E
 #define OS_Memory            0x68
 #define OS_ReadMonotonicTime 0x42
 
@@ -57,6 +61,7 @@ static _kernel_oserror *iswi(int n, _kernel_swi_regs *r) { return _kernel_swi(n,
 #define IPU_MEM_RST     0x0dc
 #define IPU_GPR         0x0e4
 #define IPU_CHA_DB_MODE_SEL 0x150
+#define IPU_INT_CTRL0   0x03c                  /* (IPU_INT_CTRL_1: which of INT_STAT0's bits raise the sync interrupt) */
 #define IPU_INT_STAT0   0x200
 #define IPU_CHA_CUR_BUF 0x23c
 #define IPU_CHA_BUF0_RDY 0x268
@@ -79,6 +84,22 @@ static uint32_t cm, ic, cp, tp, ccm, src;     /* IPU2's (and the CCM's, the SRC'
 static int fresh;                              /* IPU2 reset and its memories cleared: once a program, and after a hang */
 static uint32_t rd(uint32_t a) { return hwv_coda_read(a); }
 static void wr(uint32_t a, uint32_t v) { hwv_coda_write(a, v); }
+
+/* (0.8) a conversion is written out first as a list of register operations, tile by tile (ipum.h), then carried
+   out: by the HWVideoIPU module's interrupt handler when it's loaded, else from ipu_poll as before */
+static ipum_op ops[IPUM_MAX_OPS];
+static uint32_t nops, first[IPUM_MAX_TILES + 2];
+static void op(uint32_t a, uint32_t clear, uint32_t set)
+{
+    if (nops < IPUM_MAX_OPS) { ops[nops].addr = a; ops[nops].clear = clear; ops[nops].set = set; }
+    nops++;
+}
+static void ow(uint32_t a, uint32_t v) { op(a, 0xFFFFFFFFu, v); }
+static void run_ops(uint32_t from, uint32_t to)
+{
+    for (uint32_t i = from; i < to; i++)
+        wr(ops[i].addr, ops[i].clear == 0xFFFFFFFFu ? ops[i].set : (rd(ops[i].addr) & ~ops[i].clear) | ops[i].set);
+}
 
 static uint32_t now_cs(void)
 {
@@ -215,7 +236,7 @@ static void field(chparam *c, uint32_t wbs, uint32_t v)
 
 static void cpmem(int ch, const chparam *c)
 {
-    for (int k = 0; k < 16; k++) wr(cp + (uint32_t)ch * 64 + (uint32_t)k * 4, c->w[k]);
+    for (int k = 0; k < 16; k++) ow(cp + (uint32_t)ch * 64 + (uint32_t)k * 4, c->w[k]);
 }
 
 static uint32_t burst(uint32_t w) { return w % 16 ? 8 : 16; }
@@ -287,7 +308,23 @@ static struct {
     int nx, ny, k;                             /* tiles; the one running */
     uint32_t dh, dv;                           /* the resizer's halvings (each tile's step in its span) */
     uint32_t t0;                               /* when it started */
+    uint32_t mod;                              /* (0.8) the HWVideoIPU module's workspace, if it does the tiles */
 } job;
+
+/* (0.8) the HWVideoIPU module's workspace, if it's loaded, ours and its interrupt works: 0 otherwise */
+static uint32_t module_ws(void)
+{
+    _kernel_swi_regs r;
+    uint32_t w;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 18; r.r[1] = (long)(uintptr_t)IPUM_NAME;
+    if (iswi(OS_Module, &r) || !(w = (uint32_t)r.r[4])) return 0;
+    if (rd(w + offsetof(ipum_ws, magic)) != IPUM_MAGIC || rd(w + offsetof(ipum_ws, version)) != IPUM_VERSION ||
+        rd(w + offsetof(ipum_ws, ready)) != 1 || rd(w + offsetof(ipum_ws, state)) != IPUM_IDLE)
+        return 0;
+    return w;
+}
+#define MW(field) (job.mod + (uint32_t)offsetof(ipum_ws, field))
 
 /* a contiguous destination's physical address, or 0: every page looked up at every start (no cache: memory freed
    and claimed again can be the same logical address over other pages) */
@@ -311,17 +348,17 @@ static uint32_t dest_phys(uint32_t log, uint32_t len)
 static void chan_off(int ch)
 {
     uint32_t m = 1u << ch;
-    wr(cm + IDMAC_CHA_EN, rd(cm + IDMAC_CHA_EN) & ~m);
-    wr(cm + IPU_CHA_CUR_BUF, m);
-    wr(cm + IPU_GPR, 0xf0000000u);
-    if (rd(cm + IPU_CHA_BUF0_RDY) & m) wr(cm + IPU_CHA_BUF0_RDY, m);
-    wr(cm + IPU_GPR, 0);
-    wr(cm + IPU_CHA_DB_MODE_SEL, rd(cm + IPU_CHA_DB_MODE_SEL) & ~m);
+    op(cm + IDMAC_CHA_EN, m, 0);
+    ow(cm + IPU_CHA_CUR_BUF, m);
+    ow(cm + IPU_GPR, 0xf0000000u);
+    ow(cm + IPU_CHA_BUF0_RDY, m);              /* (write one to clear, while IPU_GPR says so: none left ready) */
+    ow(cm + IPU_GPR, 0);
+    op(cm + IPU_CHA_DB_MODE_SEL, m, 0);
 }
 
 static void ic_stop(void)
 {
-    wr(ic + IC_CONF, rd(ic + IC_CONF) & ~(IC_CONF_PP_EN | IC_CONF_PP_CSC1));
+    op(ic + IC_CONF, IC_CONF_PP_EN | IC_CONF_PP_CSC1, 0);
     chan_off(CH_IN);
     chan_off(CH_OUT);
 }
@@ -336,35 +373,41 @@ static void tile_addr(int k, uint32_t *y, uint32_t *u, uint32_t *v, uint32_t *o)
     *o = job.dest + t->ox * job.stride + x->ox * 4;
 }
 
-static void tile_start(int k)
+/* tile k's operations */
+static void tile_ops(int k)
 {
     const ipu_span *x = &job.xs[k % job.nx], *t = &job.ys[k / job.nx];
-    uint32_t y, u, v, o, rsc = (job.dv << 30) | (t->rsz << 16) | (job.dh << 14) | x->rsz, i1;
+    uint32_t y, u, v, o, rsc = (job.dv << 30) | (t->rsz << 16) | (job.dh << 14) | x->rsz, i1 = 0;
     tile_addr(k, &y, &u, &v, &o);
     if (k) ic_stop();
-    wr(ic + IC_PP_RSC, rsc);
+    ow(ic + IC_PP_RSC, rsc);
     chan_in(y, u, v, job.s.ystride, job.s.uvstride, x->iw, t->iw);
     chan_out(o, job.stride, x->ow, t->ow);
-    i1 = rd(ic + IC_IDMAC_1) & ~((1u << 2) | (1u << 5) | (1u << 22));
     if (burst(x->ow) == 16) i1 |= 1u << 2;      /* (CB2: the output's bursts of 16) */
     if (burst(x->iw) == 16) i1 |= 1u << 5;      /* (CB5: the input's) */
-    wr(ic + IC_IDMAC_1, i1);
-    wr(ic + IC_IDMAC_2, (rd(ic + IC_IDMAC_2) & ~(0x3ffu << 20)) | ((t->ow - 1) << 20));
-    wr(ic + IC_IDMAC_3, (rd(ic + IC_IDMAC_3) & ~(0x3ffu << 20)) | ((x->ow - 1) << 20));
-    wr(cm + IPU_CHA_DB_MODE_SEL, rd(cm + IPU_CHA_DB_MODE_SEL) & ~CH_MASK);
-    wr(cm + IPU_CHA_CUR_BUF, CH_MASK);
-    wr(cm + IPU_INT_STAT0, CH_MASK);
-    wr(cm + IPU_CHA_BUF0_RDY, 1u << CH_IN);
-    wr(cm + IPU_CHA_BUF0_RDY, 1u << CH_OUT);
-    wr(cm + IDMAC_CHA_EN, rd(cm + IDMAC_CHA_EN) | CH_MASK);
-    wr(ic + IC_CONF, rd(ic + IC_CONF) | IC_CONF_PP_EN | IC_CONF_PP_CSC1);
+    op(ic + IC_IDMAC_1, (1u << 2) | (1u << 5) | (1u << 22), i1);
+    op(ic + IC_IDMAC_2, 0x3ffu << 20, (t->ow - 1) << 20);
+    op(ic + IC_IDMAC_3, 0x3ffu << 20, (x->ow - 1) << 20);
+    op(cm + IPU_CHA_DB_MODE_SEL, CH_MASK, 0);
+    ow(cm + IPU_CHA_CUR_BUF, CH_MASK);
+    ow(cm + IPU_INT_STAT0, CH_MASK);
+    ow(cm + IPU_CHA_BUF0_RDY, 1u << CH_IN);
+    ow(cm + IPU_CHA_BUF0_RDY, 1u << CH_OUT);
+    op(cm + IDMAC_CHA_EN, 0, CH_MASK);
+    op(ic + IC_CONF, 0, IC_CONF_PP_EN | IC_CONF_PP_CSC1);
 }
 
-/* IPU2 given up: the IC stopped and switched off, so another program can have it */
-static void give_up(void)
+/* the finish: IPU2 given up (the IC stopped and switched off, so another program can have it) */
+static void finish_ops(void)
 {
     ic_stop();
-    wr(cm + IPU_CONF, rd(cm + IPU_CONF) & ~IPU_CONF_IC_EN);
+    op(cm + IPU_CONF, IPU_CONF_IC_EN, 0);
+    op(cm + IPU_INT_CTRL0, CH_MASK, 0);
+}
+
+static void give_up(void)
+{
+    run_ops(first[job.nx * job.ny], first[job.nx * job.ny + 1]);
     job.running = 0;
 }
 
@@ -424,12 +467,42 @@ int ipu_start(const ipu_src *src, void *dest, uint32_t dest_stride, uint32_t w, 
         return HWVIDEO_UNSUPPORTED;
     }
     if (!fresh && !ipu2_reset()) { snprintf(why, whylen, "IPU2's reset didn't finish"); return HWVIDEO_UNSUPPORTED; }
+    job.mod = module_ws();
+    nops = 0;                                  /* the operations, tile by tile, then the finish */
+    for (int k = 0; k < job.nx * job.ny; k++) {
+        first[k] = nops;
+        if (!k && job.mod) op(cm + IPU_INT_CTRL0, 0, CH_MASK);   /* (the tiles' ends raise IPU2's sync interrupt) */
+        tile_ops(k);
+    }
+    first[job.nx * job.ny] = nops;
+    finish_ops();
+    first[job.nx * job.ny + 1] = nops;
+    if (nops > IPUM_MAX_OPS) { snprintf(why, whylen, "too many tiles"); return HWVIDEO_UNSUPPORTED; }
     wr(cm + IPU_CONF, rd(cm + IPU_CONF) | IPU_CONF_IC_EN);
     csc(&cscs[(flags & HWVIDEO_RGB_BT709 ? 1 : 0) + (flags & HWVIDEO_RGB_FULL_RANGE ? 2 : 0)]);
+    if (job.mod) {                             /* the module's: everything but tile 0, which is started here */
+        hwv_coda_copy((void *)(uintptr_t)MW(ops), ops, nops * (uint32_t)sizeof ops[0]);
+        hwv_coda_copy((void *)(uintptr_t)MW(first), first, (uint32_t)sizeof first);
+        wr(MW(ntiles), (uint32_t)(job.nx * job.ny));
+        wr(MW(stat), cm + IPU_INT_STAT0);
+        wr(MW(ctrl), cm + IPU_INT_CTRL0);
+        wr(MW(mask), CH_MASK);
+        wr(MW(timeout_ticks), 10);             /* (a second for one tile) */
+        wr(MW(tile), 0); wr(MW(seen), 0); wr(MW(ticks), 0);
+        wr(MW(result), IPUM_NONE); wr(MW(pollword), 0);
+        wr(MW(state), IPUM_RUNNING);
+    }
     job.running = 1;
-    tile_start(0);
+    run_ops(first[0], first[1]);
     job.t0 = now_cs();
     return HWVIDEO_OK;
+}
+
+/* (0.8) the module's poll word (1 when a conversion ends), or NULL without the module */
+volatile uint32_t *ipu_pollword(void)
+{
+    uint32_t w = job.running ? job.mod : module_ws();
+    return w ? (volatile uint32_t *)(uintptr_t)(w + offsetof(ipum_ws, pollword)) : NULL;
 }
 
 int ipu_busy(void) { return job.running; }
@@ -437,6 +510,15 @@ int ipu_busy(void) { return job.running; }
 int ipu_poll(void)
 {
     if (!job.running) return 1;
+    if (job.mod) {                             /* (the module starts the tiles; it gives up a hung one itself) */
+        uint32_t result;
+        if (rd(MW(state)) != IPUM_IDLE) return 0;
+        result = rd(MW(result));
+        wr(MW(pollword), 0);
+        job.running = 0;
+        if (result == IPUM_HUNG) { ipu2_reset(); return HWVIDEO_ERROR; }
+        return 1;
+    }
     /* a tile is done when both channels have ended, as Linux (the read can end after the write when shrinking: the next
        tile started before it does stalls the IC, on the ARMX6 as Linux found) */
     if ((rd(cm + IPU_INT_STAT0) & CH_MASK) != CH_MASK) {
@@ -444,7 +526,7 @@ int ipu_poll(void)
         return 0;
     }
     if (++job.k == job.nx * job.ny) { give_up(); return 1; }
-    tile_start(job.k);
+    run_ops(first[job.k], first[job.k + 1]);
     job.t0 = now_cs();
     return 0;
 }
@@ -454,6 +536,20 @@ void ipu_stop(void)
 {
     uint32_t t0 = now_cs();
     if (!job.running) return;
+    if (job.mod) {                             /* (the module finishes at the tile's end) */
+        if (rd(MW(state)) == IPUM_RUNNING) wr(MW(state), IPUM_STOPPING);
+        while (rd(MW(state)) != IPUM_IDLE)
+            if (now_cs() - t0 > 10) {          /* (it didn't end: taken back, given up here, reset) */
+                wr(MW(state), IPUM_IDLE);
+                give_up();
+                ipu2_reset();
+                wr(MW(pollword), 0);
+                return;
+            }
+        wr(MW(pollword), 0);
+        job.running = 0;
+        return;
+    }
     while ((rd(cm + IPU_INT_STAT0) & CH_MASK) != CH_MASK)
         if (now_cs() - t0 > 10) { give_up(); ipu2_reset(); return; }
     give_up();
