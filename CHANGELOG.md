@@ -1,5 +1,10 @@
 # Changes
 
+## devkit 0.2.42 (r88): hwvideo 0.6.1, h264_reelhw's backend `v4l2`; IPUProbe 0.03
+
+- **Devkit 0.2.42:** libhwvideo with the v4l2 backend (RISC OS on Linux, below); h264_reelhw (patch 0004) takes `-backend v4l2`. A program linked with it decodes H.264 under ROL on whatever stateful decoder Linux has, with no change.
+- **IPUProbe 0.03** `-s [-K]`: where IPU2's time goes (its clock as the CCM sets it; the light way between tiles, as Linux's; the IDMAC's burst locking; channel priority), and with `-K` the same with IPU2 at 264 MHz (its own divider only, put back after).
+
 ## IPUProbe 0.02 (not released): the i.MX6's IPU2 converting and scaling video (16 Dec)
 
 - **`ipuprobe -c`** drives IPU2's Image Converter (post-processing task) as Linux's ipu-image-convert does: memory → IC → memory, NV12 in (IDMAC channel 11), the IC's colour conversion and resizer, 32bpp out (channel 22) with bytes R, G, B, T (the ARMX6 desktop's "32 bpp TBGR"). Tiles of at most 1024 a side (the IC's output limit), one after another, each started when the last has finished. IPU2 only, and only if clocked and unused; IPU1 (the display) isn't touched; a tile not finished in a second is stopped. Every result is checked against a floating-point conversion (bilinear when scaled), with the columns and rows by the tiles' edges counted apart.

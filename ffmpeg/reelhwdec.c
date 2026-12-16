@@ -63,7 +63,7 @@ typedef struct ReelHWContext {
     int failed;                             /* the AVERROR every call returns from now on */
     int64_t drop_set;                       /* the drop_before given to hwvideo */
     int skip_set;                           /* the skip mode given to hwvideo (from skip_frame), or -1 */
-    char *backend;                          /* option: "" any, "vcdec", "coda" */
+    char *backend;                          /* option: "" any, "vcdec", "coda", "v4l2" */
     int zero_copy;                          /* option */
     int out_buffers;                        /* option */
     int64_t drop_before;                    /* option */
@@ -149,8 +149,9 @@ static av_cold int reelhw_init(AVCodecContext *avctx)
     if (s->backend && *s->backend) {
         if (!strcmp(s->backend, "vcdec")) c.backend = HWVIDEO_BACKEND_VCDEC;
         else if (!strcmp(s->backend, "coda")) c.backend = HWVIDEO_BACKEND_CODA;
+        else if (!strcmp(s->backend, "v4l2")) c.backend = HWVIDEO_BACKEND_V4L2;
         else {
-            av_log(avctx, AV_LOG_ERROR, "backend %s: vcdec or coda\n", s->backend);
+            av_log(avctx, AV_LOG_ERROR, "backend %s: vcdec, coda or v4l2\n", s->backend);
             return AVERROR(EINVAL);
         }
     }
@@ -359,7 +360,7 @@ static void reelhw_flush(AVCodecContext *avctx)
 #define OFFSET(x) offsetof(ReelHWContext, x)
 #define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
 static const AVOption options[] = {
-    { "backend", "the hardware decoder: vcdec (the VideoCore) or coda (the i.MX6's VPU); empty: this machine's",
+    { "backend", "the hardware decoder: vcdec (the VideoCore), coda (the i.MX6's VPU) or v4l2 (Linux's, under RISC OS on Linux); empty: this machine's",
       OFFSET(backend), AV_OPT_TYPE_STRING, { .str = "" }, 0, 0, VD },
     { "zero_copy", "frames are the decoder's own picture buffers, not copies", OFFSET(zero_copy),
       AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
