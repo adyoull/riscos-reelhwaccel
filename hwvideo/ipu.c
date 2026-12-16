@@ -432,6 +432,8 @@ int ipu_start(const ipu_src *src, void *dest, uint32_t dest_stride, uint32_t w, 
     return HWVIDEO_OK;
 }
 
+int ipu_busy(void) { return job.running; }
+
 int ipu_poll(void)
 {
     if (!job.running) return 1;

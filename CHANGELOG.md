@@ -1,5 +1,13 @@
 # Changes
 
+## devkit 0.2.44 (r90): hwvideo 0.7.1, IPU2's tiles moved on while the program waits in the decoder; HWVTest 0.1.17
+
+- **Asked by riscos-ffmpeg** (Reel with IPU2 at 1080p: each conversion took 70–104 ms instead of about 35, because Reel's main thread was inside h264_reelhw's receive_frame, which loops while the VPU's input is full, and nothing started the next tile). **hwvideo_send, hwvideo_receive and coda's catch-up wait now move a conversion under way on** (one register read when nothing is due). A hang seen there is kept for the program's next `hwvideo_rgb_poll`.
+- **Not done: an EAGAIN-instead-of-waiting option in h264_reelhw.** Tried and dropped: in FFmpeg 5.1 a packet still in the decoder's bitstream filter is thrown away when the program sends the end (`av_bsf_send_packet(NULL)` sets EOF, and `ff_bsf_get_packet_ref` then says EOF before the packet), so a receive_frame that returns EAGAIN while it can't take the next packet loses the last picture (the host test: 47 of 48). And ffmpeg's command line treats EAGAIN from avcodec_send_packet as an error. FFmpeg's own hardware decoders (v4l2_m2m) wait too.
+- **Measured on the ARMX6 (HWVTest 0.1.17 `-n -A`, TestAgent2, results in dist/r90/results):** the hd clip decoded alone 23.2 pictures a second (VPU 495 cs); with every picture converted by IPU2 alongside, **15.5–15.7 a second whatever the size** (1920x1080, 1440x810, 1280x720), the VPU now taking 705–778 cs: IPU2's memory traffic slows the VPU. IPU2 itself kept up (4–57 cs waited for it over 150 pictures). One after the other (no overlap) 13.4 a second.
+- **HWVTest 0.1.17:** `-A` converts alongside decoding (the frame held, nothing polled until the next picture, as a player), and `-g` now also works with `-n`.
+- coda_test: receive alone runs all four tiles of a 1080p conversion; a hang seen in receive is said at the next poll, once; HWVTest `-g` and `-g -A` on the fake. Mutants (no tick in send/receive, the hang not kept) caught.
+
 ## devkit 0.2.43 (r89): hwvideo 0.7, frames to RGB on the ARMX6's IPU2; HWVTest 0.1.15
 
 - **`hwvideo_frame_to_rgb_start`** (with `hwvideo_rgb_poll`, `_stop`, `_error`, `_alloc`, `_free`; `HWVIDEO_FEAT_RGB` on coda): a coda frame converted to 32bpp RGB (bytes R, G, B, T: the ARMX6 desktop's "TBGR") and scaled by IPU2's Image Converter while the ARM does something else. BT.601 or BT.709, video or full range; into the screen or any physically contiguous memory (`hwvideo_rgb_alloc`); widths in 8s, heights in 2s, at most 4:1 smaller. Anything it can't take says why (HWVIDEO_UNSUPPORTED): convert in software instead.

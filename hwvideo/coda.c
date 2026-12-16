@@ -1059,12 +1059,15 @@ int coda_receive(coda *c, coda_picture *p)
    none (more stream or a released buffer is what's needed), or (0.5.1)
    when the VPU has read everything sent: then the program's next packet is
    what's needed, and waiting would only hold it back */
+static void (*idle_fn)(void);
+void coda_set_idle(void (*fn)(void)) { idle_fn = fn; }
+
 int coda_wait(coda *c, uint32_t cs)
 {
     uint32_t t0 = now_cs();
     if (c->dead || c->run_out < 0) return 0;
     if (!c->eos && read_pos(c) == c->in) return 0;   /* (0.5.1) it has read everything sent: more stream is what it needs */
-    while (rd(c->vpu, BIT_BUSY) && now_cs() - t0 < cs) {}
+    while (rd(c->vpu, BIT_BUSY) && now_cs() - t0 < cs) if (idle_fn) idle_fn();
     return 1;
 }
 

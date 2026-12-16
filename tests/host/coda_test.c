@@ -827,11 +827,29 @@ static void rgb_tests(void)
     ip.hang = 0;
     CHECK(ip.resets == 2 && !ip.wedged, "hang: IPU2 not reset (%d resets)", ip.resets);
     CHECK(hwvideo_frame_to_rgb_start(f, scr, 432 * 4, 432, 240, 0) == HWVIDEO_OK && rgb_done(&polls) == 1, "after the hang: %s", hwvideo_rgb_error());
+    /* (0.7.1) moved on by the decoder's own calls: a program waiting in hwvideo_receive (FFmpeg's receive_frame
+       while the VPU's input is full) still gets every tile run; a hang seen there is said at its next poll */
+    for (int hang = 0; hang < 2; hang++) {
+        int t0 = ip.tiles, calls = 0;
+        hwvideo_frame *g;
+        CHECK(hwvideo_frame_to_rgb_start(f, scr, 1920 * 4, 1920, 1080, 0) == HWVIDEO_OK, "receive ticks: not started");
+        ip.hang = hang;
+        while (ipu_busy() && calls++ < 200000)
+            if (hwvideo_receive(d, &g) == HWVIDEO_OK) hwvideo_frame_release(g);
+        ip.hang = 0;
+        r = hwvideo_rgb_poll();
+        CHECK(hang ? r == HWVIDEO_ERROR && strstr(hwvideo_rgb_error(), "stopped answering") : r == 1 && ip.tiles - t0 == 4,
+              "receive ticks%s: poll %d, %d tiles in %d receives", hang ? " (a hang)" : "", r, ip.tiles - t0, calls);
+        CHECK(hwvideo_rgb_poll() == 1, "receive ticks%s: said twice", hang ? " (a hang)" : "");
+    }
     /* stopped part way: the tile under way left to finish, so not hung; then started again */
-    CHECK(hwvideo_frame_to_rgb_start(f, scr, 1920 * 4, 1920, 1080, 0) == HWVIDEO_OK && hwvideo_rgb_poll() == 0, "stop: not started");
-    hwvideo_rgb_stop();
-    CHECK(CM(0x000) == 0 && IC(0x000) == 0 && hwvideo_rgb_poll() == 1 && !ip.wedged && ip.resets == 2, "stop: IPU2 not given up, or hung (%d resets)",
-          ip.resets);
+    {
+        int resets0 = ip.resets;
+        CHECK(hwvideo_frame_to_rgb_start(f, scr, 1920 * 4, 1920, 1080, 0) == HWVIDEO_OK && hwvideo_rgb_poll() == 0, "stop: not started");
+        hwvideo_rgb_stop();
+        CHECK(CM(0x000) == 0 && IC(0x000) == 0 && hwvideo_rgb_poll() == 1 && !ip.wedged && ip.resets == resets0,
+              "stop: IPU2 not given up, or hung (%d resets)", ip.resets - resets0);
+    }
     CHECK(!ip.refused && !ip.wrong_order, "the fake IPU2: %d refused (%s), %d set while a tile ran", ip.refused, ip.why, ip.wrong_order);
     {   /* into hwvideo's own contiguous memory */
         uint32_t *mem = hwvideo_rgb_alloc(432 * 240 * 4);
@@ -1380,6 +1398,8 @@ int main(void)
         cleaned("hung, nothing kept");
     }
 
+    rgb_tests(); m.smooth = 0;                /* (hwvideo 0.7; before HWVTest's -g, so its first conversion is this program's first) */
+
     /* HWVTest (tools/hwvtest) on the fake: a raw stream split into access units, checked against
        the checksums of the fake's pictures, frames held three at a time (-H) */
     {
@@ -1459,10 +1479,27 @@ int main(void)
                   "HWVTest -T 3 -F 4 (%d, %d waits):\n%s", r, m.waited, rep);
             cleaned("HWVTest -T 3 -F 4");
         }
+        for (int along = 0; along < 2; along++) {   /* (HWVTest 0.1.9/0.1.16) -g, and -A: converted alongside decoding */
+            char *avg[] = { "hwvtest", "-o", "/tmp/coda_test_hwv.out", "-g", "64x48", "-A", "/tmp/coda_test.h264", "/tmp/coda_test.crc", NULL };
+            f = fopen("/tmp/coda_test.h264", "wb");
+            for (int i = 0; i < 25; i++) fwrite(au, 1, make_au(i, 10), f);
+            fclose(f);
+            reset_machine();
+            remove("/tmp/coda_test_hwv.out");
+            if (!along) { avg[5] = avg[6]; avg[6] = avg[7]; avg[7] = NULL; }
+            r = probe_main(along ? 8 : 7, avg);
+            f = fopen("/tmp/coda_test_hwv.out", "r");
+            got = f ? fread(rep, 1, sizeof rep - 1, f) : 0;
+            rep[got] = 0;
+            if (f) fclose(f);
+            CHECK(r == 0 && strstr(rep, along ? "RGB (IPU2, alongside decoding): 25 pictures converted to 64x48" :
+                                               "RGB (IPU2): 25 pictures converted to 64x48") && !strstr(rep, "RGB: picture") &&
+                  ip.tiles == 25 && strstr(rep, "Result: OK"), "HWVTest -g%s (%d, %d tiles):\n%s", along ? " -A" : "", r, ip.tiles, rep);
+            cleaned(along ? "HWVTest -g -A" : "HWVTest -g");
+        }
         remove("/tmp/coda_test.h264"); remove("/tmp/coda_test.crc"); remove("/tmp/coda_test_hwv.out");
     }
 
-    rgb_tests();                              /* (hwvideo 0.7) */
     remove("/tmp/coda_test_fw");
     printf("coda_test: %s (%d failures)\n", fails ? "FAILED" : "all passed", fails);
     return fails != 0;

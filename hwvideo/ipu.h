@@ -38,6 +38,7 @@ const char *ipu_why_not(void);
 int ipu_start(const ipu_src *src, void *dest, uint32_t dest_stride, uint32_t w, uint32_t h, unsigned flags, char *why, unsigned whylen);
 /* 1 done, 0 not yet (the next tile started when one finishes), HWVIDEO_ERROR (IPU2 stopped answering: stopped) */
 int ipu_poll(void);
+int ipu_busy(void);                      /* (0.7.1) a conversion under way */
 void ipu_stop(void);                    /* (a conversion under way abandoned; IPU2 given up) */
 
 #endif

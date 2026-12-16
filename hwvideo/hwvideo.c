@@ -94,6 +94,7 @@ struct hwvideo_frame {
 static hwvideo *open_list;
 static char open_err[512];
 static hwvideo_frame *live_coda;                /* (0.7) */
+static void rgb_tick(void);                     /* (0.7.1) */
 
 void hwvideo_config_init(hwvideo_config *c)
 {
@@ -369,6 +370,7 @@ static int from_vcdec(int r) { return r; }   /* (the same numbers) */
 
 int hwvideo_send(hwvideo *d, const void *data, size_t len, int64_t pts, int64_t dts, unsigned flags)
 {
+    rgb_tick();
     int r;
     if (not_stream(d)) return HWVIDEO_EINVAL;
     if (d->cd) r = coda_send(d->cd, data, len, pts, (flags & HWVIDEO_KEYFRAME) != 0);
@@ -420,6 +422,7 @@ int hwvideo_skip(hwvideo *d, int mode)
 
 int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
 {
+    rgb_tick();
     uint32_t t0 = 0;
     int timed = 0;
     *out = NULL;
@@ -632,6 +635,7 @@ hwvideo_frame *hwvideo_frame_find(const void *plane0)
 
 static char rgb_err[200];
 static int rgb_exit_set;
+static int rgb_failed;                          /* (0.7.1) a hang seen by rgb_tick, for the next hwvideo_rgb_poll */
 static void rgb_exit(void) { ipu_stop(); }
 
 int hwvideo_frame_to_rgb_start(hwvideo_frame *f, void *dest, int dest_stride, int w, int h, unsigned flags)
@@ -639,6 +643,7 @@ int hwvideo_frame_to_rgb_start(hwvideo_frame *f, void *dest, int dest_stride, in
     ipu_src s;
     int r;
     rgb_err[0] = 0;
+    rgb_failed = 0;
     if (!f || !dest || w <= 0 || h <= 0 || dest_stride <= 0) { snprintf(rgb_err, sizeof rgb_err, "bad arguments"); return HWVIDEO_EINVAL; }
     if (!f->cd || f->info.layout != HWVIDEO_LAYOUT_I420) {
         snprintf(rgb_err, sizeof rgb_err, "only the ARMX6's frames (coda's) are converted in hardware");
@@ -647,14 +652,23 @@ int hwvideo_frame_to_rgb_start(hwvideo_frame *f, void *dest, int dest_stride, in
     s.y = f->phys[0]; s.u = f->phys[1]; s.v = f->phys[2];
     s.ystride = (uint32_t)f->s[0]; s.uvstride = (uint32_t)f->s[1];
     s.w = (uint32_t)f->info.width; s.h = (uint32_t)f->info.height;
-    if (!rgb_exit_set) { rgb_exit_set = 1; atexit(rgb_exit); }
+    if (!rgb_exit_set) { rgb_exit_set = 1; atexit(rgb_exit); coda_set_idle(rgb_tick); }
     r = ipu_start(&s, dest, (uint32_t)dest_stride, (uint32_t)w, (uint32_t)h, flags, rgb_err, sizeof rgb_err);
     return r;
 }
 
+/* (0.7.1) a conversion moved on from inside hwvideo's own calls too (send, receive and the waits in them), so a
+   program waiting in the decoder (FFmpeg's receive_frame looping while the VPU's input is full) doesn't stall
+   the tiles. A failure seen here is kept for the program's next hwvideo_rgb_poll */
+static void rgb_tick(void)
+{
+    if (ipu_busy() && ipu_poll() == HWVIDEO_ERROR) rgb_failed = 1;
+}
+
 int hwvideo_rgb_poll(void)
 {
-    int r = ipu_poll();
+    int r = rgb_failed ? HWVIDEO_ERROR : ipu_poll();
+    rgb_failed = 0;
     if (r == HWVIDEO_ERROR) snprintf(rgb_err, sizeof rgb_err, "IPU2 stopped answering: the conversion abandoned");
     return r;
 }

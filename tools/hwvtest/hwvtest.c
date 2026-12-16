@@ -8,7 +8,7 @@
  * Choices:ReelHWAccel.vpu_fw_imx6q, where !VPUFirmware puts it), or
  * (0.1.7) under RISC OS on Linux, Linux's own decoder (V4L2).
  *
- *   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] clip.h264 [expected.crc]
+ *   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] clip.h264 [expected.crc]
  *      -o file   also add the report to file
  *      -m n      stop after n pictures
  *      -b name   that backend only (else this machine's)
@@ -25,6 +25,8 @@
  *      -w file   (0.1.8) the first picture written to file, as I420
  *      -g WxH    (0.1.9) every picture also converted to WxH RGB in hardware
  *      -W file   (0.1.10) with -g: the first picture's RGB written to file (WxH words, red in the low byte)
+ *      -A        (0.1.16) with -g: each conversion left running while decoding goes on (as a player: the frame
+ *                held, nothing polled until the next picture), so the time is the two together
  *                (hwvideo_frame_to_rgb_start: the ARMX6's IPU2), timed, the
  *                first three checked against floating point
  *      -F n      (0.1.6) fed as a player: n receives for each access unit
@@ -44,7 +46,7 @@
 #include "../../hwvideo/hwvideo.h"
 #include "../../hwvideo/ipu.h"
 
-#define HWVTEST_VERSION "0.1.15"
+#define HWVTEST_VERSION "0.1.17"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -193,6 +195,9 @@ static int close_to(const uint8_t *p, int w, int h, int j)
    and the first three checked against floating point (BT.601 video range; bilinear across the picture) */
 static int rgb_w, rgb_h, rgb_n, rgb_checked, rgb_worst, rgb_refused, rgb_wx, rgb_wy, rgb_wc, rgb_got, rgb_want;
 static const char *rgb_dump;
+static int rgb_along;                         /* (0.1.16) -A */
+static hwvideo_frame *rgb_held;               /* (-A) the frame being converted */
+static uint32_t rgb_wait_cs;                  /* (-A) time spent waiting for IPU2 to finish */
 static uint32_t rgb_cs, rgb_polls;
 static uint32_t *rgb_mem;
 
@@ -259,21 +264,48 @@ static int rgb_compare(const uint8_t *i420, int iw, int ih, const uint32_t *out,
     return worst;
 }
 
-static void rgb_one(hwvideo_frame *fr, const uint8_t *i420, int iw, int ih)
+/* (-A) the conversion under way waited for and its frame given back: 0, or -1 if it failed */
+static int rgb_finish(void)
+{
+    uint32_t t0 = now_cs();
+    int r;
+    if (!rgb_held) return 0;
+    while ((r = hwvideo_rgb_poll()) == 0) rgb_polls++;
+    rgb_wait_cs += now_cs() - t0;
+    hwvideo_frame_release(rgb_held);
+    rgb_held = NULL;
+    if (r != 1) { say("RGB: picture %d: %s\n", rgb_n, hwvideo_rgb_error()); rgb_refused = 1; return -1; }
+    rgb_n++;
+    return 0;
+}
+
+/* 1 if the frame is kept (-A: given back once converted) */
+static int rgb_one(hwvideo_frame *fr, const uint8_t *i420, int iw, int ih)
 {
     uint32_t t0;
     int r;
-    if (!rgb_w || rgb_refused) return;
+    if (!rgb_w || rgb_refused) return 0;
+    if (rgb_along) {
+        if (rgb_finish() < 0) return 0;
+        if (!rgb_mem && !(rgb_mem = hwvideo_rgb_alloc((size_t)rgb_w * rgb_h * 4))) {
+            say("RGB: no memory for it (%s)\n", hwvideo_rgb_error()); rgb_refused = 1; return 0;
+        }
+        if ((r = hwvideo_frame_to_rgb_start(fr, rgb_mem, rgb_w * 4, rgb_w, rgb_h, 0)) != HWVIDEO_OK) {
+            say("RGB: not in hardware (%d: %s)\n", r, hwvideo_rgb_error()); rgb_refused = 1; return 0;
+        }
+        rgb_held = fr;
+        return 1;
+    }
     if (!rgb_mem && !(rgb_mem = hwvideo_rgb_alloc((size_t)rgb_w * rgb_h * 4))) {
-        say("RGB: no memory for it (%s)\n", hwvideo_rgb_error()); rgb_refused = 1; return;
+        say("RGB: no memory for it (%s)\n", hwvideo_rgb_error()); rgb_refused = 1; return 0;
     }
     t0 = now_cs();
     if ((r = hwvideo_frame_to_rgb_start(fr, rgb_mem, rgb_w * 4, rgb_w, rgb_h, 0)) != HWVIDEO_OK) {
-        say("RGB: not in hardware (%d: %s)\n", r, hwvideo_rgb_error()); rgb_refused = 1; return;
+        say("RGB: not in hardware (%d: %s)\n", r, hwvideo_rgb_error()); rgb_refused = 1; return 0;
     }
     while ((r = hwvideo_rgb_poll()) == 0) rgb_polls++;
     rgb_cs += now_cs() - t0;
-    if (r != 1) { say("RGB: picture %d: %s\n", rgb_n, hwvideo_rgb_error()); rgb_refused = 1; return; }
+    if (r != 1) { say("RGB: picture %d: %s\n", rgb_n, hwvideo_rgb_error()); rgb_refused = 1; return 0; }
     if (!rgb_n && rgb_dump) {
         FILE *df = fopen(rgb_dump, "wb");
         if (!df || fwrite(rgb_mem, 4, (size_t)rgb_w * rgb_h, df) != (size_t)rgb_w * rgb_h) say("RGB: can't write %s\n", rgb_dump);
@@ -285,6 +317,7 @@ static void rgb_one(hwvideo_frame *fr, const uint8_t *i420, int iw, int ih)
         rgb_checked++;
     }
     rgb_n++;
+    return 0;
 }
 
 int probe_main(int argc, char **argv)
@@ -311,6 +344,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-b") && n) { backend = n; i++; }
         else if (!strcmp(a, "-w") && n) { dump = n; i++; }
         else if (!strcmp(a, "-W") && n) { rgb_dump = n; i++; }
+        else if (!strcmp(a, "-A")) rgb_along = 1;
         else if (!strcmp(a, "-g") && n) { if (sscanf(n, "%dx%d", &rgb_w, &rgb_h) != 2) rgb_w = rgb_h = 0; i++; }
         else if (!strcmp(a, "-H")) hold = 1;
         else if (!strcmp(a, "-n")) noread = 1;
@@ -321,10 +355,10 @@ int probe_main(int argc, char **argv)
         else if (!clip) clip = a;
         else if (!crc) crc = a;
         else if (!sigs) sigs = a;
-        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
+        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
     }
     if (noread) crc = NULL;
-    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
+    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
     if (report) out2 = fopen(report, "a");
     say("\n==== HWVTest %s (hwvideo %s): %s%s%s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "", noread ? ", -n" : "",
         skip == HWVIDEO_SKIP_NONREF ? ", -S n (non-reference pictures skipped)" : skip == HWVIDEO_SKIP_NONKEY ? ", -S k (all but I pictures skipped)" : "");
@@ -404,7 +438,7 @@ int probe_main(int argc, char **argv)
                 last_progress = now_cs();
                 if (shown == 0) { hwvideo_frame_info in; hwvideo_frame_info_get(fr, &in); say("First picture: %dx%d, %u cs after the open began\n", in.width, in.height, (unsigned)(now_cs() - t_open)); }
                 shown++;
-                hwvideo_frame_release(fr);
+                if (!rgb_one(fr, NULL, 0, 0)) hwvideo_frame_release(fr);   /* (0.1.16: -g with -n too, unchecked) */
                 if (maxpics && shown >= maxpics) { r = HWVIDEO_EOF; break; }
             } else if (r == HWVIDEO_OK) {
                 hwvideo_frame_info in;
@@ -452,7 +486,7 @@ int probe_main(int argc, char **argv)
                     }
                 }
                 if (shown == 0) say("First picture: %dx%d, %u cs after the open began\n", in.width, in.height, (unsigned)(now_cs() - t_open));
-                rgb_one(fr, pic, in.width, in.height);
+                if (rgb_one(fr, pic, in.width, in.height)) { shown++; if (maxpics && shown >= maxpics) { r = HWVIDEO_EOF; break; } continue; }
                 shown++;
                 if (hold) {                       /* (up to three held, the oldest released) */
                     if (nheld == 3) { hwvideo_frame_release(held[0]); memmove(held, held + 1, 2 * sizeof held[0]); nheld--; }
@@ -462,6 +496,7 @@ int probe_main(int argc, char **argv)
             } else if (r == HWVIDEO_EOF) break;
             else if (r != HWVIDEO_AGAIN) { say("Receive: %d, %s\n", r, hwvideo_error(d)); break; }
         }
+        rgb_finish();                             /* (-A: the last one) */
         cs_all = now_cs() - t_all;
         while (nheld) hwvideo_frame_release(held[--nheld]);
         if (skipping) {
@@ -470,7 +505,10 @@ int probe_main(int argc, char **argv)
             nskipped = (int)st.skipped;
             say("Skipped: %d pictures (not decoded)\n", nskipped);
         }
-        if (rgb_w && rgb_n) say("RGB (IPU2): %d pictures converted to %dx%d, %u.%u ms each from start to done (%u polls), the first %d against floating point: mean %.2f out, %.3f%% more than 16 out, worst %d\n",
+        if (rgb_w && rgb_n && rgb_along)
+            say("RGB (IPU2, alongside decoding): %d pictures converted to %dx%d; %u cs in all waiting for IPU2 to finish (%u polls)\n",
+                rgb_n, rgb_w, rgb_h, (unsigned)rgb_wait_cs, (unsigned)rgb_polls);
+        else if (rgb_w && rgb_n) say("RGB (IPU2): %d pictures converted to %dx%d, %u.%u ms each from start to done (%u polls), the first %d against floating point: mean %.2f out, %.3f%% more than 16 out, worst %d\n",
                                 rgb_n, rgb_w, rgb_h, (unsigned)(rgb_cs * 10 / (uint32_t)rgb_n), (unsigned)(rgb_cs * 100 / (uint32_t)rgb_n % 10),
                                 (unsigned)rgb_polls, rgb_checked, rgb_cnt ? rgb_sum / rgb_cnt : 0.0, rgb_cnt ? rgb_far * 100 / rgb_cnt : 0.0, rgb_worst);
         if (rgb_w && rgb_checked && rgb_worst > 6) bad = 1;   /* (the ARMX6: within 4) */
@@ -499,6 +537,7 @@ out:
     hwvideo_close(d);
     free(pic); free(s); free(want); free(au_off); free(ref_pts); free(sig); sig = NULL; nsig = 0;
     hwvideo_rgb_free(rgb_mem); rgb_mem = NULL; rgb_w = rgb_h = rgb_n = rgb_checked = rgb_worst = rgb_refused = 0; rgb_cs = rgb_polls = 0;
+    rgb_wait_cs = 0; rgb_along = 0;
     rgb_sum = rgb_cnt = rgb_far = 0;
     free(rgb_px); free(rgb_py); rgb_px = rgb_py = NULL;
     want = NULL; au_off = NULL;
