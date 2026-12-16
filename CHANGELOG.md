@@ -1,5 +1,17 @@
 # Changes
 
+## devkit 0.2.43 (r89): hwvideo 0.7, frames to RGB on the ARMX6's IPU2; HWVTest 0.1.15
+
+- **`hwvideo_frame_to_rgb_start`** (with `hwvideo_rgb_poll`, `_stop`, `_error`, `_alloc`, `_free`; `HWVIDEO_FEAT_RGB` on coda): a coda frame converted to 32bpp RGB (bytes R, G, B, T: the ARMX6 desktop's "TBGR") and scaled by IPU2's Image Converter while the ARM does something else. BT.601 or BT.709, video or full range; into the screen or any physically contiguous memory (`hwvideo_rgb_alloc`); widths in 8s, heights in 2s, at most 4:1 smaller. Anything it can't take says why (HWVIDEO_UNSUPPORTED): convert in software instead.
+  - **Tiles as Linux's ipu-image-convert:** one downsizing for the picture, seams searched from the far edge where the sampling lands nearest a 16-pixel input column, each tile's own resizer step ("closest" but for the last), widths rounded up to 8 both sides. HWVTest's reference follows the tiles' own sampling and the downsizer's averaging: **every size within 4 of floating point** on the ARMX6.
+  - **A tile is done when both its channels have ended** (as Linux): starting the next one when only the write had ended stalled the IC when shrinking (1080p to 1280x720, 1024x576, 1368x768; 1600x900 now and then).
+  - **IPU2 is reset (the SRC, as Linux at its start) at each program's first conversion and after any that hangs:** a hung IC otherwise stays hung for every program after (seen: IPUProbe's own check then hung too). IPU2 only; the display (IPU1) untouched throughout.
+  - `hwvideo_rgb_stop` lets the tile under way finish before giving IPU2 up.
+  - **`hwvideo_frame_find(plane0)`:** the coda frame whose Y is at plane0, for a program holding only planes (h264_reelhw's zero-copy AVFrames: `data[0]`).
+  - **Measured (HWVTest 0.1.15, ARMX6, TestAgent2):** 1080p to 1920x1080 44 ms, 1600x900 35 ms, 1280x720 29–30 ms, 1024x576 26 ms, 960x540 16 ms; 640x360 to 1920x1080 36 ms, 1280x720 16 ms; every picture still exactly FFmpeg's.
+- **HWVTest 0.1.15** `-g WxH` (every picture also converted, timed, the first three checked), `-W file` (the first one's RGB).
+- **Fake IPU2** (coda_test): refuses tile widths not in 8s; once hung or stopped part way stays hung until the SRC resets it; the read ends after the write when shrinking. Mutants caught: no reset at the first conversion or after a hang, stop without waiting, waiting for the write only, widths not rounded, one step for every tile.
+
 ## devkit 0.2.42 (r88): hwvideo 0.6.1, h264_reelhw's backend `v4l2`; IPUProbe 0.03
 
 - **Devkit 0.2.42:** libhwvideo with the v4l2 backend (RISC OS on Linux, below); h264_reelhw (patch 0004) takes `-backend v4l2`. A program linked with it decodes H.264 under ROL on whatever stateful decoder Linux has, with no change.

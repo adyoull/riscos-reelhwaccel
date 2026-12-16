@@ -18,8 +18,9 @@ F="-O2 -march=armv7-a -mfpu=vfpv3 -mfloat-abi=hard -fstack-clash-protection -Wal
 ${CROSS}gcc $F -DHWVIDEO_NO_HEVC -c -o "$TMP/hwvideo.o" "$TOP/hwvideo/hwvideo.c"
 ${CROSS}gcc $F -c -o "$TMP/coda.o" "$TOP/hwvideo/coda.c"
 ${CROSS}gcc $F -c -o "$TMP/v4l2dec.o" "$TOP/hwvideo/v4l2dec.c"
+${CROSS}gcc $F -c -o "$TMP/ipu.o" "$TOP/hwvideo/ipu.c"
 ${CROSS}gcc -march=armv7-a -mfpu=vfpv3 -mfloat-abi=hard -c -o "$TMP/coda_svc.o" "$TOP/hwvideo/coda_svc.S"
-${CROSS}gcc $F -static -o "$TMP/hwvtest.elf" "$HERE/hwvtest.c" "$TMP/hwvideo.o" "$TMP/coda.o" "$TMP/v4l2dec.o" "$TMP/coda_svc.o" -L"$TMP/lib" -lvcdec
+${CROSS}gcc $F -static -o "$TMP/hwvtest.elf" "$HERE/hwvtest.c" "$TMP/hwvideo.o" "$TMP/coda.o" "$TMP/v4l2dec.o" "$TMP/ipu.o" "$TMP/coda_svc.o" -L"$TMP/lib" -lvcdec
 "$ELF2AIF" -e "$TMP/hwvtest.elf" "$TMP/HWVTest/hwvtest,ff8" >/dev/null
 [ -z "${KEEP_ELF:-}" ] || { mkdir -p "$KEEP_ELF"; cp "$TMP/hwvtest.elf" "$KEEP_ELF/"; }   # for ci/checks.sh
 cp "$HERE"/app/* "$TMP/HWVTest/"

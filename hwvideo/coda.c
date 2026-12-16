@@ -635,9 +635,34 @@ void coda_release_kept(void)
     for (int i = 0; i < MAX_SPARE; i++) pool_free(&kept.spare[i]);
 }
 
+/* (hwvideo 0.7) contiguous memory for others (hwvideo_rgb_alloc): a pool as the frames', not cacheable */
+#define MAX_EXTRA 8
+static buf_t extra[MAX_EXTRA];
+static int extra_exit;
+static void coda_exit(void);
+
+void *coda_mem_alloc(uint32_t size, const char **why)
+{
+    for (int i = 0; i < MAX_EXTRA; i++)
+        if (!extra[i].p) {
+            const char *no = pool_alloc(&extra[i], size, "hwvideo RGB", 0);
+            if (no) { if (why) *why = no; return NULL; }
+            if (!extra_exit) { extra_exit = 1; atexit(coda_exit); }
+            return extra[i].p;
+        }
+    if (why) *why = "too many";
+    return NULL;
+}
+
+void coda_mem_free(void *p)
+{
+    for (int i = 0; p && i < MAX_EXTRA; i++) if (extra[i].p == p) pool_free(&extra[i]);
+}
+
 /* at exit: the decoder still open closed, frames still held given back, and what's kept */
 static void coda_exit(void)
 {
+    for (int i = 0; i < MAX_EXTRA; i++) pool_free(&extra[i]);
     if (current) coda_close(current);
     while (zombies) {
         coda *z = zombies;
@@ -997,6 +1022,7 @@ int coda_receive(coda *c, coda_picture *p)
             p->planes[1] = base + ysize + (size_t)(c->top / 2) * (size_t)(c->w16 / 2) + (size_t)(c->left / 2);
             p->planes[2] = base + ysize + ysize / 4 + (size_t)(c->top / 2) * (size_t)(c->w16 / 2) + (size_t)(c->left / 2);
             p->strides[0] = c->w16; p->strides[1] = p->strides[2] = c->w16 / 2;
+            for (int i = 0; i < 3; i++) p->phys[i] = c->out[b].phys + (uint32_t)(p->planes[i] - base);
             p->buf = b;
             return HWVIDEO_OK;
         }

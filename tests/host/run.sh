@@ -83,7 +83,7 @@ grep -q "vcenc_test --exit: all passed" "$O/vcenc_exit.out" || bad=1
 
 # hwvideo: one interface over the decoders, on vcdec's fake (hevcdec stood in for)
 arm-linux-gnueabihf-gcc -O1 -marm -mno-unaligned-access -DVCDEC_HOST -DPROBE_TEST -DHWVIDEO_HOST -I$HERE/fake -I$HERE -I$TOP/vcdec -Wall \
-  -Wno-unused-function -no-pie -o "$O/hwvideo_test" "$HERE/hwvideo_test.c" "$TOP/hwvideo/hwvideo.c" "$TOP/hwvideo/coda.c" "$TOP/hwvideo/v4l2dec.c" "$HERE/coda_none.c" "$TOP/vcdec/vcdec.c" \
+  -Wno-unused-function -no-pie -o "$O/hwvideo_test" "$HERE/hwvideo_test.c" "$TOP/hwvideo/hwvideo.c" "$TOP/hwvideo/coda.c" "$TOP/hwvideo/v4l2dec.c" "$TOP/hwvideo/ipu.c" "$HERE/coda_none.c" "$TOP/vcdec/vcdec.c" \
   "$TOP/vcdec/vcmmal.c" "$TOP/vcdec/vcdec_copy.S" "$TOP/tools/vcdectest/vcdectest.c" || bad=1
 echo "== hwvideo_test (the backend chosen, refused, named; a whole H.264 decode, halving, late frames dropped,"
 echo "   frames held past close; hevcdec frames prepared or not)"
@@ -92,7 +92,7 @@ grep "FAIL\|hwvideo_test:" "$O/hwvideo_test.out"
 grep -q "hwvideo_test: all passed" "$O/hwvideo_test.out" || bad=1
 # (hwvideo 0.6) hwvideo's v4l2 backend (RISC OS on Linux) on a fake Linux with a V4L2 stateful decoder
 arm-linux-gnueabihf-gcc -O1 -marm -mno-unaligned-access -DHWVIDEO_HOST -DHWVIDEO_NO_HEVC -I$HERE/fake -Wall -Wextra -Wno-unused-parameter \
-  -no-pie -o "$O/v4l2_test" "$HERE/v4l2_test.c" "$TOP/hwvideo/hwvideo.c" "$TOP/hwvideo/coda.c" "$TOP/hwvideo/v4l2dec.c" || bad=1
+  -no-pie -o "$O/v4l2_test" "$HERE/v4l2_test.c" "$TOP/hwvideo/hwvideo.c" "$TOP/hwvideo/coda.c" "$TOP/hwvideo/v4l2dec.c" "$TOP/hwvideo/ipu.c" || bad=1
 echo "== v4l2_test (the device found or why not; whole decodes single- and multi-planar, I420 and NV12, cropped, cache hints,"
 echo "   the end by DECODER_CMD, an empty buffer or the EOS event; held past close, seeks, a change of size, big access units)"
 "$TOP/tests/qemu/aligntrap.sh" "$O/v4l2_test" > "$O/v4l2_test.out" || bad=1
@@ -100,7 +100,7 @@ grep "FAIL\|v4l2_test:" "$O/v4l2_test.out"
 grep -q "v4l2_test: all passed" "$O/v4l2_test.out" || bad=1
 # hwvideo's coda backend (the i.MX6's VPU) on a fake i.MX6 and CODA960 fed as packets come (a 64 KB ring, to wrap)
 arm-linux-gnueabihf-gcc -O1 -marm -mno-unaligned-access -DHWVIDEO_HOST -DHWVIDEO_NO_HEVC -DPROBE_TEST -DCODA_BB_SIZE=65536u -I$HERE/fake \
-  -Wall -Wno-unused-parameter -no-pie -o "$O/coda_test" "$HERE/coda_test.c" "$TOP/hwvideo/hwvideo.c" "$TOP/hwvideo/coda.c" "$TOP/hwvideo/v4l2dec.c" \
+  -Wall -Wno-unused-parameter -no-pie -o "$O/coda_test" "$HERE/coda_test.c" "$TOP/hwvideo/hwvideo.c" "$TOP/hwvideo/coda.c" "$TOP/hwvideo/v4l2dec.c" "$TOP/hwvideo/ipu.c" \
   "$TOP/tools/hwvtest/hwvtest.c" || bad=1
 echo "== coda_test (chosen and refused; whole, cropped, long (the ring wraps), held frames, a full queue, seeks, headers alone,"
 echo "   no SPS first, late frames dropped, too big, a hang, firmware already running, the clock; HWVTest on it)"

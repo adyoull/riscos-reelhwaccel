@@ -17,6 +17,7 @@
 #include <string.h>
 #include "kernel.h"
 #include "../../hwvideo/hwvideo.h"
+#include "../../hwvideo/ipu.h"
 #include "../../vcdec/vcdec.h"
 
 static int fails;
@@ -56,6 +57,7 @@ static struct {
     int frame_pic[32], frame_order[32];       /* the picture each frame holds, and its place in decode order */
     uint32_t fy[32], w16, h16, ysize;
     int seq_inits, seq_ends, set_frames, pic_runs, rot_writes, hung, refused, no_free, early_runs;
+    int smooth;                               /* (hwvideo 0.7) pictures smooth (no wrap), for scaling */
     char why[160];
 } m;
 static uint32_t now, next_pn;
@@ -77,6 +79,7 @@ static int live(void) { int n = 0; for (int i = 0; i < nblk; i++) n += blks[i].l
 static void refuse(const char *w) { if (!m.refused++) snprintf(m.why, sizeof m.why, "%s", w); }
 static uint8_t pix(int pic, int plane, int x, int y)
 {
+    if (m.smooth) return (uint8_t)(plane == 0 ? 40 + pic + x / 4 + y / 4 : plane == 1 ? 128 + (x - y) / 6 : 100 + y / 3);
     return (uint8_t)(plane == 0 ? pic * 13 + x * 3 + y * 5 : plane == 1 ? pic * 7 + x + y * 2 : pic * 11 + x * 2 + y);
 }
 
@@ -269,6 +272,176 @@ void hwv_coda_call(uint32_t fn, uint32_t start, uint32_t end)
     CHECK(0, "a cache operation on &%08X-&%08X, not a cached pool", (unsigned)start, (unsigned)end);
 }
 
+/* ---- (hwvideo 0.7) the i.MX6's IPU2, as the hardware does it (Linux's ipu-v3 and IPUProbe on the ARMX6): its
+   common registers and IDMAC, the IC, the channel parameter memory and the IC's task parameter memory. The
+   post-processing task runs when the IC is on (IPU_CONF), its task enabled (IC_CONF), channels 11 and 22 enabled
+   and both made ready; it converts at once (from the CPMEM's fields, the resizer setting and the CSC words) and
+   says so (channel 22's end of frame in IPU_INT_STAT0) a few reads later. ---- */
+#define IPU2 0x02800000u
+static struct {
+    uint32_t cm[0x10000 / 4], ic[0x1000 / 4], cpmem[0x1000 / 4], tpm[0x8000 / 4];
+    uint32_t ccgr3, gpr;
+    int busy, countdown, delay, hang;          /* a tile under way: reads of INT_STAT0 until its end */
+    int lag, out_done;                         /* shrinking, the read ends a few looks after the write (as the ARMX6's) */
+    int wedged;                                /* (as the ARMX6's) once hung, or stopped part way, it stays hung until the SRC resets it */
+    int tiles, full_starts, mem_resets, resets, refused, wrong_order;
+    char why[160];
+} ip;
+#define CM(o) ip.cm[(o) / 4]
+#define IC(o) ip.ic[(o) / 4]
+
+static void ip_refuse(const char *w) { if (!ip.refused++) snprintf(ip.why, sizeof ip.why, "%s", w); }
+
+static uint32_t cpf(int ch, uint32_t word, uint32_t bit, uint32_t size)   /* a CPMEM field */
+{
+    const uint32_t *d = &ip.cpmem[ch * 16 + word * 8];
+    uint32_t i = bit / 32, ofs = bit % 32, mask = (1u << size) - 1, v = d[i] >> ofs;
+    if (ofs + size > 32) v |= d[i + 1] << (32 - ofs);
+    return v & mask;
+}
+
+static int sx(uint32_t v, int bits) { return (int)(v << (32 - bits)) >> (32 - bits); }
+
+/* a plane's value at (x, y) of a picture halved d times (means of 2^d x 2^d blocks), bilinear between them */
+static double ip_sample(const uint8_t *p, int stride, int w, int h, int d, double x, double y)
+{
+    int n = 1 << d, dw = w >> d, dh = h >> d, x0 = (int)x, y0 = (int)y;
+    double fx = x - x0, fy = y - y0, v[2][2];
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    for (int j = 0; j < 2; j++)
+        for (int i = 0; i < 2; i++) {
+            int bx = x0 + i < dw ? x0 + i : dw - 1, by = y0 + j < dh ? y0 + j : dh - 1, sum = 0;
+            for (int yy = 0; yy < n; yy++) for (int xx = 0; xx < n; xx++) {
+                int px = bx * n + xx < w ? bx * n + xx : w - 1, py = by * n + yy < h ? by * n + yy : h - 1;
+                sum += p[py * stride + px];
+            }
+            v[j][i] = (double)sum / (n * n);
+        }
+    return (v[0][0] * (1 - fx) + v[0][1] * fx) * (1 - fy) + (v[1][0] * (1 - fx) + v[1][1] * fx) * fy;
+}
+
+static void ip_run(void)
+{
+    uint32_t in_w = cpf(11, 0, 125, 13) + 1, in_h = cpf(11, 0, 138, 12) + 1, ys = cpf(11, 1, 102, 14) + 1, uvs = cpf(11, 1, 128, 14) + 1;
+    uint32_t y = cpf(11, 1, 0, 29) << 3, u = y + (cpf(11, 0, 46, 22) << 3), v = y + (cpf(11, 0, 68, 22) << 3);
+    uint32_t ow = cpf(22, 0, 125, 13) + 1, oh = cpf(22, 0, 138, 12) + 1, os = cpf(22, 1, 102, 14) + 1, o = cpf(22, 1, 0, 29) << 3;
+    uint32_t rsc = IC(0x00c), conf = IC(0x000);
+    uint8_t *py, *pu, *pv, *po;
+    int c[3][3], a[3], scale;
+    const uint32_t *t = &ip.tpm[0x6060 / 4];
+    if (!(CM(0x000) & 4)) { ip_refuse("the PP task with the IC off (IPU_CONF)"); return; }
+    if (cpf(11, 1, 85, 4) != 2 || cpf(22, 1, 85, 4) != 7) { ip_refuse("formats: in not YUV420 planar, or out not RGB"); return; }
+    if (cpf(22, 0, 107, 3) != 0 || cpf(22, 1, 116, 3) != 7 || cpf(22, 1, 119, 3) != 7 || cpf(22, 1, 122, 3) != 7) { ip_refuse("out not 32bpp, 8-bit"); return; }
+    if (ow > 1024 || oh > 1024) { ip_refuse("an output tile over 1024"); return; }
+    if (in_w % 8 || ow % 8) { ip_refuse("a tile width not a multiple of 8 (the IC stops answering)"); return; }
+    if ((IC(0x01c) >> 20 & 0x3ff) != oh - 1 || (IC(0x020) >> 20 & 0x3ff) != ow - 1) { ip_refuse("IC_IDMAC_2/3 not the output tile's size"); return; }
+    for (int ch = 11, w = (int)in_w; ch <= 22; ch += 11, w = (int)ow) {
+        int b16 = ch == 11 ? (IC(0x018) >> 5 & 1) : (IC(0x018) >> 2 & 1), npb = (int)cpf(ch, 1, 78, 7);
+        if (npb != (b16 ? 15 : 7) || (b16 && w % 16)) { ip_refuse("bursts: NPB, IC_IDMAC_1 and the width disagree"); return; }
+    }
+    if (!(py = phys_mem(y, ys * (in_h - 1) + in_w)) || !(pu = phys_mem(u, uvs * ((in_h + 1) / 2 - 1) + (in_w + 1) / 2)) ||
+        !(pv = phys_mem(v, uvs * ((in_h + 1) / 2 - 1) + (in_w + 1) / 2)) || !(po = phys_mem(o, os * (oh - 1) + ow * 4))) {
+        ip_refuse("DMA outside memory"); return;
+    }
+    a[0] = sx(((t[0] >> 27) & 0x1f) | ((t[1] & 0xff) << 5), 13); a[1] = sx(((t[2] >> 27) & 0x1f) | ((t[3] & 0xff) << 5), 13);
+    a[2] = sx(((t[4] >> 27) & 0x1f) | ((t[5] & 0xff) << 5), 13);
+    c[0][0] = sx(t[0] >> 18 & 0x1ff, 9); c[1][1] = sx(t[0] >> 9 & 0x1ff, 9); c[2][2] = sx(t[0] & 0x1ff, 9);
+    c[0][1] = sx(t[2] >> 18 & 0x1ff, 9); c[1][0] = sx(t[2] >> 9 & 0x1ff, 9); c[2][0] = sx(t[2] & 0x1ff, 9);
+    c[0][2] = sx(t[4] >> 18 & 0x1ff, 9); c[1][2] = sx(t[4] >> 9 & 0x1ff, 9); c[2][1] = sx(t[4] & 0x1ff, 9);
+    scale = (int)(t[1] >> 8 & 3);
+    {
+        int dv = (int)(rsc >> 30), dh = (int)(rsc >> 14 & 3);
+        double stv = (rsc >> 16 & 0x3fff) / 8192.0, sth = (rsc & 0x3fff) / 8192.0;
+        for (uint32_t j = 0; j < oh; j++)
+            for (uint32_t i = 0; i < ow; i++) {
+                double X = i * sth, Y = j * stv, yuv[3], out[3];
+                uint32_t word = 0;
+                yuv[0] = ip_sample(py, (int)ys, (int)in_w, (int)in_h, 0, X * (1 << dh), Y * (1 << dv));
+                yuv[1] = ip_sample(pu, (int)uvs, (int)(in_w + 1) / 2, (int)(in_h + 1) / 2, 0, X * (1 << dh) / 2, Y * (1 << dv) / 2);
+                yuv[2] = ip_sample(pv, (int)uvs, (int)(in_w + 1) / 2, (int)(in_h + 1) / 2, 0, X * (1 << dh) / 2, Y * (1 << dv) / 2);
+                for (int k = 0; k < 3; k++) {
+                    double z = conf & (1u << 17) ? (1 << (scale - 1)) * ((c[k][0] * yuv[0] + c[k][1] * yuv[1] + c[k][2] * yuv[2]) / 256.0 + a[k] / 4.0) : yuv[k];
+                    out[k] = z < 0 ? 0 : z > 255 ? 255 : z;
+                }
+                for (int k = 0; k < 3; k++) word |= (uint32_t)(out[k] + 0.5) << (32 - 8 - cpf(22, 1, 128 + 5 * (uint32_t)k, 5));
+                memcpy(po + j * os + i * 4, &word, 4);
+            }
+    }
+}
+
+/* the PP task starts when everything is ready */
+static void ip_kick(void)
+{
+    uint32_t chm = (1u << 11) | (1u << 22);
+    if (ip.busy || !(IC(0x000) & (1u << 16)) || (CM(0x8004) & chm) != chm || (CM(0x268) & chm) != chm) return;
+    CM(0x268) &= ~chm;                         /* (both buffers taken) */
+    ip.tiles++;
+    ip_run();
+    ip.busy = 1;
+    ip.out_done = 0;
+    ip.countdown = ip.delay;
+    ip.lag = cpf(11, 0, 125, 13) > cpf(22, 0, 125, 13) || cpf(11, 0, 138, 12) > cpf(22, 0, 138, 12) ? 3 : 0;
+}
+
+static uint32_t ip_read(uint32_t p)
+{
+    if (p >= IPU2 + 0x200000u && p < IPU2 + 0x210000u) {
+        uint32_t o = p - IPU2 - 0x200000u;
+        if (o == 0x200 && ip.busy && ip.hang) ip.wedged = 1;
+        if (o == 0x200 && ip.busy && !ip.wedged && ip.countdown-- <= 0) {
+            if (!ip.out_done) { CM(0x200) |= 1u << 22; ip.out_done = 1; ip.countdown = ip.lag; }   /* (the write's end) */
+            if (ip.out_done && ip.countdown <= 0) { CM(0x200) |= 1u << 11; ip.busy = 0; ip.out_done = 0; }   /* (the read's) */
+        }
+        if (o == 0x8100) return ip.busy ? 1u << 22 : 0;
+        return CM(o);
+    }
+    if (p >= IPU2 + 0x220000u && p < IPU2 + 0x221000u) return IC(p - IPU2 - 0x220000u);
+    if (p >= IPU2 + 0x300000u && p < IPU2 + 0x301000u) return ip.cpmem[(p - IPU2 - 0x300000u) / 4];
+    if (p >= IPU2 + 0x360000u && p < IPU2 + 0x368000u) return ip.tpm[(p - IPU2 - 0x360000u) / 4];
+    CHECK(0, "an IPU2 read of &%08X", (unsigned)p);
+    return 0;
+}
+
+static void ip_write(uint32_t p, uint32_t v)
+{
+    if (p >= IPU2 + 0x200000u && p < IPU2 + 0x210000u) {
+        uint32_t o = p - IPU2 - 0x200000u;
+        switch (o) {
+        case 0x0dc: if (v & 0x80000000u) { ip.mem_resets++; memset(ip.cpmem, 0, sizeof ip.cpmem); memset(ip.tpm, 0, sizeof ip.tpm); } return;
+        case 0x0e4: ip.gpr = v; return;
+        case 0x200: CM(0x200) &= ~v; return;           /* (write one to clear) */
+        case 0x23c: return;                            /* (a channel's buffer pointer reset) */
+        case 0x268:
+            if (ip.gpr & 0x80000000u) CM(0x268) &= ~v; /* (write one to clear while IPU_GPR says so) */
+            else { CM(0x268) |= v; ip_kick(); }
+            return;
+        case 0x8004: CM(o) = v; if (!(v & (1u << 22)) && ip.busy) { ip.busy = 0; ip.wedged = 1; } ip_kick(); return;   /* (stopped part way) */
+        }
+        CM(o) = v;
+        return;
+    }
+    if (p >= IPU2 + 0x220000u && p < IPU2 + 0x221000u) {
+        uint32_t o = p - IPU2 - 0x220000u, was = IC(o);
+        if ((o == 0x00c || o == 0x018 || o == 0x01c || o == 0x020) && ip.busy) ip.wrong_order++;
+        IC(o) = v;
+        if (o == 0 && !(v & (1u << 16)) && ip.busy) { ip.busy = 0; ip.wedged = 1; }   /* (the task stopped part way) */
+        if (o == 0 && (v & (1u << 16)) && !(was & (1u << 16))) { ip.full_starts++; ip_kick(); }
+        return;
+    }
+    if (p >= IPU2 + 0x300000u && p < IPU2 + 0x301000u) { if (ip.busy) ip.wrong_order++; ip.cpmem[(p - IPU2 - 0x300000u) / 4] = v; return; }
+    if (p >= IPU2 + 0x360000u && p < IPU2 + 0x368000u) { ip.tpm[(p - IPU2 - 0x360000u) / 4] = v; return; }
+    CHECK(0, "an IPU2 write of &%X to &%08X", (unsigned)v, (unsigned)p);
+}
+
+static void ip_reset(void)
+{
+    memset(&ip, 0, sizeof ip);
+    ip.ccgr3 = 0xffffffffu;
+    ip.delay = 3;
+    CM(0x8000) = 0x2f;                         /* (IDMAC_CONF as the ARMX6's) */
+}
+
 uint32_t hwv_coda_read(uint32_t a)
 {
     uint32_t p = a - LOG;
@@ -276,7 +449,9 @@ uint32_t hwv_coda_read(uint32_t a)
     if (p == 0x020C4000u + 0x80) return m.ccgr6;
     if (p == 0x020C8000u + 0x140) return m.pmu_core;
     if (p == 0x020C8000u + 0x260) { m.ixs_looked++; return m.digprog; }
-    if (p == 0x020D8000u) { uint32_t v = m.src_scr; m.src_scr &= ~4u; return v; }
+    if (p == 0x020D8000u) { uint32_t v = m.src_scr; m.src_scr &= ~(4u | (1u << 12)); return v; }
+    if (p == 0x020C4000u + 0x74) return ip.ccgr3;
+    if (p >= IPU2 && p < IPU2 + 0x400000u) return ip_read(p);
     CHECK(0, "a read of &%08X", (unsigned)a);
     return 0;
 }
@@ -287,8 +462,19 @@ void hwv_coda_write(uint32_t a, uint32_t v)
     if (a == STUB || a == STUB + 4) { CHECK(stub_live && v == 0xe1a0f00eu, "the pools' handler"); return; }
     if (p >= 0x02040000u && p < 0x0207C000u) { vpu_access(p - 0x02040000u, 1, v); return; }
     if (p == 0x020C4000u + 0x80) { m.ccgr6 = v; return; }
+    if (p >= IPU2 && p < IPU2 + 0x400000u) { ip_write(p, v); return; }
     if (p == 0x020D8000u) {
         if (v & 4) { uint32_t keep = R(0x018) && m.fw_running_before ? 1 : 0; memset(m.regs, 0, sizeof m.regs); m.running = 0; m.pending = 0; (void)keep; }
+        if (v & (1u << 12)) {                  /* IPU2 reset: its registers as at power on, the hang gone */
+            uint32_t ccgr3 = ip.ccgr3;
+            int t = ip.tiles, fs = ip.full_starts, mr = ip.mem_resets, rs = ip.resets, rf = ip.refused, wo = ip.wrong_order, d = ip.delay, h = ip.hang;
+            char why[160];
+            memcpy(why, ip.why, sizeof why);
+            memset(&ip, 0, sizeof ip);
+            ip.ccgr3 = ccgr3; ip.tiles = t; ip.full_starts = fs; ip.mem_resets = mr; ip.resets = rs + 1; ip.refused = rf; ip.wrong_order = wo;
+            ip.delay = d; ip.hang = h; memcpy(ip.why, why, sizeof why);
+            CM(0x8000) = 0x2f;
+        }
         m.src_scr = v;
         return;
     }
@@ -327,14 +513,18 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
         if (r->r[0] == 13) { r->r[3] = (long)((uint32_t)r->r[1] + LOG); return NULL; }
         if ((r->r[0] & 0xff) == 12) { r->r[3] = (long)next_pn; next_pn += (uint32_t)r->r[1] >> 12; return NULL; }
         if (r->r[0] == 0xA00) { if (b[1] != 0x8000) return &err; b[0] = 0x100; return NULL; }
-        if (r->r[0] == 0x2200) {
-            if (b[1] == 0x8000) { b[2] = 0x100000; return NULL; }
-            for (int i = 0; i < nblk; i++)
-                if (blks[i].live && b[1] >= (uint32_t)(uintptr_t)blks[i].p && b[1] < (uint32_t)(uintptr_t)blks[i].p + blks[i].size) {
-                    b[2] = blks[i].phys + (b[1] - (uint32_t)(uintptr_t)blks[i].p);
-                    return NULL;
-                }
-            return &err;
+        if (r->r[0] == 0x2200) {                 /* (a list of r2 pages: (page, logical, physical) each) */
+            for (long e = 0; e < (r->r[2] ? r->r[2] : 1); e++, b += 3) {
+                int found = 0;
+                if (b[1] == 0x8000) { b[2] = 0x100000; continue; }
+                for (int i = 0; i < nblk && !found; i++)
+                    if (blks[i].live && b[1] >= (uint32_t)(uintptr_t)blks[i].p && b[1] < (uint32_t)(uintptr_t)blks[i].p + blks[i].size) {
+                        b[2] = blks[i].phys + (b[1] - (uint32_t)(uintptr_t)blks[i].p);
+                        found = 1;
+                    }
+                if (!found) return &err;
+            }
+            return NULL;
         }
         break;
     case 0x66: {
@@ -383,6 +573,7 @@ static void reset_machine(void)
     m.w = 64; m.h = 48; m.need = 4; m.delay = 2;
     m.busy_delay = 3;                         /* (every command takes three looks at the busy flag) */
     next_pn = 0x30000;
+    ip_reset();
     setenv("ReelHWAccel$CODAFirmware", "/tmp/coda_test_fw", 1);
     setenv("ReelHWAccel$CODACached", "1", 1);   /* (cached frames, the cache model's way, unless a test says not) */
 }
@@ -479,6 +670,189 @@ static void cleaned(const char *what)
     CHECK(live() == 0 && !stub_live && !m.running && m.ccgr6 == 0xffffffff && m.gdi_stops >= 1 && m.gdi_stops == m.starts,
           "%s: %d pools left, handler %d, running %d, %d memory-interface stops for %d starts", what, live(), stub_live, m.running,
           m.gdi_stops, m.starts);
+}
+
+/* ---- (hwvideo 0.7) frames to RGB on the fake IPU2 ---- */
+
+/* a "screen": contiguous memory at a physical address of its own */
+static uint8_t *screen_make(uint32_t size, uint32_t phys)
+{
+    blks[nblk].p = aligned_alloc(4096, (size + 4095) & ~4095u);
+    blks[nblk].size = (size + 4095) & ~4095u;
+    blks[nblk].phys = phys; blks[nblk].live = 1; blks[nblk].cached = 0; blks[nblk].dev = NULL;
+    memset(blks[nblk].p, 0x55, blks[nblk].size);
+    return blks[nblk++].p;
+}
+static void screen_free(uint8_t *p) { for (int i = 0; i < nblk; i++) if (blks[i].live && blks[i].p == p) { blks[i].live = 0; free(p); } }
+
+static hwvideo_frame *one_frame(hwvideo *d)
+{
+    hwvideo_frame *f = NULL;
+    for (int k = 0, spins = 0; !f && spins < 100000; spins++) {
+        if (k < 8) { size_t n = make_au(k, 8); if (hwvideo_send(d, au, n, (int64_t)k * 1000, k, k ? 0 : HWVIDEO_KEYFRAME) == HWVIDEO_OK) k++; }
+        if (hwvideo_receive(d, &f) != HWVIDEO_OK) f = NULL;
+    }
+    return f;
+}
+
+static int rgb_done(int *polls)
+{
+    int r;
+    *polls = 0;
+    while ((r = hwvideo_rgb_poll()) == 0 && ++*polls < 100000) {}
+    return r;
+}
+
+/* the result against floating point: the matrix (Y video or full range), bilinear across the whole picture */
+static double rgb_check(hwvideo_frame *f, const uint8_t *scr, int stride, int ow, int oh, int bt709, int full, int *worst)
+{
+    hwvideo_frame_info in;
+    hwvideo_frame_info_get(f, &in);
+    int iw = in.width, ih = in.height, cw = (iw + 1) / 2;
+    uint8_t *pl[3] = { malloc((size_t)iw * ih), malloc((size_t)cw * ((ih + 1) / 2)), malloc((size_t)cw * ((ih + 1) / 2)) };
+    int st[3] = { iw, cw, cw };
+    double kr = bt709 ? 1.5748 : 1.402, kgu = bt709 ? 0.187324 : 0.344136, kgv = bt709 ? 0.468124 : 0.714136, kb = bt709 ? 1.8556 : 1.772, sum = 0;
+    hwvideo_frame_to_i420(f, pl, st);
+    *worst = 0;
+    for (int y = 0; y < oh; y++)
+        for (int x = 0; x < ow; x++) {
+            double sxp = ow > 1 ? (double)x * (iw - 1) / (ow - 1) : 0, syp = oh > 1 ? (double)y * (ih - 1) / (oh - 1) : 0, yuv[3];
+            for (int p = 0; p < 3; p++) {
+                double px = p ? sxp / 2 : sxp, py = p ? syp / 2 : syp;
+                int w = p ? cw : iw, h = p ? (ih + 1) / 2 : ih, x0 = (int)px, y0 = (int)py, x1 = x0 + 1 < w ? x0 + 1 : x0, y1 = y0 + 1 < h ? y0 + 1 : y0;
+                double fx = px - x0, fy = py - y0;
+                yuv[p] = (pl[p][y0 * st[p] + x0] * (1 - fx) + pl[p][y0 * st[p] + x1] * fx) * (1 - fy) + (pl[p][y1 * st[p] + x0] * (1 - fx) + pl[p][y1 * st[p] + x1] * fx) * fy;
+            }
+            {
+                double Y = full ? yuv[0] : (yuv[0] - 16) * 255 / 219, s = full ? 1.0 : 255.0 / 224, U = (yuv[1] - 128) * s, V = (yuv[2] - 128) * s, rgb[3];
+                rgb[0] = Y + kr * V; rgb[1] = Y - kgu * U - kgv * V; rgb[2] = Y + kb * U;
+                for (int c = 0; c < 3; c++) {
+                    double e = rgb[c] < 0 ? 0 : rgb[c] > 255 ? 255 : rgb[c];
+                    int d = (int)scr[y * stride + x * 4 + c] - (int)(e + 0.5);
+                    if (d < 0) d = -d;
+                    if (d > *worst) *worst = d;
+                    sum += d;
+                }
+                if (scr[y * stride + x * 4 + 3] != 0) *worst = 999;   /* (T written 0) */
+            }
+        }
+    for (int p = 0; p < 3; p++) free(pl[p]);
+    return sum / (3.0 * ow * oh);
+}
+
+static void rgb_tests(void)
+{
+    static const struct { int ow, oh; unsigned flags; int tiles, full_starts; } cs[4] = {
+        { 432, 240, 0, 1, 1 },                                         /* the frame's own size */
+        { 1920, 1080, 0, 4, 4 },                                       /* 2 x 2 tiles */
+        { 216, 120, HWVIDEO_RGB_BT709, 1, 1 },                         /* halved */
+        { 1368, 768, HWVIDEO_RGB_FULL_RANGE | HWVIDEO_RGB_BT709, 2, 2 } /* uneven tiles */
+    };
+    hwvideo *d;
+    hwvideo_frame *f;
+    hwvideo_caps k;
+    uint8_t *scr;
+    int r, polls, worst;
+    double mean;
+    reset_machine(); m.w = 432; m.h = 240; m.smooth = 1;
+    d = open_coda();
+    hwvideo_get_caps(d, &k);
+    CHECK(k.features & HWVIDEO_FEAT_RGB, "coda without HWVIDEO_FEAT_RGB");
+    f = one_frame(d);
+    CHECK(f != NULL, "no frame");
+    if (!f) return;
+    scr = screen_make(1920 * 1080 * 4, 0x50000000u);
+    {   /* the tiles as Linux's ipu-image-convert makes them: 1920 to 1280 columns, seam at 912 / 608, steps "closest" but the last */
+        ipu_span sp[IPU_MAX_TILES];
+        uint32_t dn = 9;
+        int n = ipu_plan(1920, 1280, 16, 2, 8, 8, 8, sp, &dn);
+        CHECK(n == 2 && dn == 0 && sp[0].ix == 0 && sp[0].iw == 920 && sp[0].ox == 0 && sp[0].ow == 608 && sp[0].rsz == 12288 &&
+              sp[1].ix == 912 && sp[1].iw == 1008 && sp[1].ox == 608 && sp[1].ow == 672 && sp[1].rsz == 12294,
+              "1920 to 1280: %d tiles [%u+%u %u+%u %u] [%u+%u %u+%u %u]", n, sp[0].ix, sp[0].iw, sp[0].ox, sp[0].ow, sp[0].rsz, sp[1].ix, sp[1].iw,
+              sp[1].ox, sp[1].ow, sp[1].rsz);
+        n = ipu_plan(1920, 960, 16, 2, 8, 8, 8, sp, &dn);
+        CHECK(n == 1 && dn == 1 && sp[0].iw == 1920 && sp[0].ow == 960 && sp[0].rsz == 8192, "1920 to 960: %d tiles, %u halvings", n, dn);
+    }
+    ip.wedged = 1;                             /* (hung by some program before: the first start resets it) */
+    for (int i = 0; i < 4; i++) {
+        int t0 = ip.tiles, s0 = ip.full_starts;
+        memset(scr, 0x55, 1920 * 1080 * 4);
+        r = hwvideo_frame_to_rgb_start(f, scr, cs[i].ow * 4, cs[i].ow, cs[i].oh, cs[i].flags);
+        CHECK(r == HWVIDEO_OK, "%dx%d: start %d %s", cs[i].ow, cs[i].oh, r, hwvideo_rgb_error());
+        if (r != HWVIDEO_OK) continue;
+        CHECK(hwvideo_frame_to_rgb_start(f, scr, cs[i].ow * 4, cs[i].ow, cs[i].oh, 0) == HWVIDEO_AGAIN, "a second while one runs: not AGAIN");
+        r = rgb_done(&polls);
+        CHECK(r == 1 && polls >= 2, "%dx%d: poll %d after %d", cs[i].ow, cs[i].oh, r, polls);
+        mean = rgb_check(f, scr, cs[i].ow * 4, cs[i].ow, cs[i].oh, (cs[i].flags & HWVIDEO_RGB_BT709) != 0, (cs[i].flags & HWVIDEO_RGB_FULL_RANGE) != 0, &worst);
+        CHECK(worst <= 4 && mean < 1.0, "%dx%d: against floating point, worst %d, mean %.2f", cs[i].ow, cs[i].oh, worst, mean);
+        CHECK(ip.tiles - t0 == cs[i].tiles && ip.full_starts - s0 == cs[i].full_starts, "%dx%d: %d tiles, %d set up (want %d, %d)", cs[i].ow,
+              cs[i].oh, ip.tiles - t0, ip.full_starts - s0, cs[i].tiles, cs[i].full_starts);
+        CHECK(CM(0x000) == 0 && IC(0x000) == 0 && (CM(0x8004) & ((1u << 11) | (1u << 22))) == 0, "%dx%d: IPU2 not given up", cs[i].ow, cs[i].oh);
+    }
+    /* refusals: software instead */
+    {
+        uint8_t *heap = malloc(432 * 240 * 4 + 64);
+        CHECK(hwvideo_frame_to_rgb_start(f, heap, 432 * 4, 432, 240, 0) == HWVIDEO_UNSUPPORTED && strstr(hwvideo_rgb_error(), "contiguous"),
+              "memory not contiguous: %s", hwvideo_rgb_error());
+        free(heap);
+    }
+    {   /* memory whose pages are all there but not one after another */
+        uint8_t *two = aligned_alloc(4096, 432 * 240 * 4 + 4096);
+        uint32_t half = (432 * 240 * 4 / 2 + 4095) & ~4095u;
+        blks[nblk].p = two; blks[nblk].size = half; blks[nblk].phys = 0x60000000u; blks[nblk].live = 1; blks[nblk].cached = 0; blks[nblk].dev = NULL; nblk++;
+        blks[nblk].p = two + half; blks[nblk].size = 432 * 240 * 4 + 4096 - half; blks[nblk].phys = 0x68000000u; blks[nblk].live = 1; blks[nblk].cached = 0;
+        blks[nblk].dev = NULL; nblk++;
+        CHECK(hwvideo_frame_to_rgb_start(f, two, 432 * 4, 432, 240, 0) == HWVIDEO_UNSUPPORTED && strstr(hwvideo_rgb_error(), "contiguous"),
+              "pages not one after another: %s", hwvideo_rgb_error());
+        blks[nblk - 1].live = blks[nblk - 2].live = 0;
+        free(two);
+    }
+    CHECK(hwvideo_frame_to_rgb_start(f, scr + 4, 432 * 4, 432, 240, 0) == HWVIDEO_UNSUPPORTED, "misaligned: started");
+    CHECK(hwvideo_frame_to_rgb_start(f, scr, 432 * 4, 430, 240, 0) == HWVIDEO_UNSUPPORTED, "width 430: started");
+    CHECK(hwvideo_frame_to_rgb_start(f, scr, 432 * 4, 96, 56, 0) == HWVIDEO_UNSUPPORTED && strstr(hwvideo_rgb_error(), "4:1"), "more than 4:1 smaller: %s",
+          hwvideo_rgb_error());
+    CM(0x000) = 0x660;                                        /* (someone else's: the display's bits) */
+    CHECK(hwvideo_frame_to_rgb_start(f, scr, 432 * 4, 432, 240, 0) == HWVIDEO_UNSUPPORTED && strstr(hwvideo_rgb_error(), "in use") && CM(0x000) == 0x660,
+          "IPU2 in use: %s", hwvideo_rgb_error());
+    CM(0x000) = 0;
+    ip.ccgr3 &= ~(3u << 6);
+    CHECK(hwvideo_frame_to_rgb_start(f, scr, 432 * 4, 432, 240, 0) == HWVIDEO_UNSUPPORTED && strstr(hwvideo_rgb_error(), "clock"), "IPU2's clock off: %s",
+          hwvideo_rgb_error());
+    ip.ccgr3 = 0xffffffffu;
+    /* a tile that never ends: given up after a second, the error said */
+    ip.hang = 1;
+    CHECK(hwvideo_frame_to_rgb_start(f, scr, 432 * 4, 432, 240, 0) == HWVIDEO_OK, "hang: not started");
+    r = rgb_done(&polls);
+    CHECK(r == HWVIDEO_ERROR && strstr(hwvideo_rgb_error(), "stopped answering") && CM(0x000) == 0 && IC(0x000) == 0, "hang: %d %s", r, hwvideo_rgb_error());
+    ip.hang = 0;
+    CHECK(ip.resets == 2 && !ip.wedged, "hang: IPU2 not reset (%d resets)", ip.resets);
+    CHECK(hwvideo_frame_to_rgb_start(f, scr, 432 * 4, 432, 240, 0) == HWVIDEO_OK && rgb_done(&polls) == 1, "after the hang: %s", hwvideo_rgb_error());
+    /* stopped part way: the tile under way left to finish, so not hung; then started again */
+    CHECK(hwvideo_frame_to_rgb_start(f, scr, 1920 * 4, 1920, 1080, 0) == HWVIDEO_OK && hwvideo_rgb_poll() == 0, "stop: not started");
+    hwvideo_rgb_stop();
+    CHECK(CM(0x000) == 0 && IC(0x000) == 0 && hwvideo_rgb_poll() == 1 && !ip.wedged && ip.resets == 2, "stop: IPU2 not given up, or hung (%d resets)",
+          ip.resets);
+    CHECK(!ip.refused && !ip.wrong_order, "the fake IPU2: %d refused (%s), %d set while a tile ran", ip.refused, ip.why, ip.wrong_order);
+    {   /* into hwvideo's own contiguous memory */
+        uint32_t *mem = hwvideo_rgb_alloc(432 * 240 * 4);
+        CHECK(mem && hwvideo_frame_to_rgb_start(f, mem, 432 * 4, 432, 240, 0) == HWVIDEO_OK && rgb_done(&polls) == 1, "hwvideo_rgb_alloc: %s", hwvideo_rgb_error());
+        if (mem) {
+            mean = rgb_check(f, (const uint8_t *)mem, 432 * 4, 432, 240, 0, 0, &worst);
+            CHECK(worst <= 4, "hwvideo_rgb_alloc's memory: worst %d", worst);
+        }
+        hwvideo_rgb_free(mem);
+    }
+    {   /* the frame found from its Y plane (an AVFrame's data[0] with h264_reelhw's zero_copy); not once released */
+        const uint8_t *pp[3];
+        int ps[3];
+        CHECK(hwvideo_frame_planes(f, pp, ps) == HWVIDEO_OK && hwvideo_frame_find(pp[0]) == f && !hwvideo_frame_find(pp[0] + 1) &&
+              !hwvideo_frame_find(NULL), "hwvideo_frame_find: not the frame");
+        hwvideo_frame_release(f);
+        CHECK(!hwvideo_frame_find(pp[0]), "hwvideo_frame_find: a released frame");
+    }
+    hwvideo_close(d);
+    screen_free(scr);
+    cleaned("rgb");
 }
 
 int main(void)
@@ -1088,6 +1462,7 @@ int main(void)
         remove("/tmp/coda_test.h264"); remove("/tmp/coda_test.crc"); remove("/tmp/coda_test_hwv.out");
     }
 
+    rgb_tests();                              /* (hwvideo 0.7) */
     remove("/tmp/coda_test_fw");
     printf("coda_test: %s (%d failures)\n", fails ? "FAILED" : "all passed", fails);
     return fails != 0;

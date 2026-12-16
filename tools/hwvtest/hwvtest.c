@@ -8,7 +8,7 @@
  * Choices:ReelHWAccel.vpu_fw_imx6q, where !VPUFirmware puts it), or
  * (0.1.7) under RISC OS on Linux, Linux's own decoder (V4L2).
  *
- *   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] clip.h264 [expected.crc]
+ *   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] clip.h264 [expected.crc]
  *      -o file   also add the report to file
  *      -m n      stop after n pictures
  *      -b name   that backend only (else this machine's)
@@ -23,6 +23,10 @@
  *      -T n      (0.1.6) skipping turned on and off every n access units
  *                sent (as Reel does when behind and caught up)
  *      -w file   (0.1.8) the first picture written to file, as I420
+ *      -g WxH    (0.1.9) every picture also converted to WxH RGB in hardware
+ *      -W file   (0.1.10) with -g: the first picture's RGB written to file (WxH words, red in the low byte)
+ *                (hwvideo_frame_to_rgb_start: the ARMX6's IPU2), timed, the
+ *                first three checked against floating point
  *      -F n      (0.1.6) fed as a player: n receives for each access unit
  *                sent (else one), so little is queued
  *      (0.1.6) with -S or -T, a first decode with nothing skipped learns
@@ -38,8 +42,9 @@
 #include <string.h>
 #include "kernel.h"
 #include "../../hwvideo/hwvideo.h"
+#include "../../hwvideo/ipu.h"
 
-#define HWVTEST_VERSION "0.1.8"
+#define HWVTEST_VERSION "0.1.15"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -184,6 +189,104 @@ static int close_to(const uint8_t *p, int w, int h, int j)
     return m <= 1.0f;
 }
 
+/* (0.1.9) -g: every picture also converted to RGB by hwvideo_frame_to_rgb_start (the ARMX6's IPU2), timed,
+   and the first three checked against floating point (BT.601 video range; bilinear across the picture) */
+static int rgb_w, rgb_h, rgb_n, rgb_checked, rgb_worst, rgb_refused, rgb_wx, rgb_wy, rgb_wc, rgb_got, rgb_want;
+static const char *rgb_dump;
+static uint32_t rgb_cs, rgb_polls;
+static uint32_t *rgb_mem;
+
+/* worst difference from floating point, as the IC works: the chroma made 4:4:4 by repeating it (so a sharp edge in
+   colour stays sharp), halved by averaging as the downsizer does, then bilinear where each tile samples (its own
+   step, as Linux's: a hair from x * (iw - 1) / (ow - 1), which at a hard edge is far out). Also counted: the mean,
+   and the share more than 16 out */
+static double rgb_sum, rgb_cnt, rgb_far, *rgb_px, *rgb_py;
+static uint32_t rgb_dx, rgb_dy;
+static int rgb_compare(const uint8_t *i420, int iw, int ih, const uint32_t *out, int ow, int oh)
+{
+    int cw = (iw + 1) / 2, ch = (ih + 1) / 2, worst = 0, hw, hh, nx, ny;
+    const uint8_t *pl[3] = { i420, i420 + (size_t)iw * ih, i420 + (size_t)iw * ih + (size_t)cw * ch };
+    float *hp;
+    if (!rgb_px) {
+        rgb_px = malloc(sizeof *rgb_px * (size_t)ow); rgb_py = malloc(sizeof *rgb_py * (size_t)oh);
+        if (!rgb_px || !rgb_py || !ipu_positions((uint32_t)iw, (uint32_t)ow, 1, rgb_px, &rgb_dx) ||
+            !ipu_positions((uint32_t)ih, (uint32_t)oh, 0, rgb_py, &rgb_dy)) {
+            free(rgb_px); free(rgb_py); rgb_px = rgb_py = NULL;
+            return 999;
+        }
+    }
+    nx = 1 << rgb_dx; ny = 1 << rgb_dy; hw = iw >> rgb_dx; hh = ih >> rgb_dy;
+    if (!(hp = malloc(sizeof *hp * 3 * (size_t)hw * hh))) return 999;
+    for (int p = 0; p < 3; p++) {                 /* the planes, 4:4:4 and halved */
+        int sh = p ? 1 : 0, st = p ? cw : iw;
+        for (int y = 0; y < hh; y++)
+            for (int x = 0; x < hw; x++) {
+                int sum = 0;
+                for (int j = 0; j < ny; j++) for (int i = 0; i < nx; i++) sum += pl[p][((y * ny + j) >> sh) * st + ((x * nx + i) >> sh)];
+                hp[((size_t)p * hh + y) * hw + x] = (float)sum / (nx * ny);
+            }
+    }
+    for (int y = 0; y < oh; y++)
+        for (int x = 0; x < ow; x++) {
+            double sxp = rgb_px[x], syp = rgb_py[y], yuv[3], rgb[3], fx, fy;
+            int x0, y0, x1, y1;
+            if (sxp > hw - 1) sxp = hw - 1;
+            if (syp > hh - 1) syp = hh - 1;
+            x0 = (int)sxp; y0 = (int)syp; x1 = x0 + 1 < hw ? x0 + 1 : x0; y1 = y0 + 1 < hh ? y0 + 1 : y0;
+            fx = sxp - x0; fy = syp - y0;
+            for (int p = 0; p < 3; p++) {
+                const float *q = hp + (size_t)p * hh * hw;
+                yuv[p] = (q[y0 * hw + x0] * (1 - fx) + q[y0 * hw + x1] * fx) * (1 - fy) + (q[y1 * hw + x0] * (1 - fx) + q[y1 * hw + x1] * fx) * fy;
+            }
+            {
+                double Y = (yuv[0] - 16) * 255 / 219, U = (yuv[1] - 128) * 255 / 224, V = (yuv[2] - 128) * 255 / 224;
+                uint32_t px = out[(size_t)y * ow + x];
+                rgb[0] = Y + 1.402 * V; rgb[1] = Y - 0.344136 * U - 0.714136 * V; rgb[2] = Y + 1.772 * U;
+                for (int c = 0; c < 3; c++) {
+                    double e = rgb[c] < 0 ? 0 : rgb[c] > 255 ? 255 : rgb[c];
+                    int d = (int)(px >> (8 * c) & 0xff) - (int)(e + 0.5);
+                    if (d < 0) d = -d;
+                    rgb_sum += d; rgb_cnt++;
+                    if (d > 16) rgb_far++;
+                    if (d > worst) {
+                        worst = d;
+                        if (worst > rgb_worst) { rgb_wx = x; rgb_wy = y; rgb_wc = c; rgb_got = (int)(px >> (8 * c) & 0xff); rgb_want = (int)(e + 0.5); }
+                    }
+                }
+            }
+        }
+    free(hp);
+    return worst;
+}
+
+static void rgb_one(hwvideo_frame *fr, const uint8_t *i420, int iw, int ih)
+{
+    uint32_t t0;
+    int r;
+    if (!rgb_w || rgb_refused) return;
+    if (!rgb_mem && !(rgb_mem = hwvideo_rgb_alloc((size_t)rgb_w * rgb_h * 4))) {
+        say("RGB: no memory for it (%s)\n", hwvideo_rgb_error()); rgb_refused = 1; return;
+    }
+    t0 = now_cs();
+    if ((r = hwvideo_frame_to_rgb_start(fr, rgb_mem, rgb_w * 4, rgb_w, rgb_h, 0)) != HWVIDEO_OK) {
+        say("RGB: not in hardware (%d: %s)\n", r, hwvideo_rgb_error()); rgb_refused = 1; return;
+    }
+    while ((r = hwvideo_rgb_poll()) == 0) rgb_polls++;
+    rgb_cs += now_cs() - t0;
+    if (r != 1) { say("RGB: picture %d: %s\n", rgb_n, hwvideo_rgb_error()); rgb_refused = 1; return; }
+    if (!rgb_n && rgb_dump) {
+        FILE *df = fopen(rgb_dump, "wb");
+        if (!df || fwrite(rgb_mem, 4, (size_t)rgb_w * rgb_h, df) != (size_t)rgb_w * rgb_h) say("RGB: can't write %s\n", rgb_dump);
+        if (df) fclose(df);
+    }
+    if (rgb_checked < 3 && i420) {
+        int w = rgb_compare(i420, iw, ih, rgb_mem, rgb_w, rgb_h);
+        if (w > rgb_worst) rgb_worst = w;
+        rgb_checked++;
+    }
+    rgb_n++;
+}
+
 int probe_main(int argc, char **argv)
 {
     const char *report = NULL, *clip = NULL, *crc = NULL, *backend = NULL, *dump = NULL, *sigs = NULL;
@@ -207,6 +310,8 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-m") && n) { maxpics = atoi(n); i++; }
         else if (!strcmp(a, "-b") && n) { backend = n; i++; }
         else if (!strcmp(a, "-w") && n) { dump = n; i++; }
+        else if (!strcmp(a, "-W") && n) { rgb_dump = n; i++; }
+        else if (!strcmp(a, "-g") && n) { if (sscanf(n, "%dx%d", &rgb_w, &rgb_h) != 2) rgb_w = rgb_h = 0; i++; }
         else if (!strcmp(a, "-H")) hold = 1;
         else if (!strcmp(a, "-n")) noread = 1;
         else if (!strcmp(a, "-S") && n) { skip = n[0] == 'k' ? HWVIDEO_SKIP_NONKEY : HWVIDEO_SKIP_NONREF; i++; }
@@ -216,10 +321,10 @@ int probe_main(int argc, char **argv)
         else if (!clip) clip = a;
         else if (!crc) crc = a;
         else if (!sigs) sigs = a;
-        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
+        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
     }
     if (noread) crc = NULL;
-    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
+    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
     if (report) out2 = fopen(report, "a");
     say("\n==== HWVTest %s (hwvideo %s): %s%s%s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "", noread ? ", -n" : "",
         skip == HWVIDEO_SKIP_NONREF ? ", -S n (non-reference pictures skipped)" : skip == HWVIDEO_SKIP_NONKEY ? ", -S k (all but I pictures skipped)" : "");
@@ -347,6 +452,7 @@ int probe_main(int argc, char **argv)
                     }
                 }
                 if (shown == 0) say("First picture: %dx%d, %u cs after the open began\n", in.width, in.height, (unsigned)(now_cs() - t_open));
+                rgb_one(fr, pic, in.width, in.height);
                 shown++;
                 if (hold) {                       /* (up to three held, the oldest released) */
                     if (nheld == 3) { hwvideo_frame_release(held[0]); memmove(held, held + 1, 2 * sizeof held[0]); nheld--; }
@@ -364,6 +470,12 @@ int probe_main(int argc, char **argv)
             nskipped = (int)st.skipped;
             say("Skipped: %d pictures (not decoded)\n", nskipped);
         }
+        if (rgb_w && rgb_n) say("RGB (IPU2): %d pictures converted to %dx%d, %u.%u ms each from start to done (%u polls), the first %d against floating point: mean %.2f out, %.3f%% more than 16 out, worst %d\n",
+                                rgb_n, rgb_w, rgb_h, (unsigned)(rgb_cs * 10 / (uint32_t)rgb_n), (unsigned)(rgb_cs * 100 / (uint32_t)rgb_n % 10),
+                                (unsigned)rgb_polls, rgb_checked, rgb_cnt ? rgb_sum / rgb_cnt : 0.0, rgb_cnt ? rgb_far * 100 / rgb_cnt : 0.0, rgb_worst);
+        if (rgb_w && rgb_checked && rgb_worst > 6) bad = 1;   /* (the ARMX6: within 4) */
+        if (rgb_w && rgb_worst > 6)
+            say("RGB: worst at (%d, %d), %s %d, should be %d\n", rgb_wx, rgb_wy, rgb_wc == 0 ? "red" : rgb_wc == 1 ? "green" : "blue", rgb_got, rgb_want);
         say("Decoded: %d pictures in %u cs overall, %s (%u.%u pictures a second); %u cs in send, "
             "%u cs in receive\n", shown, (unsigned)cs_all, noread ? "not read" : "each converted to I420 and checked", cs_all ? (unsigned)(shown * 100 / cs_all) : 0u,
             cs_all ? (unsigned)(shown * 1000 / cs_all % 10) : 0u, (unsigned)cs_send, (unsigned)cs_recv);
@@ -386,6 +498,9 @@ int probe_main(int argc, char **argv)
 out:
     hwvideo_close(d);
     free(pic); free(s); free(want); free(au_off); free(ref_pts); free(sig); sig = NULL; nsig = 0;
+    hwvideo_rgb_free(rgb_mem); rgb_mem = NULL; rgb_w = rgb_h = rgb_n = rgb_checked = rgb_worst = rgb_refused = 0; rgb_cs = rgb_polls = 0;
+    rgb_sum = rgb_cnt = rgb_far = 0;
+    free(rgb_px); free(rgb_py); rgb_px = rgb_py = NULL;
     want = NULL; au_off = NULL;
     if (out2) fclose(out2);
     out2 = NULL;

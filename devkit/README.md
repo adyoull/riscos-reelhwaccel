@@ -54,6 +54,7 @@ so a program asks for one decoder and needn't know which:
   - **(0.2.38, hwvideo 0.4.2) Late pictures:** with `drop_before` ahead of the decoder, a receive runs the VPU picture after picture (up to 20 cs a call) until one is on time, so a player calling at about the picture rate still catches up.
   - **(0.2.36) The close line:** "coda: N runs; the VPU running N cs, idle between runs N cs; no run for want of stream N times, with every picture buffer held N times" says where a decode's time went.
   - **Seeking:** a flush (a seek) ends the sequence and starts again at the next keyframe with its SPS.
+  - **(0.2.43, hwvideo 0.7) RGB in hardware:** `hwvideo_frame_to_rgb_start` has IPU2 convert and scale a frame to 32bpp (the desktop's TBGR) into the screen or contiguous memory, while the program carries on; `hwvideo_rgb_poll` at each Wimp poll moves it along (1080p is 2 x 2 tiles). 1080p to 1280x720 in about 30 ms, to 1920x1080 in 44 ms, within 4 of floating point. With h264_reelhw's zero-copy frames, `hwvideo_frame_find(frame->data[0])` gives the hwvideo frame. See hwvideo.h.
 - **`h264_vchiq` stays** as it is, for programs that ask for the VideoCore by name.
 - **hwvideo on its own:**
   - `hwvideo_probe` and `hwvideo_open` choose the backend.

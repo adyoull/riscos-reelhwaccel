@@ -20,6 +20,7 @@ typedef struct {
     const uint8_t *planes[3];       /* I420 in the decoder's buffer (user readable) */
     int strides[3];
     int buf;                        /* for coda_release */
+    uint32_t phys[3];               /* (hwvideo 0.7) the planes' physical addresses, for the IPU */
 } coda_picture;
 
 /* NULL if this looks like an i.MX6 with NXP's firmware named
@@ -46,5 +47,8 @@ void coda_close(coda *c);
 /* (hwvideo 0.4) the firmware left running and the memory kept by closed decoders, given back */
 void coda_release_kept(void);
 const char *coda_error(const coda *c);
+/* (hwvideo 0.7) physically contiguous memory (not cacheable), for hwvideo_rgb_alloc: NULL and why if none */
+void *coda_mem_alloc(uint32_t size, const char **why);
+void coda_mem_free(void *p);
 
 #endif

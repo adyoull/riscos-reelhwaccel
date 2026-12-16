@@ -16,6 +16,7 @@
 #include "../vcdec/vcdec.h"
 #include "coda.h"
 #include "v4l2dec.h"
+#include "ipu.h"
 #ifndef HWVIDEO_NO_HEVC
 #include "../hevcdec/hwhevcdec.h"
 #include "../hevcdec/hevcdec_lsys.h"
@@ -79,6 +80,8 @@ struct hwvideo_frame {
     vcdec_hold *hold;
     coda *cd;
     int cbuf;
+    uint32_t phys[3];                   /* (0.7) coda: the planes' physical addresses */
+    hwvideo_frame *live_next;           /* (0.7) coda's frames given out and not yet released (hwvideo_frame_find) */
     v4l2set *vset;                      /* (0.6) v4l2: its set of pictures, and which */
     int vidx;
     uint8_t *p[3];
@@ -90,6 +93,7 @@ struct hwvideo_frame {
 
 static hwvideo *open_list;
 static char open_err[512];
+static hwvideo_frame *live_coda;                /* (0.7) */
 
 void hwvideo_config_init(hwvideo_config *c)
 {
@@ -114,7 +118,7 @@ static const backend_t backends[] = {
     { HWVIDEO_BACKEND_VCDEC, HWVIDEO_H264, HWVIDEO_KIND_STREAM, 1920, 1088, 0,
       HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_DIRECT, "vcdec" },
     { HWVIDEO_BACKEND_CODA, HWVIDEO_H264, HWVIDEO_KIND_STREAM, 1920, 1088, 0,
-      HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_SKIP_NONREF, "coda" },
+      HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_SKIP_NONREF | HWVIDEO_FEAT_RGB, "coda" },
     /* HEVC: the Pi 4's block (or Linux's rpivid under RISC OS on Linux) */
     { HWVIDEO_BACKEND_HEVCDEC, HWVIDEO_HEVC, HWVIDEO_KIND_PICTURE, 4096, 2304, 1,
       HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_10BIT | HWVIDEO_FEAT_OTHER_CORES | HWVIDEO_FEAT_PREALLOC, "hevcdec" },
@@ -325,6 +329,7 @@ void hwvideo_close(hwvideo *d)
 
 void hwvideo_close_all(void)
 {
+    ipu_stop();                         /* (0.7) a conversion under way abandoned, IPU2 given up */
     while (open_list) hwvideo_close(open_list);
     coda_release_kept();                /* (hwvideo 0.4) the VPU's firmware left running, and memory kept */
 }
@@ -435,10 +440,12 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
             }
             if (r != HWVIDEO_OK) { free(f); return r; }
             f->cd = d->cd; f->cbuf = cp.buf;
+            for (int i = 0; i < 3; i++) f->phys[i] = cp.phys[i];
             for (int i = 0; i < 3; i++) { f->p[i] = (uint8_t *)cp.planes[i]; f->s[i] = cp.strides[i]; }
             pic.width = cp.width; pic.height = cp.height; pic.pts = cp.pts;
             pic.flags = cp.keyframe ? VCDEC_PIC_KEYFRAME : 0;
             f->backend = HWVIDEO_BACKEND_CODA;
+            f->live_next = live_coda; live_coda = f;
         } else if (d->v4) {
             v4l2dec_picture vp;
             if ((r = v4l2dec_receive(d->v4, &vp)) != HWVIDEO_OK) { free(f); return r; }
@@ -607,8 +614,60 @@ int hwvideo_frame_to_i420_16(hwvideo_frame *f, uint16_t *const planes[3], const 
 void hwvideo_frame_release(hwvideo_frame *f)
 {
     if (!f) return;
+    if (f->backend == HWVIDEO_BACKEND_CODA)
+        for (hwvideo_frame **pp = &live_coda; *pp; pp = &(*pp)->live_next) if (*pp == f) { *pp = f->live_next; break; }
     if (f->hold) vcdec_release(f->hold);
     if (f->cd) coda_release(f->cd, f->cbuf);
     if (f->vset) v4l2dec_release(f->vset, f->vidx);
     free(f);
 }
+
+/* ---- (0.7) RGB in hardware: the ARMX6's IPU2 ---- */
+
+hwvideo_frame *hwvideo_frame_find(const void *plane0)
+{
+    for (hwvideo_frame *f = live_coda; f; f = f->live_next) if (plane0 && (const void *)f->p[0] == plane0) return f;
+    return NULL;
+}
+
+static char rgb_err[200];
+static int rgb_exit_set;
+static void rgb_exit(void) { ipu_stop(); }
+
+int hwvideo_frame_to_rgb_start(hwvideo_frame *f, void *dest, int dest_stride, int w, int h, unsigned flags)
+{
+    ipu_src s;
+    int r;
+    rgb_err[0] = 0;
+    if (!f || !dest || w <= 0 || h <= 0 || dest_stride <= 0) { snprintf(rgb_err, sizeof rgb_err, "bad arguments"); return HWVIDEO_EINVAL; }
+    if (!f->cd || f->info.layout != HWVIDEO_LAYOUT_I420) {
+        snprintf(rgb_err, sizeof rgb_err, "only the ARMX6's frames (coda's) are converted in hardware");
+        return HWVIDEO_UNSUPPORTED;
+    }
+    s.y = f->phys[0]; s.u = f->phys[1]; s.v = f->phys[2];
+    s.ystride = (uint32_t)f->s[0]; s.uvstride = (uint32_t)f->s[1];
+    s.w = (uint32_t)f->info.width; s.h = (uint32_t)f->info.height;
+    if (!rgb_exit_set) { rgb_exit_set = 1; atexit(rgb_exit); }
+    r = ipu_start(&s, dest, (uint32_t)dest_stride, (uint32_t)w, (uint32_t)h, flags, rgb_err, sizeof rgb_err);
+    return r;
+}
+
+int hwvideo_rgb_poll(void)
+{
+    int r = ipu_poll();
+    if (r == HWVIDEO_ERROR) snprintf(rgb_err, sizeof rgb_err, "IPU2 stopped answering: the conversion abandoned");
+    return r;
+}
+
+void hwvideo_rgb_stop(void) { ipu_stop(); }
+const char *hwvideo_rgb_error(void) { return rgb_err; }
+
+void *hwvideo_rgb_alloc(size_t size)
+{
+    const char *no = NULL;
+    void *p = size ? coda_mem_alloc((uint32_t)size, &no) : NULL;
+    if (!p) snprintf(rgb_err, sizeof rgb_err, "no contiguous memory: %s", no ? no : "size 0");
+    return p;
+}
+
+void hwvideo_rgb_free(void *p) { coda_mem_free(p); }
