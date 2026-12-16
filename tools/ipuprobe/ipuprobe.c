@@ -33,7 +33,13 @@
  * Linux's drivers/gpu/ipu-v3 (ipu-common.c, ipu-cpmem.c, ipu-ic.c,
  * ipu-ic-csc.c, ipu-image-convert.c; GPL-2.0) were the reference, not copied.
  *
- *   ipuprobe [-o file] [-c]
+ *   ipuprobe [-o file] [-c] [-s [-K]]
+ * (0.03) -s: where IPU2's time goes: its clock (from the CCM and ANATOP),
+ * and 720p, 1080p and 720p-to-1080p conversions timed the 0.02 way, the
+ * light way between tiles (Linux's: the channels given the next tile's
+ * addresses, not stopped), with the IDMAC's bursts locked, and with the
+ * channels' priority high. -K: then again with IPU2 at 264 MHz from the
+ * MMDC clock (its own divider only, gated while changed, put back after).
  *
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
@@ -46,7 +52,7 @@
 #include "kernel.h"
 #include "../../common/contig.h"
 
-#define IPUPROBE_VERSION "0.02"
+#define IPUPROBE_VERSION "0.03"
 
 uint32_t coda_svc_read(uint32_t addr);     /* (CODAProbe's: a word read in SVC mode) */
 void coda_svc_write(uint32_t addr, uint32_t value);
@@ -177,6 +183,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out2 = fopen(argv[++i], "a");
         else if (!strcmp(argv[i], "-c")) conv = 1;
+        else if (!strcmp(argv[i], "-s")) conv = ipu_speed = 1;
+        else if (!strcmp(argv[i], "-K")) ipu_clock = 1;
     }
     if (conv) {
         int r = convert_main();

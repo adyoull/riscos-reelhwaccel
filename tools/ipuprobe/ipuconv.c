@@ -29,6 +29,8 @@
 #define IPU_CHA_CUR_BUF 0x23c
 #define IPU_CHA_BUF0_RDY 0x268
 #define IDMAC_CHA_EN   0x8004
+#define IDMAC_CHA_PRI  0x8014
+#define IDMAC_CH_LOCK_EN_1 0x8024
 #define IDMAC_CHA_BUSY 0x8100
 #define IPU_CONF_IC_EN (1u << 2)
 /* the IC's (Linux's ipu-ic.c) */
@@ -44,6 +46,8 @@
 #define CH_OUT 22                            /* IPUV3_CHANNEL_IC_PP_MEM */
 
 static uint32_t i2cm, i2ic, i2cp, i2tp;     /* IPU2's registers, mapped */
+static int speed_bad;
+int ipu_speed, ipu_clock;                    /* (0.03) -s, -K */
 static uint32_t rdr(uint32_t a) { return coda_svc_read(a); }
 static void wrr(uint32_t a, uint32_t v) { coda_svc_write(a, v); }
 
@@ -319,6 +323,22 @@ static int tile_start(const job_t *j, int tx, int ty)
 
 static int tile_done(void) { return (rdr(i2cm + IPU_INT_STAT0) >> CH_OUT) & 1; }
 
+/* (0.03) the next tile the light way, as Linux's ipu-image-convert does between tiles of the same size: the
+   channels left enabled (paused at their end of frame), given the tile's addresses and made ready again */
+static int opt_light, opt_lock, opt_pri;
+static void tile_next(const job_t *j, int tx, int ty)
+{
+    uint32_t tiw = j->iw / (uint32_t)j->cols, tih = j->ih / (uint32_t)j->rows, tow = j->ow / (uint32_t)j->cols, toh = j->oh / (uint32_t)j->rows;
+    uint32_t y = j->in_phys + (uint32_t)ty * tih * j->in_stride + (uint32_t)tx * tiw;
+    uint32_t uv = j->in_phys + j->in_stride * j->in_h + (uint32_t)ty * (tih / 2) * j->in_stride + (uint32_t)tx * tiw;
+    uint32_t o = j->out_phys + (uint32_t)ty * toh * j->out_stride + (uint32_t)tx * tow * 4;
+    chan_nv12(CH_IN, tiw, tih, j->in_stride, y, uv - y, tiw % 16 ? 8 : 16);
+    chan_rgb32(CH_OUT, tow, toh, j->out_stride, o, tow % 16 ? 8 : 16);
+    wrr(i2cm + IPU_INT_STAT0, 1u << CH_OUT);
+    wrr(i2cm + IPU_CHA_BUF0_RDY, 1u << CH_IN);
+    wrr(i2cm + IPU_CHA_BUF0_RDY, 1u << CH_OUT);
+}
+
 static int hung;                               /* a tile didn't finish: stop everything */
 
 /* a whole picture, tile by tile; work(n) is the ARM's, run while waiting (0: just poll) */
@@ -327,7 +347,8 @@ static int convert(const job_t *j, void (*work)(void))
     for (int ty = 0; ty < j->rows; ty++)
         for (int tx = 0; tx < j->cols; tx++) {
             uint32_t t0 = now_cs();
-            if (tile_start(j, tx, ty)) { say("  tile %d,%d: the resizer can't do this size\n", tx, ty); tile_stop(); return -1; }
+            if (opt_light && (tx || ty)) tile_next(j, tx, ty);
+            else if (tile_start(j, tx, ty)) { say("  tile %d,%d: the resizer can't do this size\n", tx, ty); tile_stop(); return -1; }
             while (!tile_done()) {
                 if (work) work();
                 if (now_cs() - t0 > 100) {
@@ -338,8 +359,9 @@ static int convert(const job_t *j, void (*work)(void))
                     return -1;
                 }
             }
-            tile_stop();
+            if (!opt_light) tile_stop();
         }
+    if (opt_light) tile_stop();
     return 0;
 }
 
@@ -476,6 +498,98 @@ done:
     return bad;
 }
 
+/* ---- (0.03) -s: where IPU2's time goes ---- */
+
+static uint32_t anatop;
+static double ipu2_mhz(uint32_t ccm, char *t, size_t tn)
+{
+    uint32_t cbcdr = rdr(ccm + 0x14), cbcmr = rdr(ccm + 0x18), cscdr3 = rdr(ccm + 0x3c);
+    uint32_t pfd480 = anatop ? rdr(anatop + 0xf0) : 0, pfd528 = anatop ? rdr(anatop + 0x100) : 0;
+    double pll2 = 528, pll3 = 480, f2_0 = (pfd528 & 0x3f) ? pll2 * 18 / (pfd528 & 0x3f) : 0, f2_2 = (pfd528 >> 16 & 0x3f) ? pll2 * 18 / (pfd528 >> 16 & 0x3f) : 0;
+    double f3_1 = (pfd480 >> 8 & 0x3f) ? pll3 * 18 / (pfd480 >> 8 & 0x3f) : 0, periph, mmdc, src[4], f;
+    if (cbcdr >> 25 & 1) {
+        static const double p2[4] = { 480, 24, 528, 0 };
+        periph = p2[cbcmr >> 12 & 3] / ((cbcdr >> 27 & 7) + 1);
+    } else {
+        const double pre[4] = { pll2, f2_2, f2_0, f2_2 / 2 };
+        periph = pre[cbcmr >> 18 & 3];
+    }
+    mmdc = periph / ((cbcdr >> 19 & 7) + 1);
+    src[0] = mmdc; src[1] = f2_2; src[2] = 120; src[3] = f3_1;
+    f = src[cscdr3 >> 14 & 3] / ((cscdr3 >> 16 & 7) + 1);
+    snprintf(t, tn, "CSCDR3 &%08X: IPU2 from %s (%.0f MHz) / %u = %.0f MHz (IPU1: from source %u / %u); MMDC ch0 AXI %.0f MHz",
+             (unsigned)cscdr3, (cscdr3 >> 14 & 3) == 0 ? "the MMDC ch0 AXI clock" : (cscdr3 >> 14 & 3) == 1 ? "PLL2 PFD2" :
+             (cscdr3 >> 14 & 3) == 2 ? "PLL3 / 4 (120 MHz)" : "PLL3 PFD1", src[cscdr3 >> 14 & 3], (unsigned)((cscdr3 >> 16 & 7) + 1), f,
+             (unsigned)(cscdr3 >> 9 & 3), (unsigned)((cscdr3 >> 11 & 7) + 1), mmdc);
+    return f;
+}
+
+static double time_job(const job_t *j)
+{
+    uint32_t t0 = now_cs(), t, n = 0;
+    while ((t = now_cs() - t0) < 100 && !hung) { if (convert(j, NULL)) return 0; n++; }
+    return n ? t * 10.0 / n : 0;
+}
+
+static void speed_runs(buf_t *in, buf_t *out)
+{
+    static const struct { const char *name; int light, lock, pri; } v[4] = {
+        { "as 0.02 (the IC stopped and started for each tile)", 0, 0, 0 },
+        { "the light way between tiles (as Linux)", 1, 0, 0 },
+        { "light, and the IDMAC's bursts locked (8)", 1, 1, 0 },
+        { "light, locked, and the channels' priority high", 1, 1, 1 } };
+    static const uint32_t sz[3][4] = { { 1280, 720, 1280, 720 }, { 1920, 1080, 1920, 1080 }, { 1280, 720, 1920, 1080 } };
+    uint32_t lock0 = rdr(i2cm + IDMAC_CH_LOCK_EN_1), pri0 = rdr(i2cm + IDMAC_CHA_PRI);
+    uint8_t *nv = malloc(1920 * 1080 * 3 / 2);
+    if (!nv) return;
+    for (int c = 0; c < 3 && !hung; c++) {
+        job_t j;
+        memset(&j, 0, sizeof j);
+        j.in_phys = in->phys; j.in_stride = sz[c][0]; j.in_h = sz[c][1];
+        j.out_phys = out->phys; j.out_stride = sz[c][2] * 4;
+        j.iw = sz[c][0]; j.ih = sz[c][1]; j.ow = sz[c][2]; j.oh = sz[c][3];
+        j.cols = (int)((j.ow + 1023) / 1024); j.rows = (int)((j.oh + 1023) / 1024);
+        make_nv12(nv, j.iw, j.ih, 1);
+        coda_svc_copy(in->p, nv, j.iw * j.ih * 3 / 2);
+        csc_write(&cscs[0]);
+        say("  %ux%u to %ux%u (%d x %d tiles):\n", (unsigned)j.iw, (unsigned)j.ih, (unsigned)j.ow, (unsigned)j.oh, j.cols, j.rows);
+        for (int k = 0; k < 4 && !hung; k++) {
+            double ms;
+            opt_light = v[k].light; opt_lock = v[k].lock; opt_pri = v[k].pri;
+            wrr(i2cm + IDMAC_CH_LOCK_EN_1, opt_lock ? (lock0 & ~((3u << 2) | (3u << 14))) | (3u << 2) | (3u << 14) : lock0);
+            wrr(i2cm + IDMAC_CHA_PRI, opt_pri ? pri0 | (1u << CH_IN) | (1u << CH_OUT) : pri0);
+            ms = time_job(&j);
+            say("    %-55s %5.1f ms a picture (%.1f a second; %.0f megapixels a second out)\n", v[k].name, ms, ms ? 1000 / ms : 0.0,
+                ms ? j.ow * (double)j.oh / ms / 1000 : 0.0);
+        }
+    }
+    {   /* the light way's pictures still right? */
+        job_t j;
+        uint8_t *ref = malloc((size_t)1920 * 1080 * 3);
+        uint32_t *res = malloc((size_t)1920 * 1080 * 4);
+        if (ref && res && !hung) {
+            memset(&j, 0, sizeof j);
+            j.in_phys = in->phys; j.in_stride = 1920; j.in_h = 1080; j.out_phys = out->phys; j.out_stride = 1920 * 4;
+            j.iw = 1920; j.ih = 1080; j.ow = 1920; j.oh = 1080; j.cols = 2; j.rows = 2;
+            make_nv12(nv, 1920, 1080, 1);
+            coda_svc_copy(in->p, nv, 1920 * 1080 * 3 / 2);
+            memset(res, 0x55, (size_t)1920 * 1080 * 4);
+            coda_svc_copy(out->p, res, 1920 * 1080 * 4);
+            if (!convert(&j, NULL)) {
+                coda_svc_copy(res, out->p, 1920 * 1080 * 4);
+                reference(&cscs[0], nv, 1920, 1080, ref, 1920, 1080);
+                say("  1080p the last way, checked:\n");
+                if (check(res, ref, &j)) speed_bad = 1;
+            }
+        }
+        free(ref); free(res);
+    }
+    opt_light = opt_lock = opt_pri = 0;
+    wrr(i2cm + IDMAC_CH_LOCK_EN_1, lock0);
+    wrr(i2cm + IDMAC_CHA_PRI, pri0);
+    free(nv);
+}
+
 static int convert_main(void)
 {
     uint32_t ccm, g, base = IPU2_PHYS, t0;
@@ -506,14 +620,47 @@ static int convert_main(void)
     memset(ma, 1, 64 * 1024);
     say("Memory: in at physical &%08X, out at &%08X (not cacheable)\n", (unsigned)in.phys, (unsigned)out.phys);
     wrr(i2cm + IPU_CONF, rdr(i2cm + IPU_CONF) | IPU_CONF_IC_EN);
+    if (ipu_speed) {
+        char t[300];
+        uint32_t cscdr3 = rdr(ccm + 0x3c), ccgr3 = rdr(ccm + CCM_CCGR3);
+        double f;
+        anatop = map_io(0x020C8000u, 0x1000);
+        f = ipu2_mhz(ccm, t, sizeof t);
+        say("\nIPU2's clock: %s\n", t);
+        speed_runs(&in, &out);
+        if (ipu_clock && !hung) {
+            /* IPU2 from the MMDC ch0 AXI clock, undivided (264 MHz, as Linux's default), only if that's no faster than 270 MHz;
+               its clock gated while the mux and divider change (the CCM's rule), then the old setting put back at the end */
+            uint32_t want = cscdr3 & ~((3u << 14) | (7u << 16));
+            char t2[300];
+            wrr(ccm + CCM_CCGR3, ccgr3 & ~(3u << 6));
+            wrr(ccm + 0x3c, want);
+            wrr(ccm + CCM_CCGR3, ccgr3);
+            f = ipu2_mhz(ccm, t2, sizeof t2);
+            if (f > 270 || f < 1) {
+                say("\nIPU2 at %.0f MHz would be too fast: put back\n", f);
+                wrr(ccm + CCM_CCGR3, ccgr3 & ~(3u << 6)); wrr(ccm + 0x3c, cscdr3); wrr(ccm + CCM_CCGR3, ccgr3);
+            } else {
+                say("\nIPU2's clock changed: %s\n", t2);
+                speed_runs(&in, &out);
+                wrr(ccm + CCM_CCGR3, ccgr3 & ~(3u << 6)); wrr(ccm + 0x3c, cscdr3); wrr(ccm + CCM_CCGR3, ccgr3);
+                ipu2_mhz(ccm, t2, sizeof t2);
+                say("IPU2's clock put back: %s\n", t2);
+            }
+        }
+        (void)f;
+        goto finish;
+    }
     bad |= run_case("720p, 1:1", &cscs[0], 1, 1280, 720, 1280, 720, &in, &out, 1);
     for (int c = 1; c < 4 && !hung; c++) bad |= run_case("720p, 1:1", &cscs[c], c < 2, 1280, 720, 1280, 720, &in, &out, 0);
     if (!hung) bad |= run_case("720p to 1080p", &cscs[0], 1, 1280, 720, 1920, 1080, &in, &out, 1);
     if (!hung) bad |= run_case("1080p, 1:1", &cscs[1], 1, 1920, 1080, 1920, 1080, &in, &out, 1);
     if (!hung) bad |= run_case("1080p to 960x540 (halved)", &cscs[1], 1, 1920, 1080, 960, 540, &in, &out, 1);
+finish:
     tile_stop();
     wrr(i2cm + IPU_CONF, rdr(i2cm + IPU_CONF) & ~IPU_CONF_IC_EN);
     pool_free(&in); pool_free(&out);
+    bad |= speed_bad;
     say("\nIPU2 left: IPU_CONF &%08X, channels &%08X, IC_CONF &%08X\n", (unsigned)rdr(i2cm + IPU_CONF), (unsigned)rdr(i2cm + IDMAC_CHA_EN),
         (unsigned)rdr(i2ic + IC_CONF));
     say("\nResult: %s\n", hung ? "IPU2 STOPPED part way (see above)" : bad ? "converted, but differs from the reference (see above)" :
