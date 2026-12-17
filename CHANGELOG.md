@@ -1,5 +1,11 @@
 # Changes
 
+## devkit 0.2.46 (r92): HWVideoIPU 0.02 with ROOL's allocations
+
+- **RISC OS Allocations (17 Dec 2026)** reserved HWVideoIPU as a module name and a \*command, and allocated the error block **&824450** ("HWVideoIPU module (ReelHWAccel: i.MX6 IPU2 interrupt)").
+- **HWVideoIPU 0.02:** its two errors moved from the provisional &81A5C0–C1 to &824450 (no memory for the workspace) and &824451 (not an i.MX6). Nothing else changed; hwvideo (0.8) is unchanged.
+- **Devkit 0.2.46:** the same libraries as 0.2.45, with HWVideoIPU 0.02. HWVTest 0.1.19 is 0.1.18 with HWVideoIPU 0.02 in its zip.
+
 ## devkit 0.2.45 (r91): hwvideo 0.8 and the HWVideoIPU module: IPU2's interrupt starts the tiles; HWVTest 0.1.18
 
 - **Asked by riscos-ffmpeg** (Reel null-polls 7,000–14,000 times a second while IPU2 converts), and agreed by the owner.

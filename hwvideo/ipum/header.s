@@ -20,7 +20,7 @@ module_base:
         .word   flags - module_base
 
 title:  .asciz  "HWVideoIPU"
-help:   .asciz  "HWVideoIPU\t0.01 (16 Dec 2026) IPU2's interrupt for hwvideo (riscos-reelhwaccel)"
+help:   .asciz  "HWVideoIPU\t0.02 (17 Dec 2026) IPU2's interrupt for hwvideo (riscos-reelhwaccel)"
         .balign 4
 flags:  .word   1                               @ 32-bit compatible
 

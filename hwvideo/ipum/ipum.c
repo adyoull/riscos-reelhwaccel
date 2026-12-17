@@ -215,8 +215,8 @@ static int find_device(ipum_ws *w)
     return 0;
 }
 
-static const err_t e_mem = { 0x81A5C0, "HWVideoIPU: no memory for the workspace" };
-static const err_t e_not = { 0x81A5C1, "HWVideoIPU: not an i.MX6 (the GIC can't be mapped)" };
+static const err_t e_mem = { 0x824450, "HWVideoIPU: no memory for the workspace" };
+static const err_t e_not = { 0x824451, "HWVideoIPU: not an i.MX6 (the GIC can't be mapped)" };
 
 HIDDEN const err_t *ipum_init(ipum_ws **pw)
 {
