@@ -141,7 +141,8 @@ void hwv_coda_call(uint32_t fn, uint32_t r0, uint32_t r1);
 #define SKIP_MODE_NONREF   2u
 #define CUR_IDX_SKIPPED    (-2)
 
-typedef struct { void *p; uint32_t phys, size, cap, area, pages; int cached; } buf_t;   /* (size: as asked; cap: the pages') */
+typedef struct { void *p; uint32_t phys, size, cap, area, pages, gen; int cached; } buf_t;   /* (size: as asked; cap: the pages'; gen: (0.9) which allocation) */
+static uint32_t gen_count;                  /* (hwvideo 0.9) allocations so far: a buffer's gen, so a program can tell new memory at an old address */
 typedef struct { uint32_t end; int64_t pts; int key; } meta_t;
 
 struct coda {
@@ -334,6 +335,7 @@ static const char *pool_alloc(buf_t *b, uint32_t size, const char *name, int cac
     b->phys = phys[0];
     b->size = size;
     b->cap = pages << 12;
+    b->gen = ++gen_count;
     b->cached = cached;
     return NULL;
 }
@@ -1024,6 +1026,8 @@ int coda_receive(coda *c, coda_picture *p)
             p->strides[0] = c->w16; p->strides[1] = p->strides[2] = c->w16 / 2;
             for (int i = 0; i < 3; i++) p->phys[i] = c->out[b].phys + (uint32_t)(p->planes[i] - base);
             p->buf = b;
+            p->buf_base = c->out[b].p; p->buf_size = c->out[b].cap; p->buf_phys = c->out[b].phys;
+            p->buf_gen = c->out[b].gen; p->buf_cached = c->out[b].cached;
             return HWVIDEO_OK;
         }
         if (c->dead) return HWVIDEO_ERROR;

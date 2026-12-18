@@ -161,7 +161,7 @@ static void decoding(void)
     setup_planes(0, 0);
     ngot = wrong_pics = 0;
     r = hwvideo_open(&d, &c);
-    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.8: vcdec"), "open: %d %s", r, hwvideo_open_error());
+    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.9: vcdec"), "open: %d %s", r, hwvideo_open_error());
     if (!d) return;
     r = hv_feed(d, 1);
     hwvideo_get_stats(d, &s);
@@ -200,6 +200,7 @@ static void decoding(void)
         }
         hwvideo_close_all();                 /* (as at exit) */
         CHECK(f && hwvideo_frame_to_i420(f, planes, strides) == HWVIDEO_OK && picture_right(mp4_val(0)), "held past close");
+        { hwvideo_buffer hb; CHECK(!f || hwvideo_frame_buffer(f, &hb) == HWVIDEO_UNSUPPORTED, "(0.9) a vcdec frame's buffer given"); }
         hwvideo_frame_release(f);
     }
     mp4_mode = 0;

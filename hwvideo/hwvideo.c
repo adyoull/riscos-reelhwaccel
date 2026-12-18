@@ -82,6 +82,7 @@ struct hwvideo_frame {
     int cbuf;
     uint32_t phys[3];                   /* (0.7) coda: the planes' physical addresses */
     hwvideo_frame *live_next;           /* (0.7) coda's frames given out and not yet released (hwvideo_frame_find) */
+    hwvideo_buffer buf;                 /* (0.9) coda: the whole picture buffer the frame is in */
     v4l2set *vset;                      /* (0.6) v4l2: its set of pictures, and which */
     int vidx;
     uint8_t *p[3];
@@ -445,6 +446,9 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
             f->cd = d->cd; f->cbuf = cp.buf;
             for (int i = 0; i < 3; i++) f->phys[i] = cp.phys[i];
             for (int i = 0; i < 3; i++) { f->p[i] = (uint8_t *)cp.planes[i]; f->s[i] = cp.strides[i]; }
+            f->buf.base = cp.buf_base; f->buf.size = cp.buf_size; f->buf.phys = cp.buf_phys; f->buf.id = cp.buf_gen;
+            f->buf.cached = cp.buf_cached;
+            for (int i = 0; i < 3; i++) { f->buf.offset[i] = (uint32_t)((const uint8_t *)cp.planes[i] - (const uint8_t *)cp.buf_base); f->buf.stride[i] = cp.strides[i]; }
             pic.width = cp.width; pic.height = cp.height; pic.pts = cp.pts;
             pic.flags = cp.keyframe ? VCDEC_PIC_KEYFRAME : 0;
             f->backend = HWVIDEO_BACKEND_CODA;
@@ -626,6 +630,14 @@ void hwvideo_frame_release(hwvideo_frame *f)
 }
 
 /* ---- (0.7) RGB in hardware: the ARMX6's IPU2 ---- */
+
+int hwvideo_frame_buffer(const hwvideo_frame *f, hwvideo_buffer *b)
+{
+    if (!f || !b) return HWVIDEO_EINVAL;
+    if (!f->cd || !f->buf.base || f->info.layout != HWVIDEO_LAYOUT_I420) return HWVIDEO_UNSUPPORTED;
+    *b = f->buf;
+    return HWVIDEO_OK;
+}
 
 hwvideo_frame *hwvideo_frame_find(const void *plane0)
 {

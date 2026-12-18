@@ -947,6 +947,28 @@ static void rgb_tests(void)
         free(modws);
         modws = NULL;
     }
+    {   /* (0.9) the frame's whole buffer: page aligned, whole pages, the planes inside it at the offsets given, the
+           physical address the IPU uses; another buffer's id different; the same buffer the same id */
+        hwvideo_buffer b, b2;
+        hwvideo_frame *g = NULL;
+        const uint8_t *pp[3];
+        int ps[3], ok;
+        hwvideo_frame_planes(f, pp, ps);
+        ok = hwvideo_frame_buffer(f, &b) == HWVIDEO_OK && !((uintptr_t)b.base & 4095) && !(b.size & 4095) && b.size >= 432 * 240 * 3 / 2 &&
+             b.phys && !(b.phys & 4095);
+        for (int i = 0; ok && i < 3; i++)
+            ok = (const uint8_t *)b.base + b.offset[i] == pp[i] && b.stride[i] == ps[i] &&
+                 b.offset[i] + (uint32_t)ps[i] * (uint32_t)(i ? 119 : 239) + (uint32_t)(i ? 216 : 432) <= b.size;
+        CHECK(ok, "hwvideo_frame_buffer: base %p size %u phys &%08X offsets %u %u %u", b.base, (unsigned)b.size, (unsigned)b.phys,
+              (unsigned)b.offset[0], (unsigned)b.offset[1], (unsigned)b.offset[2]);
+        for (int n = 0; n < 2000 && !g; n++) if (hwvideo_receive(d, &g) != HWVIDEO_OK) g = NULL;
+        if (g) {
+            CHECK(hwvideo_frame_buffer(g, &b2) == HWVIDEO_OK && b2.base != b.base && b2.id != b.id, "two buffers: the same base or id");
+            hwvideo_frame_release(g);
+        }
+        CHECK(hwvideo_frame_buffer(f, &b2) == HWVIDEO_OK && b2.base == b.base && b2.id == b.id, "the same buffer: a different id");
+        CHECK(hwvideo_frame_buffer(NULL, &b2) == HWVIDEO_EINVAL, "hwvideo_frame_buffer(NULL)");
+    }
     {   /* the frame found from its Y plane (an AVFrame's data[0] with h264_reelhw's zero_copy); not once released */
         const uint8_t *pp[3];
         int ps[3];

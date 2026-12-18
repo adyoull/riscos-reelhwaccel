@@ -1,5 +1,18 @@
 # Changes
 
+## devkit 0.2.47 (r93): hwvideo 0.9, a frame's whole picture buffer (for EGLImages over the decoder's pictures)
+
+- **Asked by riscos-ffmpeg** (`FFmpeg/handoffs/2026-12-18-ffmpeg-mesa-reelhwaccel-egl-yuv-image-import.md`): ReelEGL would like the GPU to sample the decoder's pictures in place, through a YUV form of riscos-mesa's `EGL_RISCOS_image_memory`, with one EGLImage per picture buffer.
+- **`hwvideo_frame_buffer(f, &b)`:** gives the whole buffer a frame is in. On the ARMX6 (coda's frames) only; anything else gets `HWVIDEO_UNSUPPORTED`. The `hwvideo_buffer` has:
+  - `base`, 4 KB aligned;
+  - `size`, whole pages;
+  - `phys`, the physical start: the pages are contiguous and locked (OS_DynamicArea 22 with PAGE_LOCK), as the VPU and IPU2 already need;
+  - `cached`, 0 unless `ReelHWAccel$CODACached`;
+  - each plane's `offset` from base and `stride` (I420);
+  - `id`, which differs for every allocation. A buffer outlives its frames, and even the decoder when it's kept for the next one, but its memory can be given back and other memory put at the same address. So key anything made over a buffer by (base, id).
+- vcdec, v4l2 and hevcdec frames: `HWVIDEO_UNSUPPORTED` for now. The ARMX6 comes first, as riscos-ffmpeg suggested.
+- **Tests:** coda_test checks the buffer is page aligned and whole pages, that the planes sit at the offsets given with the strides of `hwvideo_frame_planes`, that two buffers' bases and ids differ, and that the same buffer keeps its id. hwvideo_test checks a vcdec frame is refused. Not run on the ARMX6: the values are the ones coda already gives the VPU and IPU2.
+
 ## devkit 0.2.46 (r92): HWVideoIPU 0.02 with ROOL's allocations
 
 - **RISC OS Allocations (17 Dec 2026)** reserved HWVideoIPU as a module name and a \*command, and allocated the error block **&824450** ("HWVideoIPU module (ReelHWAccel: i.MX6 IPU2 interrupt)").

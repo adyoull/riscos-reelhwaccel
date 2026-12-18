@@ -20,7 +20,10 @@ typedef struct {
     const uint8_t *planes[3];       /* I420 in the decoder's buffer (user readable) */
     int strides[3];
     int buf;                        /* for coda_release */
-    uint32_t phys[3];               /* (hwvideo 0.7) the planes' physical addresses, for the IPU */
+    uint32_t phys[3];
+    void *buf_base;                     /* (hwvideo 0.9) the whole picture buffer: logical (4 KB aligned), */
+    uint32_t buf_size, buf_phys, buf_gen;   /* its whole pages' bytes, physical start, and which allocation */
+    int buf_cached;               /* (hwvideo 0.7) the planes' physical addresses, for the IPU */
 } coda_picture;
 
 /* NULL if this looks like an i.MX6 with NXP's firmware named
