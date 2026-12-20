@@ -26,6 +26,8 @@ typedef struct {
     unsigned long long live_bytes, peak_bytes;   /* the block's memory now, and at most (logical address space) */
     int p1_ticks, p2_ticks;           /* reads of the interrupt control register each phase takes (1) */
     int overlaps;                     /* reads seen with both phases running */
+    int worker;                       /* (hevcdec 0.1.21) the caller is on an MWC worker core: the block not to be touched */
+    int worker_asks;                  /* hevcdec_hw_on_worker calls */
 } fake_hevc_state;
 extern fake_hevc_state fake_hevc;
 

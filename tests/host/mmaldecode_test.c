@@ -52,6 +52,12 @@ void probe_svc_copy_ldm(void *dst, const void *src, size_t n) { ldm_copies++; pr
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL: " __VA_ARGS__); printf("\n"); fails++; } } while (0)
 
+/* (vcdec 0.4.16) MWC (interface level 9) is loaded: MWC_CurrentCore says a worker core while fake_worker; there
+   OS_EnterOS isn't entered (it's forwarded to core 0), so the library's SVC copies would fault */
+static int fake_worker, fake_mwc_asks;
+#define MWC_CURRENTCORE 0x5B159
+#define FAKE_ENTER_OS() do { CHECK(!fake_worker, "OS_EnterOS on an MWC worker (faults on the hardware)"); pci_open(1); } while (0)
+
 /* multi: the big per-decoder buffers, a set for each decoder (instance) */
 typedef struct {
     uint32_t slowq[32][128];
@@ -1318,9 +1324,11 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
     case 0x59205: CHECK(uses > releases, "queue while not in use"); firmware((const uint32_t *)(uintptr_t)R[1], R[2]); return NULL;
     case 0x39: {
         const char *nm = (const char *)(uintptr_t)R[1];
-        R[0] = !strcmp(nm, "PCI_RAMAlloc") ? 0x50100 : !strcmp(nm, "PCI_RAMFree") ? 0x50101 : 0;
+        R[0] = !strcmp(nm, "PCI_RAMAlloc") ? 0x50100 : !strcmp(nm, "PCI_RAMFree") ? 0x50101 :
+               !strcmp(nm, "MWC_CurrentCore") ? MWC_CURRENTCORE : 0;
         return R[0] ? NULL : &err;
     }
+    case MWC_CURRENTCORE: fake_mwc_asks++; R[0] = fake_worker ? 3 : 0; return NULL;
     case 0x50100: {
         void *p;
         CHECK(R[1] == 4096, "PCI alignment %u", R[1]);

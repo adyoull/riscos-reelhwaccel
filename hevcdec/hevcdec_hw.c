@@ -25,6 +25,7 @@
 #include "kernel.h"
 #include "hevcdec_hw.h"
 #include "../common/contig.h"
+#include "../common/core0.h"
 
 #define OS_Module             0x1E
 #define OS_ReadMonotonicTime  0x42
@@ -72,6 +73,9 @@ struct hevcdec_hw {
 };
 
 static _kernel_oserror *swi(int n, _kernel_swi_regs *r) { return _kernel_swi(n, r, r); }
+
+/* (0.1.21) on an MWC worker core (common/core0.h) */
+int hevcdec_hw_on_worker(void) { return core0_on_worker(swi); }
 
 uint32_t hevcdec_hw_now_cs(void)
 {

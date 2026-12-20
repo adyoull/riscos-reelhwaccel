@@ -511,6 +511,28 @@ int main(int argc, char **argv)
         closed_ok("short strides");
         printf("short strides: refused; closed with a picture in\n");
     }
+    /* (0.1.10) on an MWC worker: refused (no OS_EnterOS: FAKE_ENTER_OS); a close there done at core 0's next call */
+    enc_reset();
+    {
+        vcenc *e, *e2 = NULL; vcenc_config c; vcenc_packet pk;
+        vcenc_config_init(&c);
+        c.width = 70; c.height = 38;
+        CHECK(vcenc_open(&e, &c) == VCENC_OK, "open: %s", vcenc_open_error());
+        make_picture(0, 70, 38);
+        fake_worker = 1;
+        CHECK(vcenc_open(&e2, &c) == VCENC_EINVAL && !e2 && strstr(vcenc_open_error(), "on an MWC worker core"),
+              "MWC: open on a worker: %s", vcenc_open_error());
+        CHECK(vcenc_send(e, src, src_stride, 0, 0) == VCENC_EINVAL && strstr(vcenc_error(e), "core 0"), "MWC: send on a worker: %s",
+              vcenc_error(e));
+        CHECK(vcenc_poll(e) == VCENC_EINVAL && vcenc_receive(e, &pk) == VCENC_EINVAL && vcenc_send_eos(e) == VCENC_EINVAL,
+              "MWC: calls on a worker");
+        vcenc_close(e);
+        CHECK(opens > closes, "MWC: closed on a worker: left for core 0");
+        fake_worker = 0;
+        vcenc_close_all();
+        closed_ok("MWC: closed from a worker");
+        printf("MWC: refused on a worker; closed from one at core 0's next call\n");
+    }
 
     /* VCEncTest (tools/vcenctest) on the fake: its checks, report and stream file */
     {

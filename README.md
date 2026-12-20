@@ -6,15 +6,15 @@ hardware instead of the ARM, for Reel and for FFmpeg on RISC OS
 
 | Library | What it drives | Codecs | Machines | FFmpeg codec |
 |---|---|---|---|---|
-| `hwvideo` (0.9) | one interface over the decoders below: it uses the one this machine has (`ReelHWAccel$Backend` or the `backend` option names one) | H.264 (and HEVC where the machine has it) | Pi, ARMX6, ROL | `h264_reelhw` |
-| `vcdec` (0.4.15, in libvcdec) | the VideoCore's decoder, through RISC OS's VCHIQ module and the firmware's MMAL service | H.264 (8-bit 4:2:0, up to 1080p), Motion JPEG | Pi 4 (tested); Pi 2, 3 (untested) | `h264_vchiq`, and `h264_reelhw` through hwvideo |
-| `vcenc` (0.1.9, in libvcdec) | the VideoCore's encoder, the same way | H.264 encoding (8-bit 4:2:0, up to 1080p) | Pi 4 (tested) | `h264_encvchiq` |
-| `hevcdec` (0.1.20) | the Pi 4's HEVC block ("rpivid" on Linux) directly: its registers, clock and memory from RISC OS, its commands built by `rpivid_h265.c` from the Raspberry Pi Linux kernel, unmodified. On RISC OS on Linux (ROL), Linux's own rpivid driver instead, through V4L2 | HEVC (H.265), 8-bit and 10-bit 4:2:0, up to 4096x4096 (4K) | Pi 4, 400, CM4; on ROL also Pi 5 and CM5 (untested) | `hevc_hwdec` |
+| `hwvideo` (0.10) | one interface over the decoders below: it uses the one this machine has (`ReelHWAccel$Backend` or the `backend` option names one) | H.264 (and HEVC where the machine has it) | Pi, ARMX6, ROL | `h264_reelhw` |
+| `vcdec` (0.4.16, in libvcdec) | the VideoCore's decoder, through RISC OS's VCHIQ module and the firmware's MMAL service | H.264 (8-bit 4:2:0, up to 1080p), Motion JPEG | Pi 4 (tested); Pi 2, 3 (untested) | `h264_vchiq`, and `h264_reelhw` through hwvideo |
+| `vcenc` (0.1.10, in libvcdec) | the VideoCore's encoder, the same way | H.264 encoding (8-bit 4:2:0, up to 1080p) | Pi 4 (tested) | `h264_encvchiq` |
+| `hevcdec` (0.1.21) | the Pi 4's HEVC block ("rpivid" on Linux) directly: its registers, clock and memory from RISC OS, its commands built by `rpivid_h265.c` from the Raspberry Pi Linux kernel, unmodified. On RISC OS on Linux (ROL), Linux's own rpivid driver instead, through V4L2 | HEVC (H.265), 8-bit and 10-bit 4:2:0, up to 4096x4096 (4K) | Pi 4, 400, CM4; on ROL also Pi 5 and CM5 (untested) | `hevc_hwdec` |
 | hwvideo's `coda` backend | the i.MX6's VPU (Chips&Media CODA960) directly, with NXP's firmware (not included: see below) | H.264 (8-bit 4:2:0, up to 1920x1088) | R-Comp ARMX6 (tested) | `h264_reelhw` |
 | hwvideo's `v4l2` backend | Linux's own stateful V4L2 decoder under ROL, whichever the machine has (found by asking each `/dev/video*`) | H.264, and HEVC where the device takes it | Pi 4 under ROL (tested: bcm2835-codec); Windows Dev Kit 2023 and others (untested) | `h264_reelhw` |
 | hwvideo's IPU2 path, and the **HWVideoIPU** module | the i.MX6's IPU2 Image Converter: a decoded frame converted to 32bpp RGB and scaled, while the ARM works; the module's interrupt starts each part and sets a poll word | YUV to RGB, scaling | R-Comp ARMX6 (tested) | (`hwvideo_frame_to_rgb_start`, used by Reel) |
 
-Reel and FFmpeg use them through this project's devkit (0.2.47): the
+Reel and FFmpeg use them through this project's devkit (0.2.48): the
 libraries, their headers, the HWVideoIPU module and four FFmpeg 5.1.10
 patches: three decoders and one encoder (`devkit/`, and
 `devkit/README.md` for how to use them). The decoders are `h264_vchiq`,
@@ -227,7 +227,7 @@ it took:
     tools/hevctrace/build.sh .../ffmpeg-5.1.10.tar.xz   # the host ffmpeg that writes traces (HEVC_TRACE=file)
     hwvideo/build.sh OUTDIR    # libhwvideo.a and hwvideo.h
     hwvideo/ipum/build.sh OUTDIR   # the HWVideoIPU module
-    devkit/build.sh            # dist/riscos-reelhwaccel-devkit-V.tgz (V=0.2.47)
+    devkit/build.sh            # dist/riscos-reelhwaccel-devkit-V.tgz (V=0.2.48)
     FFMPEG_TARBALL=.../ffmpeg-5.1.10.tar.xz tests/host/run.sh   # the host tests
     ffmpeg/mkpatch.sh .../ffmpeg-5.1.10.tar.xz   # patch 0001, after vchiqdec.c changes
     ffmpeg/mkpatch-hevc.sh .../ffmpeg-5.1.10.tar.xz   # patch 0002, after hevc_hwdec.c changes

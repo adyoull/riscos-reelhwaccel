@@ -161,7 +161,7 @@ static void decoding(void)
     setup_planes(0, 0);
     ngot = wrong_pics = 0;
     r = hwvideo_open(&d, &c);
-    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.9: vcdec"), "open: %d %s", r, hwvideo_open_error());
+    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.10: vcdec"), "open: %d %s", r, hwvideo_open_error());
     if (!d) return;
     r = hv_feed(d, 1);
     hwvideo_get_stats(d, &s);
@@ -186,6 +186,39 @@ static void decoding(void)
     hwvideo_close(d);
     mp4_mode = 0;
     cleaned("hwvideo drop_before");
+
+    /* (0.10) on an MWC worker, through vcdec: refused by vcdec (one MWC_CurrentCore a call, not two); a frame
+       released there given back at the next call on core 0 */
+    reset_fake(); mp4_mode = 1;
+    CHECK(hwvideo_open(&d, &c) == HWVIDEO_OK, "open (MWC)");
+    {
+        hwvideo_frame *f = NULL, *f2 = NULL;
+        int k = 0, spins = 0, asks;
+        while (!f && spins++ < 1000) {
+            if (k < 12 && hwvideo_send(d, aubuf, make_au(k, 100), (int64_t)mp4_pts[k] * 40000, (int64_t)k * 40000,
+                                       k % 6 == 0 ? HWVIDEO_KEYFRAME : 0) == HWVIDEO_OK) k++;
+            hwvideo_receive(d, &f);
+        }
+        CHECK(f != NULL, "MWC: a frame on core 0");
+        fake_worker = 1;
+        asks = fake_mwc_asks;
+        CHECK(hwvideo_receive(d, &f2) == HWVIDEO_EINVAL && !f2 && strstr(hwvideo_error(d), "core 0") && fake_mwc_asks == asks + 1,
+              "MWC: receive on a worker: %s (asked %d times)", hwvideo_error(d), fake_mwc_asks - asks);
+        hwvideo_frame_release(f);
+        fake_worker = 0;
+        hwvideo_get_stats(d, &s);
+        asks = fake_mwc_asks;
+        CHECK(hwvideo_send(d, aubuf, make_au(k, 100), (int64_t)mp4_pts[k] * 40000, (int64_t)k * 40000, 0) != HWVIDEO_EINVAL,
+              "MWC: send on core 0: %s", hwvideo_error(d));
+        CHECK(fake_mwc_asks > asks + 1, "MWC: the release left by a worker not done at core 0's next call");
+        asks = fake_mwc_asks;
+        hwvideo_receive(d, &f2);
+        CHECK(fake_mwc_asks == asks + 1, "MWC: a receive on core 0 asked %d times", fake_mwc_asks - asks);
+        hwvideo_frame_release(f2);
+    }
+    hwvideo_close(d);
+    mp4_mode = 0;
+    cleaned("hwvideo on an MWC worker");
 
     /* frames held past close are still readable and given back after it */
     reset_fake(); mp4_mode = 1;

@@ -17,7 +17,7 @@
 #include "mmaldecode_test.c"
 
 int probe_main(int argc, char **argv);   /* tools/smemprobe */
-void vcdec_host_enter_os(void) { pci_open(1); }   /* (vcdec_copy.S under VCDEC_HOST: the fake's PCI memory opened) */
+void vcdec_host_enter_os(void) { FAKE_ENTER_OS(); }   /* (vcdec_copy.S under VCDEC_HOST: the fake's PCI memory opened) */
 void vcdec_host_leave_os(void) { pci_open(0); }
 
 #define NPIC 12

@@ -63,6 +63,7 @@
 #include <string.h>
 #include "vcdec.h"
 #include "vcmmal.h"
+#include "../common/core0.h"
 
 #define IN_BUFS        20
 #define IN_SIZE        (64 * 1024)
@@ -140,6 +141,8 @@ struct vcdec {
 };
 
 static char open_err[200];
+static core0_job *deferred;   /* (0.4.16) what a worker gave back, done on core 0 (common/core0.h) */
+#define ON_WORKER(err) core0_refuse(vcm_swi, &deferred, err, sizeof err)
 
 /* (0.4.3) every decoder not yet freed, for vcdec_close_all at exit: on
    RISC OS nothing else gives a program's decoders back to the VideoCore */
@@ -573,6 +576,7 @@ int vcdec_open(vcdec **out, const vcdec_config *c)
     int r = VCDEC_ERROR;
     *out = NULL;
     open_err[0] = 0;
+    if (ON_WORKER(open_err)) return VCDEC_EINVAL;
     if (c->width <= 0 || c->height <= 0) {
         snprintf(open_err, sizeof open_err, "The stream's size is needed");
         return VCDEC_EINVAL;
@@ -649,9 +653,11 @@ bad:
     return r;
 }
 
+static void close_deferred(void *d) { vcdec_close(d); }
 void vcdec_close(vcdec *d)
 {
     if (!d) return;
+    if (core0_on_worker(vcm_swi)) { core0_defer(&deferred, close_deferred, d); return; }
     destroy_component(d, 1);
     if (d->m.created && d->direct_port) {  /* (0.4.10) stuck: the buffers it holds are left to it */
         int kept = 0;
@@ -696,8 +702,10 @@ static void free_all(vcdec *d)
    included (their holds go with it): run at exit (atexit, from the first
    vcdec_open), or by a program's own handler for the signals that end it
    (UnixLib doesn't run atexit's then) */
+static void close_all_deferred(void *x) { (void)x; vcdec_close_all(); }
 void vcdec_close_all(void)
 {
+    if (ON_WORKER(open_err)) { core0_defer(&deferred, close_all_deferred, NULL); return; }
     while (nlive) {
         vcdec *d = live[nlive - 1];
         d->m.log = NULL;                 /* (its handle may be gone) */
@@ -713,7 +721,15 @@ void vcdec_close_all(void)
 /* takes in whatever the decoder has sent; acts on a format change; hands
    the output buffers over if the decoder hasn't said its format in time;
    notices a decoder that has stopped */
+static int poll_(vcdec *d);
 int vcdec_poll(vcdec *d)
+{
+    if (ON_WORKER(d->m.err)) return VCDEC_EINVAL;
+    return poll_(d);
+}
+
+/* (0.4.16) the poll itself, for the calls that have checked they're on core 0 (one MWC_CurrentCore a call) */
+static int poll_(vcdec *d)
 {
     uint32_t got, now;
     if (d->m.failed) return d->m.failed;
@@ -777,6 +793,7 @@ int vcdec_send(vcdec *d, const void *data, size_t len, int64_t pts, int64_t dts,
     const uint8_t *src = data;
     uint32_t padded, pieces, n, off = 0;
     int r, free_n = 0;
+    if (ON_WORKER(d->m.err)) return VCDEC_EINVAL;
     if (d->m.failed) return d->m.failed;
     if (!len) return einval(d, "An empty access unit");
     if (d->eos_sent) return einval(d, "Sent after the EOS (flush first)");
@@ -785,7 +802,7 @@ int vcdec_send(vcdec *d, const void *data, size_t len, int64_t pts, int64_t dts,
     if (len > (size_t)IN_BUFS * IN_SIZE) return einval(d, "An access unit larger than the decoder's input");
     if (vcdec_check_stream(data, len) == VCDEC_UNSUPPORTED)
         return vcm_fail(&d->m, VCDEC_UNSUPPORTED, "The stream's profile isn't one the VideoCore decodes (Baseline, Main, High)");
-    if ((r = vcdec_poll(d)) != VCDEC_OK) return r;
+    if ((r = poll_(d)) != VCDEC_OK) return r;
     for (int i = 0; i < IN_BUFS; i++) free_n += !d->in_busy[i];
     if ((uint32_t)free_n < pieces) return VCDEC_AGAIN;
     if (!d->sent_any) { d->sent_any = 1; d->t_first_send = vcm_now_cs(); }
@@ -822,9 +839,10 @@ int vcdec_send(vcdec *d, const void *data, size_t len, int64_t pts, int64_t dts,
 int vcdec_send_eos(vcdec *d)
 {
     int r;
+    if (ON_WORKER(d->m.err)) return VCDEC_EINVAL;
     if (d->m.failed) return d->m.failed;
     if (d->eos_sent) return VCDEC_OK;
-    if ((r = vcdec_poll(d)) != VCDEC_OK) return r;
+    if ((r = poll_(d)) != VCDEC_OK) return r;
     if (!d->sent_any) {                    /* nothing sent: the end at once, the decoder not told */
         d->eos_sent = d->eos_back = 1;
         return VCDEC_OK;
@@ -893,7 +911,8 @@ static void fill_info(const held_t *p, vcdec_picture *pic)
 int vcdec_peek(vcdec *d, vcdec_picture *pic)
 {
     int r;
-    if ((r = vcdec_poll(d)) != VCDEC_OK) return r;
+    if (ON_WORKER(d->m.err)) return VCDEC_EINVAL;
+    if ((r = poll_(d)) != VCDEC_OK) return r;
     if ((r = head_ready(d)) != 1) return r ? r : VCDEC_AGAIN;
     fill_info(&d->held[0], pic);
     return VCDEC_OK;
@@ -933,6 +952,7 @@ int vcdec_copy_benchmark(vcdec *d, unsigned way, int reps, uint8_t *const planes
                          unsigned *cs)
 {
     uint32_t t0;
+    if (ON_WORKER(d->m.err)) return VCDEC_EINVAL;   /* (the copies may be in SVC mode) */
     if (!d->last_ok.length || !d->out_buf[d->last_ok.buf]) return einval(d, "No picture received yet to time");
     t0 = vcm_now_cs();
     for (int i = 0; i < reps; i++)
@@ -956,7 +976,8 @@ int vcdec_receive_hold(vcdec *d, vcdec_picture *pic, uint8_t *planes[3], int str
     struct vcdec_hold *h;
     int r, k;
     *hold = NULL;
-    if ((r = vcdec_poll(d)) != VCDEC_OK) return r;
+    if (ON_WORKER(d->m.err)) return VCDEC_EINVAL;
+    if ((r = poll_(d)) != VCDEC_OK) return r;
     if ((r = head_ready(d)) != 1) return r ? r : VCDEC_AGAIN;
     p = &d->held[0];
     k = p->buf;
@@ -985,10 +1006,12 @@ int vcdec_receive_hold(vcdec *d, vcdec_picture *pic, uint8_t *planes[3], int str
     return VCDEC_OK;
 }
 
+static void release_deferred(void *h) { vcdec_release(h); }
 void vcdec_release(vcdec_hold *h)
 {
     vcdec *d;
     if (!h || !h->live) return;
+    if (core0_on_worker(vcm_swi)) { core0_defer(&deferred, release_deferred, h); return; }   /* (0.4.16) */
     d = h->d;
     h->live = 0;
     d->nuser--;
@@ -1005,7 +1028,8 @@ int vcdec_receive(vcdec *d, vcdec_picture *pic, uint8_t *const planes[3], const 
 {
     const held_t *p;
     int r;
-    if ((r = vcdec_poll(d)) != VCDEC_OK) return r;
+    if (ON_WORKER(d->m.err)) return VCDEC_EINVAL;
+    if ((r = poll_(d)) != VCDEC_OK) return r;
     if ((r = head_ready(d)) != 1) return r ? r : VCDEC_AGAIN;
     p = &d->held[0];
     if (pic) fill_info(p, pic);
@@ -1027,7 +1051,8 @@ int vcdec_receive(vcdec *d, vcdec_picture *pic, uint8_t *const planes[3], const 
 int vcdec_flush(vcdec *d)
 {
     int r, recreate;
-    if ((r = vcdec_poll(d)) != VCDEC_OK) return r;
+    if (ON_WORKER(d->m.err)) return VCDEC_EINVAL;
+    if ((r = poll_(d)) != VCDEC_OK) return r;
     d->stats.flushes++;
     if (d->parked) {                       /* (0.4.3) destroyed at the end: created again */
         d->parked = 0;
@@ -1074,5 +1099,5 @@ int vcdec_flush(vcdec *d)
         return VCDEC_OK;
     }
     /* (vcdec_poll acts on a format change that came during the flush) */
-    return vcdec_poll(d);
+    return poll_(d);
 }

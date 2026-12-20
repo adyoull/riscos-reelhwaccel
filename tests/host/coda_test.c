@@ -62,6 +62,9 @@ static struct {
 } m;
 static uint32_t now, next_pn;
 static int stub_live, pools_made;
+static int mwc_worker, mwc_asks;   /* (hwvideo 0.10) MWC_CurrentCore says a worker core; times asked */
+#define MWC_CURRENTCORE 0x5B159     /* (MWC's chunk &5B140, SWI 25) */
+#define ON_CORE0(what) CHECK(!mwc_worker, "%s on an MWC worker (OS_EnterOS isn't entered there: faults)", what)
 typedef struct { uint8_t *p, *dev; uint32_t size, phys; int live, cached; } blk_t;   /* (dev: memory behind the cache) */
 static blk_t blks[64];
 static int nblk;
@@ -262,6 +265,7 @@ static uint32_t vpu_access(uint32_t off, int write, uint32_t v)
    brought up to what the VPU wrote */
 void hwv_coda_call(uint32_t fn, uint32_t start, uint32_t end)
 {
+    ON_CORE0("hwv_coda_call");
     CHECK(fn == 0x7100, "ARMop &%X", (unsigned)fn);
     m.ccis++;
     for (int i = 0; i < nblk; i++)
@@ -465,12 +469,14 @@ static void ip_advance(void)
 
 void hwv_coda_copy(void *dst, const void *src, uint32_t n)
 {
+    ON_CORE0("hwv_coda_copy");
     CHECK(in_modws((uint32_t)(uintptr_t)dst) && in_modws((uint32_t)(uintptr_t)dst + n - 1), "a copy outside the module's workspace");
     memcpy(dst, src, n);
 }
 
 uint32_t hwv_coda_read(uint32_t a)
 {
+    ON_CORE0("hwv_coda_read");
     uint32_t p = a - LOG;
     if (in_modws(a)) return *(volatile uint32_t *)(uintptr_t)a;
     if (p >= 0x02040000u && p < 0x0207C000u) return vpu_access(p - 0x02040000u, 0, 0);
@@ -486,6 +492,7 @@ uint32_t hwv_coda_read(uint32_t a)
 
 void hwv_coda_write(uint32_t a, uint32_t v)
 {
+    ON_CORE0("hwv_coda_write");
     uint32_t p = a - LOG;
     if (in_modws(a)) { *(volatile uint32_t *)(uintptr_t)a = v; return; }
     if (a == STUB || a == STUB + 4) { CHECK(stub_live && v == 0xe1a0f00eu, "the pools' handler"); return; }
@@ -515,6 +522,10 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
     static _kernel_oserror err = { 1, "fake error" };
     uint32_t *b = (uint32_t *)(uintptr_t)r->r[1];
     switch (n) {
+    case 0x39:                                /* OS_SWINumberFromString: MWC (level 9) is loaded here */
+        if (!strcmp((const char *)(uintptr_t)r->r[1], "MWC_CurrentCore")) { r->r[0] = MWC_CURRENTCORE; return NULL; }
+        return &err;
+    case MWC_CURRENTCORE: mwc_asks++; r->r[0] = mwc_worker ? 2 : 0; return NULL;
     case 0x42: if (stop_advances) ip_advance(); r->r[0] = (long)(now++); return NULL;
     case 0x1E:
         if (r->r[0] == 18) {                 /* no VCHIQ (not a Pi) nor NativeSupport (not RISC OS on Linux), unless asked */
@@ -980,6 +991,72 @@ static void rgb_tests(void)
     hwvideo_close(d);
     screen_free(scr);
     cleaned("rgb");
+}
+
+/* ---- (hwvideo 0.10) called on an MWC worker core: refused, or (giving back) done at the next call on core 0 ---- */
+static void mwc_tests(void)
+{
+    hwvideo_config c;
+    hwvideo_caps k;
+    hwvideo *d, *d2 = NULL;
+    hwvideo_frame *f, *f2 = NULL;
+    const uint8_t *pp[3];
+    int ps[3], asks;
+    uint8_t *scr;
+    reset_machine();
+    hwvideo_config_init(&c);
+    c.codec = HWVIDEO_H264; c.width = (int)m.w; c.height = (int)m.h;
+    d = open_coda();
+    if (!d) return;
+    f = one_frame(d);
+    CHECK(f && hwvideo_frame_planes(f, pp, ps) == HWVIDEO_OK, "MWC: a frame on core 0");
+    if (!f) { hwvideo_close(d); return; }
+    scr = screen_make(64 * 48 * 4, 0x50000000u);   /* (a conversion IPU2 would take, on core 0) */
+    asks = mwc_asks;
+    mwc_worker = 1;                           /* (every register access from here faults: ON_CORE0) */
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_EINVAL && strstr(hwvideo_open_error(), "core 0"), "MWC: probe on a worker: %s",
+          hwvideo_open_error());
+    CHECK(hwvideo_open(&d2, &c) == HWVIDEO_EINVAL && !d2 && strstr(hwvideo_open_error(), "on an MWC worker core"),
+          "MWC: open on a worker: %s", hwvideo_open_error());
+    CHECK(hwvideo_send(d, au, make_au(9, 8), 9000, 9, 0) == HWVIDEO_EINVAL && strstr(hwvideo_error(d), "core 0"),
+          "MWC: send on a worker: %s", hwvideo_error(d));
+    CHECK(hwvideo_receive(d, &f2) == HWVIDEO_EINVAL && !f2, "MWC: receive on a worker");
+    CHECK(hwvideo_send_eos(d) == HWVIDEO_EINVAL && hwvideo_flush(d) == HWVIDEO_EINVAL, "MWC: EOS, flush on a worker");
+    CHECK(!hwvideo_rgb_alloc(4096) && strstr(hwvideo_rgb_error(), "core 0") && !hwvideo_rgb_pollword() &&
+          hwvideo_frame_to_rgb_start(f, scr, 64 * 4, 64, 48, 0) == HWVIDEO_EINVAL, "MWC: RGB on a worker: %s", hwvideo_rgb_error());
+    asks = mwc_asks;
+    CHECK(hwvideo_rgb_poll() == 1 && mwc_asks == asks, "MWC: an idle RGB poll asked MWC (it needn't: nothing under way)");
+    mwc_worker = 0;                           /* (one under way: started on core 0, polled on a worker, finished on core 0) */
+    CHECK(hwvideo_frame_to_rgb_start(f, scr, 64 * 4, 64, 48, 0) == HWVIDEO_OK, "MWC: RGB on core 0: %s", hwvideo_rgb_error());
+    mwc_worker = 1;
+    CHECK(hwvideo_rgb_poll() == HWVIDEO_EINVAL && strstr(hwvideo_rgb_error(), "core 0"), "MWC: RGB polled on a worker");
+    mwc_worker = 0;
+    { int polls; CHECK(rgb_done(&polls) == 1, "MWC: RGB finished on core 0"); }
+    mwc_worker = 1;
+    asks = mwc_asks;
+    CHECK(hwvideo_frame_planes(f, pp, ps) == HWVIDEO_OK && hwvideo_frame_find(pp[0]) == f, "MWC: a frame's planes on a worker");
+    hwvideo_frame_release(f);
+    hwvideo_close(d);
+    CHECK(hwvideo_frame_find(pp[0]) == f && m.seq_ends == 0, "MWC: released and closed on a worker: left for core 0 (%d SEQ_ENDs)",
+          m.seq_ends);
+    CHECK(mwc_asks > asks, "MWC: MWC_CurrentCore not asked");
+    mwc_worker = 0;
+    CHECK(hwvideo_probe(&c, &k) == HWVIDEO_OK, "MWC: probe on core 0");   /* (the next call there does them) */
+    CHECK(!hwvideo_frame_find(pp[0]) && m.seq_ends == 1, "MWC: the release and the close done on core 0 (%d SEQ_ENDs)", m.seq_ends);
+    screen_free(scr);
+    cleaned("MWC: closed from a worker");
+
+    reset_machine();                          /* close_all from a worker: at core 0's next call */
+    if ((d = open_coda()) != NULL) {
+        hwvideo_frame_release(one_frame(d));
+        mwc_worker = 1;
+        hwvideo_close_all();
+        mwc_worker = 0;
+        CHECK(m.seq_ends == 0, "MWC: close_all on a worker: left for core 0");
+        hwvideo_probe(&c, &k);
+        CHECK(m.seq_ends == 1, "MWC: close_all done on core 0 (%d SEQ_ENDs)", m.seq_ends);
+        cleaned("MWC: close_all from a worker");
+    }
 }
 
 int main(void)
@@ -1507,7 +1584,8 @@ int main(void)
         cleaned("hung, nothing kept");
     }
 
-    rgb_tests(); m.smooth = 0;                /* (hwvideo 0.7; before HWVTest's -g, so its first conversion is this program's first) */
+    rgb_tests(); m.smooth = 0;
+    mwc_tests();                              /* (after rgb_tests: its first conversion must be the program's first) */                /* (hwvideo 0.7; before HWVTest's -g, so its first conversion is this program's first) */
 
     /* HWVTest (tools/hwvtest) on the fake: a raw stream split into access units, checked against
        the checksums of the fake's pictures, frames held three at a time (-H) */

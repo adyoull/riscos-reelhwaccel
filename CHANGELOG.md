@@ -1,5 +1,25 @@
 # Changes
 
+## devkit 0.2.48: core 0 only, said and checked (hwvideo 0.10, vcdec 0.4.16, vcenc 0.1.10, hevcdec 0.1.21)
+
+- **Why:** Strada (19 Dec) ran Reel's decoder thread on an MWC worker core and it faulted. The libraries reach the hardware in SVC mode (OS_EnterOS), and on a worker MWC forwards OS_EnterOS to core 0 like any other SWI, so the worker stays in user mode and the access faults. Moving them to workers would gain little: the hardware does the work, and their calls cost well under 1% of core 0. So they stay core 0's, and now say so instead of faulting.
+- **`common/core0.h`:** each entry point that would touch the hardware first asks MWC which core it's on (`MWC_CurrentCore`, MWC's interface level 9, looked up by name once; answered on the worker itself, so cheap). Without MWC, or with an MWC too old to have it, every call is taken to be on core 0, as before.
+- **On a worker, refused:** the library's EINVAL (hevcdec: HEVCDEC_ERROR; NULL from `hevcdec_frame_new`, `hwvideo_rgb_alloc` and `hwvideo_rgb_pollword`), the error saying "called on an MWC worker core: the hardware decoders must be called on core 0". The decoder carries on.
+  - hwvideo: probe, open, send, send_eos, flush, drop_before, skip, receive; frame_done, frame_prepare and the conversions of an hevcdec frame not yet prepared; frame_to_rgb_start, rgb_poll, rgb_alloc, rgb_pollword.
+  - vcdec: open, poll, send, send_eos, peek, receive, receive_hold, flush, copy_benchmark.
+  - vcenc: open, poll, send, send_eos, receive.
+  - hevcdec: open, frame_new, decode, frame_wait, finish, frame_done, frame_prepare, frame_export, and the conversions that aren't `_only`.
+- **On a worker, done later on core 0:** giving things back is accepted and done at the library's next call on core 0, or at its close_all (and so at exit). That's `hwvideo_frame_release`, `hwvideo_close`, `hwvideo_close_all`, `hwvideo_rgb_stop`, `hwvideo_rgb_free`, `vcdec_release`, `vcdec_close`, `vcdec_close_all`, `vcenc_close`, `vcenc_close_all`, `hevcdec_frame_free`, `hevcdec_close` and `hevcdec_close_all`. So an FFmpeg frame freed on a worker (its buffer's free callback) is fine.
+- **Anywhere, as before:** reading a received frame's memory (`hwvideo_frame_planes`, `frame_find`, `frame_buffer`, the conversions of a vcdec, coda or v4l2 frame or a prepared hevcdec one, hevcdec's `_only` conversions), and the stats and error calls.
+- **The cost on the hot paths:** without MWC, nothing: the lookup fails once and is remembered, and each call after that is a compare and an atomic load. With MWC, one SWI (`MWC_CurrentCore`) a call, and no more:
+  - vcdec's and vcenc's calls poll through an unchecked inner poll, so `vcdec_receive` asks once, not twice;
+  - hwvideo over vcdec leaves the asking to vcdec (unless a worker left hwvideo something to do), so `hwvideo_receive` on a Pi asks once;
+  - `hwvideo_rgb_poll` asks only while a conversion is under way, so a program polling it at every Wimp poll costs nothing when idle, on the ARMX6 or anywhere else;
+  - frames dropped as late inside `hwvideo_receive` are given back without asking again.
+  hevcdec frames through hwvideo still ask twice (hwvideo, then hevcdec), but that's once or twice a picture, not a poll.
+- **Headers:** hwvideo.h, vcdec.h, vcenc.h and hwhevcdec.h say so at the top; so does the devkit's README.
+- **Tests:** the fakes now behave as MWC on the hardware. The coda, VideoCore and HEVC block fakes answer `MWC_CurrentCore` (a worker when a test says so), and complain at any register access or OS_EnterOS made on a worker, as the hardware would fault. coda_test, vcdec_test, vcenc_test and hevcdec_test call every guarded entry point on a "worker" and check the refusal, that nothing reached the hardware, and that releases and closes made there are done at core 0's next call, leaving nothing behind. v4l2_test's fake has no MWC (the "no MWC" case). Each new check was mutation-tested: taking out a guard, a deferral or the drain fails it.
+
 ## Release 0.2.47 (2026-12-20)
 
 The first GitHub release since v0.2.21. It covers everything above, from hevcdec 0.1.15 (18 Nov) to hwvideo 0.9: hwvideo and `h264_reelhw`; the ARMX6's VPU (coda) and IPU2 with the HWVideoIPU module; Linux's decoders under ROL (v4l2, and hevcdec on rpivid); and the Pi fixes in between. Release notes: `release-notes/v0.2.47.md`. The README now covers the ARMX6 (including the VPU's firmware and the Reel package's `!VPUFirmware` 1.01, now a desktop window with Accept and Decline) and ROL.

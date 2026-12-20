@@ -43,6 +43,7 @@
 #include <string.h>
 #include "vcenc.h"
 #include "vcmmal.h"
+#include "../common/core0.h"
 
 /* port parameters (MMAL's numbers: userland mmal_parameters*.h) */
 #define P_PROFILE                 0x20002u     /* {profile, level} */
@@ -114,6 +115,8 @@ struct vcenc {
 };
 
 static char open_err[200];
+static core0_job *deferred;   /* (0.1.10) what a worker closed, done on core 0 (common/core0.h) */
+#define ON_WORKER(err) core0_refuse(vcm_swi, &deferred, err, sizeof err)
 
 /* (0.1.4) every encoder not yet closed, for vcenc_close_all at exit */
 #define MAX_LIVE 8
@@ -487,6 +490,7 @@ int vcenc_open(vcenc **out, const vcenc_config *c)
     int r;
     *out = NULL;
     open_err[0] = 0;
+    if (ON_WORKER(open_err)) return VCENC_EINVAL;
     if (c->width < 2 || c->height < 2 || (c->width & 1) || (c->height & 1)) {
         snprintf(open_err, sizeof open_err, "%dx%d: the size must be even, and at least 2x2", c->width, c->height);
         return VCENC_EINVAL;
@@ -576,9 +580,11 @@ bad:
     return r;
 }
 
+static void close_deferred(void *e) { vcenc_close(e); }
 void vcenc_close(vcenc *e)
 {
     if (!e) return;
+    if (core0_on_worker(vcm_swi)) { core0_defer(&deferred, close_deferred, e); return; }
     live_remove(e);
     if (e->m.opened) destroy_component(e);
     /* (the receives queued before: finished before their memory goes) */
@@ -642,8 +648,10 @@ void vcenc_close(vcenc *e)
 /* (0.1.4) every encoder still open closed: run at exit (atexit, from the
    first vcenc_open), or by a program's own handler for the signals that
    end it (UnixLib doesn't run atexit's then) */
+static void close_all_deferred(void *x) { (void)x; vcenc_close_all(); }
 void vcenc_close_all(void)
 {
+    if (ON_WORKER(open_err)) { core0_defer(&deferred, close_all_deferred, NULL); return; }
     while (nlive) {
         vcenc *e = live[nlive - 1];
         e->m.log = NULL;                 /* (its handle may be gone) */
@@ -651,7 +659,15 @@ void vcenc_close_all(void)
     }
 }
 
+static int poll_(vcenc *e);
 int vcenc_poll(vcenc *e)
+{
+    if (ON_WORKER(e->m.err)) return VCENC_EINVAL;
+    return poll_(e);
+}
+
+/* (0.1.10) the poll itself, for the calls that have checked they're on core 0 */
+static int poll_(vcenc *e)
 {
     uint32_t got, now;
     if (e->m.failed) return e->m.failed;
@@ -695,12 +711,13 @@ int vcenc_send(vcenc *e, const uint8_t *const planes[3], const int strides[3], i
 {
     int r, i;
     uint32_t t0;
+    if (ON_WORKER(e->m.err)) return VCENC_EINVAL;
     if (e->m.failed) return e->m.failed;
     if (e->eos_sent) return einval(e, "A picture after the EOS");
     if (!planes || !planes[0] || !planes[1] || !planes[2] || !strides || strides[0] < e->cfg.width ||
         strides[1] < (e->cfg.width + 1) / 2 || strides[2] < (e->cfg.width + 1) / 2)
         return einval(e, "Planes missing, or strides shorter than the picture's rows");
-    if ((r = vcenc_poll(e)) != VCENC_OK) return r;
+    if ((r = poll_(e)) != VCENC_OK) return r;
     for (i = 0; i < e->nin && e->in_busy[i]; i++) {}
     if (i == e->nin) return VCENC_AGAIN;
     if (flags & VCENC_FORCE_KEY) {
@@ -726,9 +743,10 @@ int vcenc_send(vcenc *e, const uint8_t *const planes[3], const int strides[3], i
 int vcenc_send_eos(vcenc *e)
 {
     int r;
+    if (ON_WORKER(e->m.err)) return VCENC_EINVAL;
     if (e->m.failed) return e->m.failed;
     if (e->eos_sent) return VCENC_OK;
-    if ((r = vcenc_poll(e)) != VCENC_OK) return r;
+    if ((r = poll_(e)) != VCENC_OK) return r;
     if (!e->sent_any) {                    /* nothing sent: the end at once */
         e->eos_sent = e->eos_back = 1;
         return VCENC_OK;
@@ -774,7 +792,8 @@ static int pkt_add(vcenc *e, const held_t *p)
 int vcenc_receive(vcenc *e, vcenc_packet *pkt)
 {
     int r;
-    if ((r = vcenc_poll(e)) != VCENC_OK) return r;
+    if (ON_WORKER(e->m.err)) return VCENC_EINVAL;
+    if ((r = poll_(e)) != VCENC_OK) return r;
     if (e->pkt_len && e->pkt_flags & 0x80000000u) e->pkt_len = 0;   /* (the last packet given out: gone now) */
     for (;;) {
         held_t *p;

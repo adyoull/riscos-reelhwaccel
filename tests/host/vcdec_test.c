@@ -28,7 +28,7 @@
 #include "../../vcdec/vcdec.h"
 void vcm_smem_counts(uint32_t *unasked, uint32_t *stale, uint32_t last[4]);   /* (vcmmal.h's) */
 
-void vcdec_host_enter_os(void) { pci_open(1); }
+void vcdec_host_enter_os(void) { FAKE_ENTER_OS(); }
 void vcdec_host_leave_os(void) { pci_open(0); }
 
 #define CW ((W + 1) / 2)
@@ -1284,6 +1284,38 @@ int main(int argc, char **argv)
     CHECK(r == VCDEC_UNSUPPORTED && strstr(vcdec_error(d), "profile") && !aus, "High 10: %d", r);
     CHECK(vcdec_send(d, aubuf, make_au(0, 100), 0, 0, 1) == VCDEC_UNSUPPORTED, "unsupported stays");
     close70(d, "unsupported");
+
+    /* (0.4.16) on an MWC worker: refused (nothing reaches the decoder, no OS_EnterOS: FAKE_ENTER_OS); a picture
+       released and the decoder closed there are done at the next call on core 0 */
+    d = open70(0);
+    setup_planes(0, 0);
+    ngot = wrong_pics = hold_refused = hold_copied = nhq = 0; hold_max = 1;
+    r = feed_hold(d, 0, 12, 1);
+    CHECK(r == VCDEC_EOF && nhq == 1, "MWC: one held (%d, %d)", r, nhq);
+    {
+        vcdec *d2 = NULL;
+        int a0 = aus, asks = fake_mwc_asks;
+        fake_worker = 1;
+        vcdec_config_init(&c);
+        c.width = W; c.height = H;
+        CHECK(vcdec_open(&d2, &c) == VCDEC_EINVAL && !d2 && strstr(vcdec_open_error(), "on an MWC worker core"),
+              "MWC: open on a worker: %s", vcdec_open_error());
+        CHECK(vcdec_send(d, aubuf, make_au(0, 100), 0, 0, 1) == VCDEC_EINVAL && strstr(vcdec_error(d), "core 0") && aus == a0,
+              "MWC: send on a worker: %s", vcdec_error(d));
+        CHECK(vcdec_poll(d) == VCDEC_EINVAL && vcdec_send_eos(d) == VCDEC_EINVAL && vcdec_flush(d) == VCDEC_EINVAL &&
+              vcdec_receive(d, &p, NULL, NULL) == VCDEC_EINVAL && vcdec_peek(d, &p) == VCDEC_EINVAL, "MWC: calls on a worker");
+        release_all();
+        vcdec_get_stats(d, &s);
+        CHECK(s.held_now == 1, "MWC: a picture released on a worker: still held until core 0 (%u)", s.held_now);
+        vcdec_close(d);
+        CHECK(opens > closes && pmp_live > 0 && fake_mwc_asks > asks, "MWC: released and closed on a worker: left for core 0 "
+              "(%d opens, %d closes, %d pools)", opens, closes, pmp_live);
+        fake_worker = 0;
+        vcdec_close_all();                    /* (on core 0: the release and the close done first) */
+        CHECK(opens == closes && pmp_live == 0, "MWC: done on core 0 (%d opens, %d closes, %d pools)", opens, closes, pmp_live);
+        mp4_mode = 0;
+        cleaned("MWC: closed from a worker");
+    }
     CHECK(vcdec_check_stream(aubuf, make_au(0, 66)) == VCDEC_OK && vcdec_check_stream(aubuf, make_au(0, 77)) == VCDEC_OK &&
           vcdec_check_stream(aubuf, make_au(0, 244)) == VCDEC_UNSUPPORTED && vcdec_check_stream(aubuf, make_au(1, 244)) == VCDEC_OK,
           "vcdec_check_stream");

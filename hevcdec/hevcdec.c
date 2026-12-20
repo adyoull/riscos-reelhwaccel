@@ -22,8 +22,12 @@
 #include <string.h>
 #include "hevcdec_int.h"
 #include "hevcdec_conv.h"
+#define CORE0_NO_SWI
+#include "../common/core0.h"
 
 static char open_err[256];
+static core0_job *deferred;   /* (0.1.21) frames freed and decoders closed on a worker, done on core 0 (common/core0.h) */
+#define ON_WORKER(err) core0_refuse_if(hevcdec_hw_on_worker(), &deferred, err, sizeof err)
 static void reap(hevcdec *d);
 static hevcdec *cur;                     /* (one block, one decoder: for kshim's calls) */
 
@@ -248,6 +252,7 @@ int hevcdec_open(hevcdec **out, const hevcdec_config *c)
     struct v4l2_pix_format_mplane *f;
     *out = NULL;
     open_err[0] = 0;
+    if (ON_WORKER(open_err)) return HEVCDEC_ERROR;
     if (cur) { snprintf(open_err, sizeof open_err, "The HEVC block is in use"); return HEVCDEC_ERROR; }
     if (c->width <= 0 || c->height <= 0 || c->width > 4096 || c->height > 4096) {
         snprintf(open_err, sizeof open_err, "%dx%d isn't a size the block decodes (up to 4096x4096)", c->width, c->height);
@@ -325,6 +330,7 @@ hevcdec_frame *hevcdec_frame_new(hevcdec *d)
 {
     hevcdec_frame *fr;
     int i;
+    if (ON_WORKER(d->err)) return NULL;
     reap(d);
     for (i = 0; i < MAX_FRAMES && d->frames[i]; i++) {}
     if (i == MAX_FRAMES) { fail(d, "More than %d frames", MAX_FRAMES); return NULL; }
@@ -371,12 +377,17 @@ static void reap(hevcdec *d)
     }
 }
 
+static void frame_free_deferred(void *f) { hevcdec_frame_free(((hevcdec_frame *)f)->d, f); }
 int hevcdec_frame_free(hevcdec *d, hevcdec_frame *f)
 {
     int i;
     if (!d || !f) return HEVCDEC_OK;
     for (i = 0; i < MAX_FRAMES && d->frames[i] != f; i++) {}
     if (i == MAX_FRAMES || f->free_pending) return fail(d, "hevcdec_frame_free: not one of this decoder's frames, or freed already");
+    if (hevcdec_hw_on_worker()) {            /* (0.1.21) freed on core 0 */
+        if (core0_defer(&deferred, frame_free_deferred, f)) return fail(d, "hevcdec_frame_free: no memory to free it on core 0");
+        return HEVCDEC_OK;
+    }
     f->free_pending = 1;
     f->prepared = 0;                         /* (0.1.18) */
     f->free_after = d->pics_given;
@@ -493,6 +504,7 @@ static int all_done(hevcdec *d, void *a) { (void)a; return idle(d); }
 
 int hevcdec_frame_wait(hevcdec *d, hevcdec_frame *f)
 {
+    if (ON_WORKER(d->err)) return HEVCDEC_ERROR;
     if ((d->lx ? hevcdec_lx_wait(d, f) : wait_for(d, frame_finished, f)) != HEVCDEC_OK) return HEVCDEC_ERROR;
     if (!f->submitted) return HEVCDEC_OK;
     if (f->vb.state != VB2_BUF_STATE_DONE) return fail(d, "%s", f->err[0] ? f->err : "The block failed the picture");
@@ -501,7 +513,9 @@ int hevcdec_frame_wait(hevcdec *d, hevcdec_frame *f)
 
 int hevcdec_finish(hevcdec *d)
 {
-    int r = d->lx ? hevcdec_lx_wait(d, NULL) : wait_for(d, all_done, NULL);
+    int r;
+    if (ON_WORKER(d->err)) return HEVCDEC_ERROR;
+    r = d->lx ? hevcdec_lx_wait(d, NULL) : wait_for(d, all_done, NULL);
     reap(d);
     return r;
 }
@@ -550,6 +564,7 @@ int hevcdec_decode(hevcdec *d, const hevcdec_picture *pic, hevcdec_frame *f, uin
     size_t *cap_p;
     const struct v4l2_ctrl_hevc_sps *sps = pic->sps;
     const struct v4l2_ctrl_hevc_scaling_matrix *scaling = pic->scaling;
+    if (ON_WORKER(d->err)) return HEVCDEC_ERROR;
     if (d->dead)
         return fail(d, d->lx ? "Linux's rpivid stopped: close the decoder and open another"
                              : "The block didn't finish a picture: restart the machine before decoding again");
@@ -694,6 +709,7 @@ static const uint8_t *frame_ready(hevcdec *d, const hevcdec_frame *f) { return f
 
 int hevcdec_frame_done(hevcdec *d, const hevcdec_frame *f)
 {
+    if (ON_WORKER(d->err)) return HEVCDEC_ERROR;
     if (!d->dead) { poll_any(d); reap(d); }
     return !f->submitted || f->vb.state != 0 || d->dead;
 }
@@ -703,6 +719,7 @@ int hevcdec_frame_done(hevcdec *d, const hevcdec_frame *f)
 int hevcdec_frame_prepare(hevcdec *d, const hevcdec_frame *f)
 {
     hevcdec_frame *fw = (hevcdec_frame *)f;
+    if (d && ON_WORKER(d->err)) return HEVCDEC_ERROR;
     if (!d || !f || f->d != d || f->free_pending) return fail(d, "hevcdec_frame_prepare: not one of this decoder's frames"),
                                                          HEVCDEC_ERROR;
     if (!f->used) return fail(d, "hevcdec_frame_prepare: nothing decoded into this frame"), HEVCDEC_ERROR;
@@ -786,6 +803,7 @@ static int convert(hevcdec *d, const hevcdec_frame *f, void *const planes[3], co
     const size_t col = (size_t)d->ctx.dst_fmt.plane_fmt[0].bytesperline * 128, c_off = (size_t)d->ctx.dst_fmt.height * 128;
     hevcdec_conv_opts o;
     const uint8_t *b;
+    if (ON_WORKER(d->err)) return HEVCDEC_ERROR;
     if (window_bad(d, x0, y0, w, h, 0)) return HEVCDEC_UNSUPPORTED;
     if (!(b = frame_ready(d, f))) return HEVCDEC_ERROR;
     o.way = way;
@@ -815,6 +833,7 @@ hevcdec *hevcdec_frame_decoder(const hevcdec_frame *f) { return f ? f->d : NULL;
 
 int hevcdec_frame_export(hevcdec *d, const hevcdec_frame *f, hevcdec_export *e)
 {
+    if (ON_WORKER(d->err)) return HEVCDEC_ERROR;
     if (!d->lx) return fail(d, "Frames are Linux dmabufs only with Linux's rpivid (RISC OS on Linux)"), HEVCDEC_UNSUPPORTED;
     if (hevcdec_frame_wait(d, (hevcdec_frame *)f) != HEVCDEC_OK) return HEVCDEC_ERROR;
     return hevcdec_lx_export(d, f, e);
@@ -835,6 +854,7 @@ static int half(hevcdec *d, const hevcdec_frame *f, uint8_t *const planes[3], co
     const size_t col = (size_t)d->ctx.dst_fmt.plane_fmt[0].bytesperline * 128, c_off = (size_t)d->ctx.dst_fmt.height * 128;
     hevcdec_conv_opts o;
     const uint8_t *b;
+    if (ON_WORKER(d->err)) return HEVCDEC_ERROR;
     if (window_bad(d, x0, y0, w, h, 1)) return HEVCDEC_UNSUPPORTED;
     if (!(b = frame_ready(d, f))) return HEVCDEC_ERROR;
     o.way = way;
@@ -867,16 +887,20 @@ int hevcdec_convert_benchmark(hevcdec *d, const hevcdec_frame *f, void *const pl
 /* (0.1.14) the decoder still open (there is at most one) closed, its
    frames with it: run at exit (atexit, from the first hevcdec_open), or by
    a program's own handler for the signals that end it */
+static void close_all_deferred(void *x) { (void)x; hevcdec_close_all(); }
 void hevcdec_close_all(void)
 {
+    if (ON_WORKER(open_err)) { core0_defer(&deferred, close_all_deferred, NULL); return; }
     if (!cur) return;
     cur->cfg.log = NULL;                     /* (its handle may be gone) */
     hevcdec_close(cur);
 }
 
+static void close_deferred(void *d) { hevcdec_close(d); }
 void hevcdec_close(hevcdec *d)
 {
     if (!d) return;
+    if (hevcdec_hw_on_worker()) { core0_defer(&deferred, close_deferred, d); return; }   /* (0.1.21) closed on core 0 */
     if (d->lx) {                             /* (0.1.15) Linux's driver: its buffers go with its files */
         hevcdec_lx_close(d);
         for (int i = 0; i < MAX_FRAMES; i++) free(d->frames[i]);

@@ -805,6 +805,34 @@ int main(int argc, char **argv)
         d = NULL;
     }
     cleaned("10-bit open");
+    fake_hevc_reset();                          /* (0.1.21) on an MWC worker: refused, the block not touched (the fake */
+    c.bit_depth = 8;                            /* complains); a frame freed and the decoder closed there done on core 0 */
+    r = hevcdec_open(&d, &c);
+    CHECK(r == HEVCDEC_OK, "MWC: open on core 0: %s", hevcdec_open_error());
+    if (r == HEVCDEC_OK) {
+        static uint8_t pl[3][384 * 288];
+        uint8_t *p8[3] = { pl[0], pl[1], pl[2] };
+        int s8[3] = { 384, 192, 192 };
+        hevcdec_frame *f = hevcdec_frame_new(d), *f2 = hevcdec_frame_new(d);
+        hevcdec *d2 = NULL;
+        hevcdec_picture pic;
+        memset(&pic, 0, sizeof pic);
+        fake_hevc.worker = 1;
+        CHECK(hevcdec_open(&d2, &c) == HEVCDEC_ERROR && !d2 && strstr(hevcdec_open_error(), "on an MWC worker core"),
+              "MWC: open on a worker: %s", hevcdec_open_error());
+        CHECK(!hevcdec_frame_new(d) && strstr(hevcdec_error(d), "core 0"), "MWC: a frame made on a worker: %s", hevcdec_error(d));
+        CHECK(hevcdec_decode(d, &pic, f, 0) == HEVCDEC_ERROR && hevcdec_frame_wait(d, f) == HEVCDEC_ERROR &&
+              hevcdec_finish(d) == HEVCDEC_ERROR && hevcdec_frame_done(d, f) == HEVCDEC_ERROR &&
+              hevcdec_frame_prepare(d, f) == HEVCDEC_ERROR && hevcdec_frame_to_i420(d, f, p8, s8, 0, 0, 2, 2) == HEVCDEC_ERROR &&
+              hevcdec_frame_to_i420_half(d, f, p8, s8, 0, 0, 2, 2) == HEVCDEC_ERROR, "MWC: calls on a worker");
+        CHECK(hevcdec_frame_free(d, f2) == HEVCDEC_OK, "MWC: a frame freed on a worker");
+        hevcdec_close(d);
+        CHECK(fake_hevc.closes == 0 && fake_hevc_live() > 0 && fake_hevc.worker_asks > 0, "MWC: closed on a worker: left for core 0");
+        fake_hevc.worker = 0;
+        hevcdec_close_all();                    /* (on core 0: the free and the close done first) */
+        d = NULL;
+    }
+    cleaned("MWC: closed from a worker");
     fake_hevc_reset();
     c.bit_depth = 8;
     r = hevcdec_open(&d, &c);

@@ -14,6 +14,7 @@
 #include "kernel.h"
 #include "hwvideo.h"
 #include "../vcdec/vcdec.h"
+#include "../common/core0.h"
 #include "coda.h"
 #include "v4l2dec.h"
 #include "ipu.h"
@@ -94,8 +95,14 @@ struct hwvideo_frame {
 
 static hwvideo *open_list;
 static char open_err[512];
+
+/* (0.10) core 0 only (common/core0.h): 1 on an MWC worker, with why in err; on core 0, what a worker deferred
+   (frames released, decoders closed) is done first */
+static core0_job *deferred;
+static int not_core0(char *err, size_t n) { return core0_refuse(hv_swi, &deferred, err, n); }
 static hwvideo_frame *live_coda;                /* (0.7) */
 static void rgb_tick(void);                     /* (0.7.1) */
+static void frame_release_(hwvideo_frame *f);   /* (0.10) on core 0 */
 
 void hwvideo_config_init(hwvideo_config *c)
 {
@@ -212,6 +219,7 @@ static int choose(const hwvideo_config *c, int from, hwvideo_caps *caps, char *w
 int hwvideo_probe(const hwvideo_config *c, hwvideo_caps *caps)
 {
     static char why[512];
+    if (not_core0(NULL, 0)) { memset(caps, 0, sizeof *caps); snprintf(open_err, sizeof open_err, "%s", CORE0_WHY); return HWVIDEO_EINVAL; }
     if (choose(c, 0, caps, why, sizeof why) >= 0) return HWVIDEO_OK;
     memset(caps, 0, sizeof *caps);
     caps->why_not = why;
@@ -281,6 +289,7 @@ int hwvideo_open(hwvideo **out, const hwvideo_config *c)
     int i = 0, n = 0, r = HWVIDEO_UNSUPPORTED;
     *out = NULL;
     open_err[0] = 0;
+    if (not_core0(open_err, sizeof open_err)) return HWVIDEO_EINVAL;
     if (!c || (c->codec != HWVIDEO_H264 && c->codec != HWVIDEO_HEVC) || c->width <= 0 || c->height <= 0) {
         snprintf(open_err, sizeof open_err, "a codec and a size are needed");
         return HWVIDEO_EINVAL;
@@ -317,10 +326,12 @@ int hwvideo_open(hwvideo **out, const hwvideo_config *c)
 const char *hwvideo_open_error(void) { return open_err; }
 void hwvideo_get_caps(const hwvideo *d, hwvideo_caps *caps) { *caps = d->caps; }
 
+static void close_deferred(void *d) { hwvideo_close(d); }
 void hwvideo_close(hwvideo *d)
 {
     hwvideo **pp;
     if (!d) return;
+    if (not_core0(NULL, 0)) { core0_defer(&deferred, close_deferred, d); return; }   /* (0.10) done on core 0 */
     for (pp = &open_list; *pp; pp = &(*pp)->next) if (*pp == d) { *pp = d->next; break; }
     if (d->vc) vcdec_close(d->vc);      /* (frames still held stay readable: vcdec keeps them) */
     if (d->cd) coda_close(d->cd);       /* (and coda) */
@@ -329,8 +340,10 @@ void hwvideo_close(hwvideo *d)
     free(d);
 }
 
+static void close_all_deferred(void *x) { (void)x; hwvideo_close_all(); }
 void hwvideo_close_all(void)
 {
+    if (not_core0(NULL, 0)) { core0_defer(&deferred, close_all_deferred, NULL); return; }
     ipu_stop();                         /* (0.7) a conversion under way abandoned, IPU2 given up */
     while (open_list) hwvideo_close(open_list);
     coda_release_kept();                /* (hwvideo 0.4) the VPU's firmware left running, and memory kept */
@@ -362,6 +375,10 @@ void hwvideo_get_stats(const hwvideo *d, hwvideo_stats *s)
 
 static int not_stream(hwvideo *d)
 {
+    /* (0.10) One MWC_CurrentCore a call: vcdec checks for itself (and touches nothing before it), so hwvideo asks
+       only for the other backends, or when there's work a worker left it to do */
+    if (d->vc && !__atomic_load_n(&deferred, __ATOMIC_ACQUIRE)) d->err[0] = 0;   /* (vcdec_error says why, then) */
+    else if (not_core0(d->err, sizeof d->err)) return 1;
     if (d->caps.kind == HWVIDEO_KIND_STREAM) return 0;
     snprintf(d->err, sizeof d->err, "%s is a picture decoder: pictures go through its own API", d->caps.name);
     return 1;
@@ -371,9 +388,9 @@ static int from_vcdec(int r) { return r; }   /* (the same numbers) */
 
 int hwvideo_send(hwvideo *d, const void *data, size_t len, int64_t pts, int64_t dts, unsigned flags)
 {
-    rgb_tick();
     int r;
     if (not_stream(d)) return HWVIDEO_EINVAL;
+    rgb_tick();
     if (d->cd) r = coda_send(d->cd, data, len, pts, (flags & HWVIDEO_KEYFRAME) != 0);
     else if (d->v4) r = v4l2dec_send(d->v4, data, len, pts);
     else r = from_vcdec(vcdec_send(d->vc, data, len, pts, dts,
@@ -423,11 +440,11 @@ int hwvideo_skip(hwvideo *d, int mode)
 
 int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
 {
-    rgb_tick();
     uint32_t t0 = 0;
     int timed = 0;
     *out = NULL;
     if (not_stream(d)) return HWVIDEO_EINVAL;
+    rgb_tick();
     for (;;) {
         hwvideo_frame *f = calloc(1, sizeof *f);
         vcdec_picture pic;
@@ -476,7 +493,7 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
         if (d->drop_pts != HWVIDEO_NOPTS && pic.pts != VCDEC_NOPTS && pic.pts < d->drop_pts) {
             d->st.dropped++;            /* late: decoded, not given */
             d->behind = 1;
-            hwvideo_frame_release(f);
+            frame_release_(f);          /* (checked on core 0 above) */
             continue;
         }
         d->behind = 0;
@@ -519,6 +536,7 @@ int hwvideo_frame_planes(const hwvideo_frame *f, const uint8_t *planes[3], int s
 
 int hwvideo_frame_done(hwvideo_frame *f)
 {
+    if (f->hf && not_core0(NULL, 0)) return HWVIDEO_EINVAL;
     if (f->hf) return hevcdec_frame_done(hevcdec_frame_decoder(f->hf), f->hf);
     return 1;                           /* (vcdec: a received picture is there) */
 }
@@ -528,6 +546,7 @@ int hwvideo_frame_prepare(hwvideo_frame *f)
     int r;
     if (!f->hf) return 1;
     if (f->prepared) return 1;
+    if (not_core0(NULL, 0)) return HWVIDEO_EINVAL;
     r = hevcdec_frame_prepare(hevcdec_frame_decoder(f->hf), f->hf);
     if (r == 1) f->prepared = 1;
     return r;
@@ -578,6 +597,7 @@ int hwvideo_frame_to_i420(hwvideo_frame *f, uint8_t *const planes[3], const int 
     int w = f->info.width, h = f->info.height;
     if (f->hf) {
         if (f->prepared) return hevc_result(hevcdec_frame_to_i420_only(f->hf, planes, strides, f->x, f->y, w, h));
+        if (not_core0(NULL, 0)) return HWVIDEO_EINVAL;   /* (unprepared: hevcdec polls the block; prepare on core 0 first) */
         return hevc_result(hevcdec_frame_to_i420(hevcdec_frame_decoder(f->hf), f->hf, planes, strides, f->x, f->y, w, h));
     }
     copy_plane(planes[0], strides[0], f->p[0], f->s[0], w, h);
@@ -596,6 +616,7 @@ int hwvideo_frame_to_i420_half(hwvideo_frame *f, uint8_t *const planes[3], const
     if (f->hf) {
         if (f->x & 3) return HWVIDEO_UNSUPPORTED;   /* (hevcdec's: x a multiple of 4) */
         if (f->prepared) return hevc_result(hevcdec_frame_to_i420_half_only(f->hf, planes, strides, f->x, f->y, ow, oh));
+        if (not_core0(NULL, 0)) return HWVIDEO_EINVAL;
         return hevc_result(hevcdec_frame_to_i420_half(hevcdec_frame_decoder(f->hf), f->hf, planes, strides, f->x, f->y, ow, oh));
     }
     if (ow <= 0 || oh <= 0) return HWVIDEO_UNSUPPORTED;
@@ -614,13 +635,21 @@ int hwvideo_frame_to_i420_16(hwvideo_frame *f, uint16_t *const planes[3], const 
     if (!f->hf || f->info.bit_depth <= 8) return HWVIDEO_UNSUPPORTED;
     if (f->prepared)
         return hevc_result(hevcdec_frame_to_i420_16_only(f->hf, planes, strides, f->x, f->y, f->info.width, f->info.height));
+    if (not_core0(NULL, 0)) return HWVIDEO_EINVAL;
     return hevc_result(hevcdec_frame_to_i420_16(hevcdec_frame_decoder(f->hf), f->hf, planes, strides, f->x, f->y,
                                                 f->info.width, f->info.height));
 }
 
+static void release_deferred(void *f) { hwvideo_frame_release(f); }
 void hwvideo_frame_release(hwvideo_frame *f)
 {
     if (!f) return;
+    if (not_core0(NULL, 0)) { core0_defer(&deferred, release_deferred, f); return; }   /* (0.10) given back on core 0 */
+    frame_release_(f);
+}
+
+static void frame_release_(hwvideo_frame *f)
+{
     if (f->backend == HWVIDEO_BACKEND_CODA)
         for (hwvideo_frame **pp = &live_coda; *pp; pp = &(*pp)->live_next) if (*pp == f) { *pp = f->live_next; break; }
     if (f->hold) vcdec_release(f->hold);
@@ -655,6 +684,7 @@ int hwvideo_frame_to_rgb_start(hwvideo_frame *f, void *dest, int dest_stride, in
     ipu_src s;
     int r;
     rgb_err[0] = 0;
+    if (not_core0(rgb_err, sizeof rgb_err)) return HWVIDEO_EINVAL;
     rgb_failed = 0;
     if (!f || !dest || w <= 0 || h <= 0 || dest_stride <= 0) { snprintf(rgb_err, sizeof rgb_err, "bad arguments"); return HWVIDEO_EINVAL; }
     if (!f->cd || f->info.layout != HWVIDEO_LAYOUT_I420) {
@@ -679,22 +709,28 @@ static void rgb_tick(void)
 
 int hwvideo_rgb_poll(void)
 {
+    if (!rgb_failed && !ipu_busy()) return 1;   /* (0.10) nothing under way (every Wimp poll, on a Pi too): no need to ask */
+    if (not_core0(rgb_err, sizeof rgb_err)) return HWVIDEO_EINVAL;
     int r = rgb_failed ? HWVIDEO_ERROR : ipu_poll();
     rgb_failed = 0;
     if (r == HWVIDEO_ERROR) snprintf(rgb_err, sizeof rgb_err, "IPU2 stopped answering: the conversion abandoned");
     return r;
 }
 
-void hwvideo_rgb_stop(void) { ipu_stop(); }
-volatile const uint32_t *hwvideo_rgb_pollword(void) { return ipu_pollword(); }
+static void stop_deferred(void *x) { (void)x; ipu_stop(); }
+void hwvideo_rgb_stop(void) { if (not_core0(NULL, 0)) core0_defer(&deferred, stop_deferred, NULL); else ipu_stop(); }
+volatile const uint32_t *hwvideo_rgb_pollword(void) { return not_core0(rgb_err, sizeof rgb_err) ? NULL : ipu_pollword(); }
 const char *hwvideo_rgb_error(void) { return rgb_err; }
 
 void *hwvideo_rgb_alloc(size_t size)
 {
     const char *no = NULL;
-    void *p = size ? coda_mem_alloc((uint32_t)size, &no) : NULL;
+    void *p;
+    if (not_core0(rgb_err, sizeof rgb_err)) return NULL;
+    p = size ? coda_mem_alloc((uint32_t)size, &no) : NULL;
     if (!p) snprintf(rgb_err, sizeof rgb_err, "no contiguous memory: %s", no ? no : "size 0");
     return p;
 }
 
-void hwvideo_rgb_free(void *p) { coda_mem_free(p); }
+static void free_deferred(void *p) { coda_mem_free(p); }
+void hwvideo_rgb_free(void *p) { if (not_core0(NULL, 0)) core0_defer(&deferred, free_deferred, p); else coda_mem_free(p); }

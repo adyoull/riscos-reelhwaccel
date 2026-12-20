@@ -34,7 +34,7 @@
 #include "mmaldecode_test.c"
 #include "../../vcdec/vcenc.h"
 
-void vcdec_host_enter_os(void) { pci_open(1); }
+void vcdec_host_enter_os(void) { FAKE_ENTER_OS(); }
 void vcdec_host_leave_os(void) { pci_open(0); }
 
 /* ---- the fake encoder ---- */

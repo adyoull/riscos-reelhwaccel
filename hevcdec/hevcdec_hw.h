@@ -51,5 +51,7 @@ void hevcdec_hw_cache_clean_inv(void *hw, const void *p, size_t n);
 void hevcdec_hw_cache_clean_inv_all_cores(void *hw, const void *p, size_t n);
 
 uint32_t hevcdec_hw_now_cs(void);
+/* (0.1.21) 1 on an MWC worker core, where the block mustn't be touched (common/core0.h) */
+int hevcdec_hw_on_worker(void);
 
 #endif

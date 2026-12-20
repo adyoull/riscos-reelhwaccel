@@ -363,6 +363,7 @@ static void phase2_done(void)
 
 int hevcdec_hw_open(hevcdec_hw **hw, char *err, size_t errlen)
 {
+    CHECK(!fake_hevc.worker, "hevcdec_hw_open on an MWC worker (faults on the hardware)");
     if (fake_hevc.no_block) { snprintf(err, errlen, "The HEVC block can't be mapped (not a Pi 4?)"); return -1; }
     CHECK(!opened, "opened twice");
     opened = 1;
@@ -373,6 +374,7 @@ int hevcdec_hw_open(hevcdec_hw **hw, char *err, size_t errlen)
 
 void hevcdec_hw_close(hevcdec_hw *hw, int leave)
 {
+    CHECK(!fake_hevc.worker, "hevcdec_hw_close on an MWC worker (faults on the hardware)");
     fake_hevc.left = leave;
     CHECK(hw == &the_hw && opened, "closed without being opened");
     CHECK(npend == 0, "closed with %d register writes not sent", npend);
@@ -382,6 +384,7 @@ void hevcdec_hw_close(hevcdec_hw *hw, int leave)
 
 void hevcdec_hw_write(void *hw, unsigned int offset, uint32_t value)
 {
+    CHECK(!fake_hevc.worker, "hevcdec_hw_write on an MWC worker (faults on the hardware)");
     CHECK(hw == &the_hw && opened, "a write while closed");
     CHECK(offset < 0x10000 && !(offset & 3), "a write to &%X", offset);
     if (npend < 1024) { pend[2 * npend] = offset; pend[2 * npend + 1] = value; npend++; }
@@ -389,6 +392,7 @@ void hevcdec_hw_write(void *hw, unsigned int offset, uint32_t value)
 
 void hevcdec_hw_flush(void *hw)
 {
+    CHECK(!fake_hevc.worker, "hevcdec_hw_flush on an MWC worker (faults on the hardware)");
     (void)hw;
     for (int i = 0; i < npend; i++) {
         uint32_t o = pend[2 * i], v = pend[2 * i + 1];
@@ -402,12 +406,14 @@ void hevcdec_hw_flush(void *hw)
 
 uint32_t hevcdec_hw_read(void *hw, unsigned int offset)
 {
+    CHECK(!fake_hevc.worker, "hevcdec_hw_read on an MWC worker (faults on the hardware)");
     hevcdec_hw_flush(hw);
     return regs[offset / 4];
 }
 
 uint32_t hevcdec_hw_ictrl(void *hw)              /* (time passes: the phases running get on) */
 {
+    CHECK(!fake_hevc.worker, "hevcdec_hw_ictrl on an MWC worker (faults on the hardware)");
     (void)hw;
     if (p1_busy && p2_busy) fake_hevc.overlaps++;
     if (p2_busy && !fake_hevc.p2_hang && --p2_left <= 0) { p2_busy = 0; phase2_done(); }
@@ -417,6 +423,7 @@ uint32_t hevcdec_hw_ictrl(void *hw)              /* (time passes: the phases run
 
 void hevcdec_hw_ictrl_write(void *hw, uint32_t v)
 {
+    CHECK(!fake_hevc.worker, "hevcdec_hw_ictrl_write on an MWC worker (faults on the hardware)");
     (void)hw;
     CHECK((v & ((0xFFu << 12) | (1u << 11))) == 0, "ICTRL written with reserved bits &%08X", (unsigned)v);
     ictrl &= ~(v & ((1u << 0) | (1u << 4) | (1u << 25) | (1u << 29)));   /* latched bits: 1 clears */
@@ -425,6 +432,7 @@ void hevcdec_hw_ictrl_write(void *hw, uint32_t v)
 
 void *hevcdec_hw_alloc(void *hw, size_t size, uint64_t *bus, int cached)
 {
+    CHECK(!fake_hevc.worker, "hevcdec_hw_alloc on an MWC worker (faults on the hardware)");
     int fill = cached & 2 ? 0xA5 : 0;          /* (hevcdec 0.1.20: not cleared: as memory another program had) */
     (void)hw;
     cached &= 1;
@@ -461,12 +469,14 @@ int hevcdec_hw_can_cache(void *hw) { (void)hw; return !fake_hevc.no_cache; }
 /* (0.1.18) by address, every core's caches: the same here, counted */
 void hevcdec_hw_cache_clean_inv_all_cores(void *hw, const void *p, size_t n)
 {
+    CHECK(!fake_hevc.worker, "hevcdec_hw_cache_clean_inv_all_cores on an MWC worker (faults on the hardware)");
     fake_hevc.cache_ops_mva++;
     hevcdec_hw_cache_clean_inv(hw, p, n);
 }
 
 void hevcdec_hw_cache_clean_inv(void *hw, const void *p, size_t n)
 {
+    CHECK(!fake_hevc.worker, "hevcdec_hw_cache_clean_inv on an MWC worker (faults on the hardware)");
     (void)hw;
     fake_hevc.cache_ops++;
     for (int i = 0; i < NALLOC; i++) {
@@ -503,6 +513,7 @@ void hevcdec_hw_phys_range(void *hw, uint32_t *low, uint32_t *high) { (void)hw; 
 
 void hevcdec_hw_free(void *hw, void *p)
 {
+    CHECK(!fake_hevc.worker, "hevcdec_hw_free on an MWC worker (faults on the hardware)");
     (void)hw;
     for (int i = 0; i < NALLOC; i++)
         if (allocs[i].p == p) {
@@ -522,3 +533,5 @@ void hevcdec_hw_free(void *hw, void *p)
 }
 
 uint32_t hevcdec_hw_now_cs(void) { return clock_now += 1; }
+/* (hevcdec 0.1.21) MWC_CurrentCore: a worker core while fake_hevc.worker */
+int hevcdec_hw_on_worker(void) { fake_hevc.worker_asks++; return fake_hevc.worker; }
