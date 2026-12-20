@@ -2,7 +2,7 @@
 
 ## Release 0.2.47 (2026-12-20)
 
-The first GitHub release since v0.2.21. It covers everything above, from hevcdec 0.1.15 (18 Nov) to hwvideo 0.9: hwvideo and `h264_reelhw`; the ARMX6's VPU (coda) and IPU2 with the HWVideoIPU module; Linux's decoders under ROL (v4l2, and hevcdec on rpivid); and the Pi fixes in between. Release notes: `release-notes/v0.2.47.md`. The README now covers the ARMX6 (including the VPU's firmware and the Reel package's `!VPUFirmware`) and ROL.
+The first GitHub release since v0.2.21. It covers everything above, from hevcdec 0.1.15 (18 Nov) to hwvideo 0.9: hwvideo and `h264_reelhw`; the ARMX6's VPU (coda) and IPU2 with the HWVideoIPU module; Linux's decoders under ROL (v4l2, and hevcdec on rpivid); and the Pi fixes in between. Release notes: `release-notes/v0.2.47.md`. The README now covers the ARMX6 (including the VPU's firmware and the Reel package's `!VPUFirmware` 1.01, now a desktop window with Accept and Decline) and ROL.
 
 - **Assets, as delivered and tested:**
   - devkit 0.2.47 (5a8f1196…);

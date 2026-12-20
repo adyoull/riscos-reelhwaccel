@@ -79,21 +79,26 @@ passed on. So it isn't in this repository, the devkit, the test zips or
 any release, and it never will be. Each user fetches it from NXP and
 accepts NXP's licence themselves.
 
-- **The easy way: `!VPUFirmware`,** a small application made for this in
-  the Reel package (riscos-ffmpeg). Run it once on the ARMX6, in a task
-  window:
-  1. It downloads NXP's `firmware-imx-8.11.bin` from nxp.com, and checks
-     it against the expected sha256 (another file only gets a warning).
-  2. It opens NXP's licence (the package's COPYING) in your editor and asks
-     whether you accept it. Only "yes" goes on.
-  3. It takes the firmware out of NXP's archive, checks `vpu_fw_imx6q`'s
-     sha256, and installs `vpu_fw_imx6q` and `vpu_fw_imx6d`, NXP's
-     `Licence` and `SCR`, and a `ReadMe` into `<Choices$Write>.ReelHWAccel`.
-  4. It sets `ReelHWAccel$CODAFirmware`. Reel's and ReelEGL's `!Run` set
-     it again at each start when the file is there.
+- **The easy way: `!VPUFirmware`** (1.01), a small desktop application
+  made for this, in the Reel package (riscos-ffmpeg). Double-click it once
+  on the ARMX6. Its window says what it's for, and it:
+  1. downloads NXP's `firmware-imx-8.11.bin` from www.nxp.com over https,
+     showing its progress while the desktop carries on;
+  2. opens NXP's licence in your text editor (Show licence opens it again);
+  3. waits for you: **Accept and install** goes on; **Decline**, or closing
+     the window, stops, and nothing is installed;
+  4. checks the firmware is the one Reel was tested with (its sha256), and
+     installs `vpu_fw_imx6q` and `vpu_fw_imx6d`, NXP's `Licence` and `SCR`,
+     and a `ReadMe` as `Choices:ReelHWAccel`.
 
-  Tested on an ARMX6 on 15 Dec 2026: the installed firmware is the same
-  file as NXP's, and Reel then decoded on the VPU.
+  If anything goes wrong (no network, a full disc, not the expected
+  firmware), an error box says what and nothing is installed. It needs
+  RISC OS 5.28 or later (AcornSSL, for https), SharedUnixLibrary and
+  ARMEABISupport. `ReelHWAccel$CODAFirmware` is set when the Filer sees
+  `!VPUFirmware`, and by Reel and ReelEGL when they start. To run it in a
+  task window instead (typing yes to accept): `<VPUFirmware$Dir>.vpufw --cli`.
+  Don't pass the firmware on: NXP's licence covers your own use with your
+  ARMX6.
 - **Where hwvideo looks:** `ReelHWAccel$CODAFirmware` if it's set, else
   `Choices:ReelHWAccel.vpu_fw_imx6q`, which is where `!VPUFirmware`
   installs it. Path variables are resolved first.
