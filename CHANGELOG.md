@@ -1,5 +1,12 @@
 # Changes
 
+## Release 0.2.48 (2026-12-20)
+
+GitHub main had devkit 0.2.48 (the core 0 check) before v0.2.47 was published, so both are released: v0.2.47 on 00d1c12, for riscos-ffmpeg's `.riscos-deps` (Reel 0.1.33 and FFmpeg 5.1.10-riscos26 are built on devkit 0.2.47), and v0.2.48, the latest. Release notes: `release-notes/v0.2.48.md`.
+
+- **Assets:** devkit 0.2.48 (ab0f04e2…), and the test programs as delivered and tested for v0.2.47 (HWVTest 0.1.19, VCDecTest 0.3.13, VCEncTest 0.1.8, HEVCTest 0.1.20), unchanged.
+- **Not yet run on hardware with MWC.** On core 0 the libraries behave as 0.2.47's; the host tests check the worker path.
+
 ## devkit 0.2.48: core 0 only, said and checked (hwvideo 0.10, vcdec 0.4.16, vcenc 0.1.10, hevcdec 0.1.21)
 
 - **Why:** Strada (19 Dec) ran Reel's decoder thread on an MWC worker core and it faulted. The libraries reach the hardware in SVC mode (OS_EnterOS), and on a worker MWC forwards OS_EnterOS to core 0 like any other SWI, so the worker stays in user mode and the access faults. Moving them to workers would gain little: the hardware does the work, and their calls cost well under 1% of core 0. So they stay core 0's, and now say so instead of faulting.
