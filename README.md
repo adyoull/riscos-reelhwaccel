@@ -1,24 +1,28 @@
-# ReelHWAccel - hardware video decoding and encoding for RISC OS on the Raspberry Pi
+# ReelHWAccel - hardware video for RISC OS: the Raspberry Pi, the R-Comp ARMX6 (i.MX6) and RISC OS on Linux
 
-ReelHWAccel decodes and encodes video with the Raspberry Pi's own hardware
-instead of the ARM, for Reel and for FFmpeg on RISC OS
-(github.com/adyoull/riscos-ffmpeg, where it started). It has three
-libraries (vcdec and vcenc both in `libvcdec.a`), each with an FFmpeg
-codec on top:
+ReelHWAccel decodes, encodes and converts video with the machine's own
+hardware instead of the ARM, for Reel and for FFmpeg on RISC OS
+(github.com/adyoull/riscos-ffmpeg, where it started).
 
-| Library | What it drives | Codecs | Boards | FFmpeg codec |
+| Library | What it drives | Codecs | Machines | FFmpeg codec |
 |---|---|---|---|---|
-| `vcdec` (0.4.2) | the VideoCore's decoder, through RISC OS's VCHIQ module and the firmware's MMAL service | H.264 (8-bit 4:2:0, up to 1080p), Motion JPEG | Pi 4 (tested); Pi 2, 3 (untested) | `h264_vchiq` |
-| `vcenc` (0.1.7, in libvcdec) | the VideoCore's encoder, the same way | H.264 encoding (8-bit 4:2:0, up to 1080p) | Pi 4 (tested) | `h264_encvchiq` |
-| `hevcdec` (0.1.19) | the Pi 4's HEVC block ("rpivid" on Linux) directly: its registers, clock and memory from RISC OS, its commands built by `rpivid_h265.c` from the Raspberry Pi Linux kernel, unmodified. On RISC OS on Linux (ROL), Linux's own rpivid driver instead, through V4L2 | HEVC (H.265), 8-bit and 10-bit 4:2:0, up to 4096x4096 (4K) | Pi 4, 400, CM4; on ROL also Pi 5 and CM5 (untested) | `hevc_hwdec` |
+| `hwvideo` (0.9) | one interface over the decoders below: it uses the one this machine has (`ReelHWAccel$Backend` or the `backend` option names one) | H.264 (and HEVC where the machine has it) | Pi, ARMX6, ROL | `h264_reelhw` |
+| `vcdec` (0.4.15, in libvcdec) | the VideoCore's decoder, through RISC OS's VCHIQ module and the firmware's MMAL service | H.264 (8-bit 4:2:0, up to 1080p), Motion JPEG | Pi 4 (tested); Pi 2, 3 (untested) | `h264_vchiq`, and `h264_reelhw` through hwvideo |
+| `vcenc` (0.1.9, in libvcdec) | the VideoCore's encoder, the same way | H.264 encoding (8-bit 4:2:0, up to 1080p) | Pi 4 (tested) | `h264_encvchiq` |
+| `hevcdec` (0.1.20) | the Pi 4's HEVC block ("rpivid" on Linux) directly: its registers, clock and memory from RISC OS, its commands built by `rpivid_h265.c` from the Raspberry Pi Linux kernel, unmodified. On RISC OS on Linux (ROL), Linux's own rpivid driver instead, through V4L2 | HEVC (H.265), 8-bit and 10-bit 4:2:0, up to 4096x4096 (4K) | Pi 4, 400, CM4; on ROL also Pi 5 and CM5 (untested) | `hevc_hwdec` |
+| hwvideo's `coda` backend | the i.MX6's VPU (Chips&Media CODA960) directly, with NXP's firmware (not included: see below) | H.264 (8-bit 4:2:0, up to 1920x1088) | R-Comp ARMX6 (tested) | `h264_reelhw` |
+| hwvideo's `v4l2` backend | Linux's own stateful V4L2 decoder under ROL, whichever the machine has (found by asking each `/dev/video*`) | H.264, and HEVC where the device takes it | Pi 4 under ROL (tested: bcm2835-codec); Windows Dev Kit 2023 and others (untested) | `h264_reelhw` |
+| hwvideo's IPU2 path, and the **HWVideoIPU** module | the i.MX6's IPU2 Image Converter: a decoded frame converted to 32bpp RGB and scaled, while the ARM works; the module's interrupt starts each part and sets a poll word | YUV to RGB, scaling | R-Comp ARMX6 (tested) | (`hwvideo_frame_to_rgb_start`, used by Reel) |
 
-Reel and FFmpeg use them through this project's devkit (0.2.15): the
-libraries, their headers and the three FFmpeg 5.1.10 patches: two
-decoders and one encoder (`devkit/`, and `devkit/README.md` for how to
-use them). The decoders are `h264_vchiq` and `hevc_hwdec`, not
-`h264_mmal`, which is FFmpeg's existing decoder for Linux's MMAL library;
-the encoder is `h264_encvchiq`. Each refuses what its hardware can't do
-(AVERROR(ENOSYS)), so a program falls back to FFmpeg's software codecs.
+Reel and FFmpeg use them through this project's devkit (0.2.47): the
+libraries, their headers, the HWVideoIPU module and four FFmpeg 5.1.10
+patches: three decoders and one encoder (`devkit/`, and
+`devkit/README.md` for how to use them). The decoders are `h264_vchiq`,
+`hevc_hwdec` and `h264_reelhw` (H.264 on whichever hardware the machine
+has), not `h264_mmal`, which is FFmpeg's existing decoder for Linux's MMAL
+library; the encoder is `h264_encvchiq`. Each refuses what its hardware
+can't do (AVERROR(ENOSYS)), so a program falls back to FFmpeg's software
+codecs.
 
 ## Decoding on a Raspberry Pi 4
 
@@ -37,6 +41,84 @@ test programs below.
 In Reel (riscos-ffmpeg) this plays 1080p60 H.264, and 1080p HEVC at
 35-45% of the ARM (Reel 0.1.23 test builds, which convert each picture
 from the block straight into the video overlay, halving 4K).
+
+## Decoding and converting on the R-Comp ARMX6
+
+hwvideo's `coda` backend drives the i.MX6's VPU as Linux's coda driver
+does: packets are streamed into the VPU as they arrive, a picture is run
+when Linux would run one, and the VPU keeps running between decoders, so
+only a program's first decoder waits for the firmware. Every picture is
+exactly as FFmpeg's software decoder gives it (HWVTest, below).
+
+| On an ARMX6 | |
+|---|---|
+| H.264 1080p, decoding alone | about 23 pictures a second |
+| H.264 720p (`ffmpeg -c:v h264_reelhw`, riscos26) | 62 pictures a second |
+| Reel, 720p, IPU2 drawing into the screen | 30 a second, the ARM asleep 81-89% |
+| IPU2: 1080p to 1920x1080 / 1280x720 / 960x540 | 42 / 27 / 16 ms a picture, within 4 of floating point |
+
+- **The firmware:** see the next section.
+- **Skipping:** a player that's behind can ask for non-reference pictures
+  to be passed over undecoded (`skip_frame`), so it catches up.
+- **IPU2:** `hwvideo_frame_to_rgb_start` has IPU2 convert and scale a frame
+  into the screen or contiguous memory, in tiles as Linux's
+  ipu-image-convert makes them. With the **HWVideoIPU** module loaded,
+  IPU2's interrupt starts each tile and sets a poll word a desktop program
+  can sleep on (Wimp_Poll bit 22). IPU2 and the VPU share the memory: 1080p
+  decoded with every picture converted runs at about 15.5 a second.
+- **In place:** `hwvideo_frame_buffer` says where a frame's whole buffer
+  is (page aligned, physically contiguous, locked), for programs that have
+  the GPU read the pictures without a copy.
+
+### The VPU's firmware, and !VPUFirmware
+
+The i.MX6's VPU only decodes once it's running Chips&Media's firmware, as
+NXP ships it: `vpu_fw_imx6q` (253,952 bytes; `vpu_fw_imx6d` on a DualLite
+or Solo). It's NXP's, under NXP's own licence, which doesn't allow it to be
+passed on. So it isn't in this repository, the devkit, the test zips or
+any release, and it never will be. Each user fetches it from NXP and
+accepts NXP's licence themselves.
+
+- **The easy way: `!VPUFirmware`,** a small application made for this in
+  the Reel package (riscos-ffmpeg). Run it once on the ARMX6, in a task
+  window:
+  1. It downloads NXP's `firmware-imx-8.11.bin` from nxp.com, and checks
+     it against the expected sha256 (another file only gets a warning).
+  2. It opens NXP's licence (the package's COPYING) in your editor and asks
+     whether you accept it. Only "yes" goes on.
+  3. It takes the firmware out of NXP's archive, checks `vpu_fw_imx6q`'s
+     sha256, and installs `vpu_fw_imx6q` and `vpu_fw_imx6d`, NXP's
+     `Licence` and `SCR`, and a `ReadMe` into `<Choices$Write>.ReelHWAccel`.
+  4. It sets `ReelHWAccel$CODAFirmware`. Reel's and ReelEGL's `!Run` set
+     it again at each start when the file is there.
+
+  Tested on an ARMX6 on 15 Dec 2026: the installed firmware is the same
+  file as NXP's, and Reel then decoded on the VPU.
+- **Where hwvideo looks:** `ReelHWAccel$CODAFirmware` if it's set, else
+  `Choices:ReelHWAccel.vpu_fw_imx6q`, which is where `!VPUFirmware`
+  installs it. Path variables are resolved first.
+- **By hand:** NXP's `firmware-imx` package (a self-extracting file from
+  nxp.com that asks you to accept NXP's licence) has it as
+  `firmware/vpu/vpu_fw_imx6q.bin`. Copy that anywhere and set
+  `ReelHWAccel$CODAFirmware` to it. On a DualLite or Solo, use
+  `vpu_fw_imx6d.bin` the same way (untested).
+- **Without it,** hwvideo says why ("ReelHWAccel$CODAFirmware isn't set,
+  and there's no Choices:ReelHWAccel.vpu_fw_imx6q …") and `h264_reelhw`
+  refuses, so Reel and FFmpeg decode on the ARM as before. hwvideo never
+  looks at the i.MX6's registers on a Pi or under ROL, even with the file
+  there.
+- **Loaded once:** the firmware is loaded at a program's first decoder
+  and, as Linux does, left running between decoders, so later ones open in
+  a few centiseconds. Firmware 3.1.1 (CODA960) is the one tested.
+
+## Decoding under RISC OS on Linux
+
+hwvideo's `v4l2` backend asks Linux which of its decoders takes the codec
+and uses it through ROL's IXSupport_LinuxSyscall, as Linux's stateful
+decoder interface describes. On a Pi 4 under ROL (bcm2835-codec) every
+picture of the test clips is within the VideoCore's rounding of FFmpeg's;
+1080p decodes at 88 pictures a second. HEVC on the Pi 4 under ROL is
+hevcdec's (Linux's rpivid, stateless).
 
 ## Encoding H.264 on the VideoCore
 
@@ -85,6 +167,14 @@ drive the hardware from RISC OS, and check it:
 - **VCEncTest** (`tools/vcenctest`): vcenc as a program drives it: test
   pictures encoded, the stream checked and decoded again by vcdec
   (PSNR), each setting in turn, speed.
+- **HWVTest** (`tools/hwvtest`): hwvideo as `h264_reelhw` drives it, on
+  whichever decoder the machine has (Pi, ARMX6, ROL): every picture
+  checked against FFmpeg's, skipping, seeks, speed; `-g WxH` also converts
+  every picture with the ARMX6's IPU2 and checks it. Its zip has the
+  HWVideoIPU module.
+- **CODAProbe** and **IPUProbe** (`tools/codaprobe`, `tools/ipuprobe`):
+  the ARMX6's VPU and IPU2 first reached from RISC OS: the firmware
+  started, a clip decoded, conversions timed and checked.
 - **HEVCTest** (`tools/hevctest`): replays traces of FFmpeg's HEVC
   decoder (made on the host by `tools/hevctrace`) through hevcdec and
   checks every picture, 1:1, halved and 10-bit, blocking and pipelined,
@@ -130,19 +220,22 @@ it took:
     vcdec/build.sh OUTDIR      # libvcdec.a (vcdec, vcenc and the MMAL connection they share), vcdec.h and vcenc.h
     hevcdec/build.sh OUTDIR    # libhevcdec.a and hwhevcdec.h, for RISC OS
     tools/hevctrace/build.sh .../ffmpeg-5.1.10.tar.xz   # the host ffmpeg that writes traces (HEVC_TRACE=file)
-    devkit/build.sh            # dist/riscos-reelhwaccel-devkit-V.tgz (V=0.2.15)
+    hwvideo/build.sh OUTDIR    # libhwvideo.a and hwvideo.h
+    hwvideo/ipum/build.sh OUTDIR   # the HWVideoIPU module
+    devkit/build.sh            # dist/riscos-reelhwaccel-devkit-V.tgz (V=0.2.47)
     FFMPEG_TARBALL=.../ffmpeg-5.1.10.tar.xz tests/host/run.sh   # the host tests
     ffmpeg/mkpatch.sh .../ffmpeg-5.1.10.tar.xz   # patch 0001, after vchiqdec.c changes
     ffmpeg/mkpatch-hevc.sh .../ffmpeg-5.1.10.tar.xz   # patch 0002, after hevc_hwdec.c changes
     ffmpeg/mkpatch-enc.sh .../ffmpeg-5.1.10.tar.xz    # patch 0003, after vchiqenc.c changes
+    ffmpeg/mkpatch-reelhw.sh .../ffmpeg-5.1.10.tar.xz # patch 0004, after reelhwdec.c changes
 
 **The toolchain** (`common/toolchain.sh`) is
 [riscos-crossdev](https://github.com/adyoull/riscos-crossdev)'s, at
 `$RISCOS_TOOLCHAIN` (set in its container image and by its `env.sh`), or a
 GCCSDK GCC 10 environment (`CROSS=.../arm-riscos-gnueabihf-`, with
 `tools/elf2aif` built: `make -C tools/elf2aif GCCSDK_SRC=<gccsdk>`). The
-HEVCHW module is built with `arm-linux-gnueabihf-gcc` (position
-independent, no GOT).
+HEVCHW and HWVideoIPU modules are built with `arm-linux-gnueabihf-gcc`
+(position independent, no GOT).
 
 **Test zips with clips** need more, and `build.sh` skips them (saying so)
 without it: MMALDecode and VCDecTest need the host's ffmpeg with libx264,
@@ -162,7 +255,8 @@ Neither runs anything on RISC OS, and neither releases.
 traps unaligned accesses as RISC OS does (`tests/qemu/build-qemu.sh`, or
 riscos-crossdev's: `QEMU=$RISCOS_TOOLCHAIN/bin/qemu-arm-aligntrap`),
 against fakes of the VCHIQ module, the MMAL firmware, the firmware
-mailbox and the HEVC block; the fakes behave as the Pi did in each of
+mailbox, the HEVC block, the i.MX6's VPU and IPU2, and Linux's V4L2
+decoders; the fakes behave as the Pi did in each of
 the runs above. They need `FFMPEG_TARBALL`, libx264 and libx265, so they
 are run before each release rather than on GitHub.
 
@@ -191,6 +285,15 @@ licence as Linux's drivers that ReelHWAccel was made against.
   Linux's rpivid driver through V4L2's stateless decoder interface and
   the media request API, with that driver as its reference for how.
 
+- hwvideo's coda backend is the same for the i.MX6's VPU, with Linux's
+  coda driver as its reference for the registers, the firmware's commands
+  and how they are used; its IPU2 path and the HWVideoIPU module are made
+  with Linux's ipu-v3 driver as their reference. NXP's VPU firmware is
+  not part of ReelHWAccel and is never distributed with it.
+- hwvideo's v4l2 backend uses Linux's V4L2 stateful decoder interface as
+  its documentation and uAPI headers describe it, with ROL's LinuxCodec
+  module as the example of reaching it from RISC OS.
+
 Reel and FFmpeg (riscos-ffmpeg), which use it, are GPL already (FFmpeg's
 build includes x264), and say version 2 for it too.
 
@@ -213,6 +316,10 @@ What it's built from, and how:
 | Linux `hevc-ctrls.h` (V4L2 stateless HEVC controls) | BSD-3-Clause or GPL-2.0 (uAPI) | `hevcdec/hevc_ctrls.h`, with plain types |
 | Raspberry Pi's FFmpeg (`v4l2_req_hevc_vx.c`) | LGPL-2.1-or-later | `tools/hevctrace/hevc_trace.c` and `ffmpeg/hevc_hwdec.c`: filling the controls from FFmpeg's HEVC decoder |
 | RISC OS's VCHIQ, BCMSound and BCMVideo modules (in the ROM) | - | the VCHIQ SWI conventions, learnt by running and disassembling them |
+| Linux `coda` (drivers/media/platform/chips-media/coda: `coda-common.c`, `coda-bit.c`, `coda_regs.h`, `coda.h`) | GPL-2.0-or-later | hwvideo's coda backend and CODAProbe: the VPU's registers, the firmware's commands and the order Linux uses them: no code copied |
+| Linux `ipu-v3` (drivers/gpu/ipu-v3: `ipu-image-convert.c`, `ipu-ic.c`, `ipu-cpmem.c`, `ipu-ic-csc.c`, `ipu-prv.h`), `imx-ipu-v3.h`, `arch/arm/mach-imx/src.c` and the i.MX6 device tree (`imx6q.dtsi`, `imx6qdl.dtsi`) | GPL-2.0 (or later, as each file says) | hwvideo's IPU2 path, IPUProbe and HWVideoIPU: the IPU's registers, the tiling, the colour conversion tables, IPU2's reset and interrupt: no code copied |
+| Linux's V4L2 stateful decoder interface (`dev-decoder.rst`) and uAPI headers | GPL-2.0 (uAPI with the syscall note) | hwvideo's v4l2 backend: the structures as a 32-bit program passes them |
+| NXP's `vpu_fw_imx6q` (firmware-imx) | NXP's licence | not included: fetched by the user (Reel's !VPUFirmware) |
 
 Code from `mmal-vchiq.c` or rpivid's other files (GPL-2.0 only) is not
 to be copied.

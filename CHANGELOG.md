@@ -1,5 +1,17 @@
 # Changes
 
+## Release 0.2.47 (2026-12-20)
+
+The first GitHub release since v0.2.21. It covers everything above, from hevcdec 0.1.15 (18 Nov) to hwvideo 0.9: hwvideo and `h264_reelhw`; the ARMX6's VPU (coda) and IPU2 with the HWVideoIPU module; Linux's decoders under ROL (v4l2, and hevcdec on rpivid); and the Pi fixes in between. Release notes: `release-notes/v0.2.47.md`. The README now covers the ARMX6 (including the VPU's firmware and the Reel package's `!VPUFirmware`) and ROL.
+
+- **Assets, as delivered and tested:**
+  - devkit 0.2.47 (5a8f1196…);
+  - HWVTest 0.1.19 (48e37580…);
+  - VCDecTest 0.3.13;
+  - VCEncTest 0.1.8;
+  - HEVCTest 0.1.20.
+- **Asked for by riscos-ffmpeg:** FFmpeg 5.1.10-riscos26 and Reel 0.1.33 are built on devkit 0.2.47, and their `.riscos-deps` names v0.2.47.
+
 ## devkit 0.2.47 (r93): hwvideo 0.9, a frame's whole picture buffer (for EGLImages over the decoder's pictures)
 
 - **Asked by riscos-ffmpeg** (`FFmpeg/handoffs/2026-12-18-ffmpeg-mesa-reelhwaccel-egl-yuv-image-import.md`): ReelEGL would like the GPU to sample the decoder's pictures in place, through a YUV form of riscos-mesa's `EGL_RISCOS_image_memory`, with one EGLImage per picture buffer.
