@@ -1,5 +1,18 @@
 # Changes
 
+## devkit 0.2.52: `hwvideo_frame_show`, the best way onto the screen; hwvideo 0.13, HWVTest 0.1.22
+
+The owner asked (through EtnaRender's handoff of 21 Dec) for Reel's faster path: one call, and whichever way is best and available is used.
+
+- **`hwvideo_frame_show(f, rects, n, scaled_w, scaled_h, flags)`** (`hwvideo/show.c`): the screen rectangles (a Wimp redraw's, in screen pixels) and the picture's scaled size; hwvideo picks the way and `hwvideo_show_way()` says which, `hwvideo_show_why()` why a better one wasn't used:
+  1. **the GPU** through RISC3D's YUV present (RISC3D_Open once; each picture buffer imported once with flags 7, keyed by `hwvideo_buffer`'s base and id, let go before coda frees its memory; present with SCALE, BILINEAR, FENCE, BT709). Refusals (ENODEV: the 2D core off or taken) fall through and the GPU is asked again every 2 s. The ARMX6's frames for now.
+  2. **IPU2** on a 32bpp TBGR screen: one whole rectangle straight onto the screen (not waited for); otherwise into hwvideo's own memory (waited for, once a picture) and the rectangles copied.
+  3. **the ARM**, nearest pixel, BT.601/709, video or full range, either 32bpp order.
+- `hwvideo_show_done(f)` never waits; a frame given back before it says 1 waits up to 0.2 s first. `ReelHWAccel$Show` `ipu`/`cpu` leaves ways out. `hwvideo_close_all` (and exit) let the imports go and close RISC3D. Core 0 only.
+- No structure changed shape: programs built against 0.2.51 link unchanged.
+- **HWVTest 0.1.22:** `-P WxH` shows every picture at (64, 64) as a player would, timed to on the screen, ways counted, the first compared with the ARM's conversion; `-U` two rectangles; Show Obey file → ResultShow.
+- **Tests:** a fake RISC3D (caps, import, release, a present that paints the screen from the imported memory as the block says, fences after polls) and a fake screen in coda_test: the GPU way (two rectangles scaled, one import, done after its fence, a frame given back mid-present waited for, imports kept per buffer), the 2D core taken (IPU2, asked again after 2 s), full range not taken, IPU2 copied and onto the screen, a redraw not converted again, the ARM (BT.709, full range, RGB order, by the variable), clipping, 16bpp, bad calls, a worker core, imports released before the memory goes and RISC3D closed; HWVTest -P -U on the fake by the GPU and by the ARM.
+
 ## Release 0.2.51 (2026-12-21)
 
 Covers devkits 0.2.49–0.2.51: the decoders' pictures for the GPU, NV12 from the VideoCore, h264_reelhw's `nv12`, and vcdec 0.4.18's fix for decoders opened bigger than the stream. Release notes: `release-notes/v0.2.51.md`.

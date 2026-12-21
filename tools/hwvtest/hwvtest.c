@@ -8,7 +8,7 @@
  * Choices:ReelHWAccel.vpu_fw_imx6q, where !VPUFirmware puts it), or
  * (0.1.7) under RISC OS on Linux, Linux's own decoder (V4L2).
  *
- *   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-B file] [-N] clip.h264 [expected.crc]
+ *   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-P WxH [-U]] [-B file] [-N] clip.h264 [expected.crc]
  *      -o file   also add the report to file
  *      -m n      stop after n pictures
  *      -b name   that backend only (else this machine's)
@@ -37,6 +37,13 @@
  *                VideoCore's frames (with -N, NV12: u_ is the UV plane, v_ 0)
  *      -N        (0.1.21) NV12 frames asked for (hwvideo_config.layout: the VideoCore gives them; the
  *                checks and -w still see I420, converted)
+ *      -P WxH    (0.1.22) every picture shown on the screen by hwvideo_frame_show (the best way there is:
+ *                the GPU, IPU2 or the ARM), scaled to WxH (0x0: its own size), its top left at screen
+ *                pixel (64, 64); held as a player does (frame N given back once N+1 is on the screen);
+ *                each show timed from the call to hwvideo_show_done, the ways counted, and the first
+ *                picture on the screen compared with the ARM's nearest-pixel conversion. The screen is
+ *                redrawn at the end (Wimp_ForceRedraw)
+ *      -U        (0.1.22) with -P: two rectangles (the top and bottom halves), as a window partly covered
  *      -F n      (0.1.6) fed as a player: n receives for each access unit
  *                sent (else one), so little is queued
  *      (0.1.6) with -S or -T, a first decode with nothing skipped learns
@@ -54,7 +61,7 @@
 #include "../../hwvideo/hwvideo.h"
 #include "../../hwvideo/ipu.h"
 
-#define HWVTEST_VERSION "0.1.21"
+#define HWVTEST_VERSION "0.1.22"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -197,6 +204,89 @@ static int close_to(const uint8_t *p, int w, int h, int j)
     grid(p + (size_t)w * (size_t)h + cw * ch, cw, ch, 4, g + 80);
     for (int k = 0; k < SIGN; k++) { float d = g[k] > sig[j][k] ? g[k] - sig[j][k] : sig[j][k] - g[k]; if (d > m) m = d; }
     return m <= 1.0f;
+}
+
+
+/* (0.1.22) -P: shown by hwvideo_frame_show, as a player: the frame before given back once this one is on the screen */
+static int show_w = -1, show_h, show_split, show_n, show_ways[4], show_refused, show_checked;
+static hwvideo_frame *show_prev;
+static uint32_t show_cs, show_polls;
+static double show_mean;
+static int show_worst;
+static char show_why[300];
+static int show_check(hwvideo_frame *fr, const uint8_t *i420, int iw, int ih, int sw, int sh)
+{
+    int in[] = { 0, 6, 9, 148, -1 }, out[4], cw = (iw + 1) / 2, ch = (ih + 1) / 2, worst = 0;
+    double sum = 0, n = 0;
+    _kernel_swi_regs r;
+    (void)fr;
+    memset(&r, 0, sizeof r);
+    r.r[0] = (long)(uintptr_t)in; r.r[1] = (long)(uintptr_t)out;
+    if (probe_swi(0x31, &r) || out[2] != 5) return -1;
+    for (int y = 0; y < sh; y += 3)
+        for (int x = 0; x < sw; x += 3) {
+            const uint8_t *o = (const uint8_t *)(uintptr_t)(uint32_t)out[3] + (size_t)(64 + y) * (size_t)out[1] + (size_t)(64 + x) * 4;
+            int sx = (int)(((2LL * x + 1) * iw) / (2LL * sw)), sy = (int)(((2LL * y + 1) * ih) / (2LL * sh));
+            double Y = (i420[sy * iw + sx] - 16) * 255.0 / 219, U = (i420[(size_t)iw * ih + (sy / 2) * cw + sx / 2] - 128) * 255.0 / 224,
+                   V = (i420[(size_t)iw * ih + (size_t)cw * ch + (sy / 2) * cw + sx / 2] - 128) * 255.0 / 224, rgb[3];
+            rgb[0] = Y + 1.402 * V; rgb[1] = Y - 0.344136 * U - 0.714136 * V; rgb[2] = Y + 1.772 * U;
+            for (int c = 0; c < 3; c++) {
+                double e = rgb[c] < 0 ? 0 : rgb[c] > 255 ? 255 : rgb[c];
+                int d = (int)o[(out[0] >> 14 & 1) ? 2 - c : c] - (int)(e + 0.5);
+                if (d < 0) d = -d;
+                sum += d; n++;
+                if (d > worst) worst = d;
+            }
+        }
+    show_mean = n ? sum / n : 0;
+    return worst;
+}
+
+/* 1 if the frame is kept (given back at the next show, or at the end) */
+static int show_one(hwvideo_frame *fr, const uint8_t *i420)
+{
+    hwvideo_frame_info in;
+    hwvideo_rect rc[2];
+    uint32_t t0;
+    int sw, sh, n = 1, r;
+    if (show_w < 0 || show_refused) return 0;
+    hwvideo_frame_info_get(fr, &in);
+    sw = show_w ? show_w : in.width; sh = show_h ? show_h : in.height;
+    rc[0].x = 64; rc[0].y = 64; rc[0].w = sw; rc[0].h = sh; rc[0].sx = rc[0].sy = 0;
+    if (show_split) {
+        rc[0].h = sh / 2;
+        rc[1] = rc[0]; rc[1].y = 64 + sh / 2; rc[1].sy = sh / 2; rc[1].h = sh - sh / 2;
+        n = 2;
+    }
+    t0 = now_cs();
+    r = hwvideo_frame_show(fr, rc, n, sw, sh, 0);
+    if (r != HWVIDEO_OK) { say("Show: picture %d not shown: %s\n", show_n, hwvideo_show_why()); show_refused = 1; return 0; }
+    if (!show_why[0] && hwvideo_show_why()[0]) snprintf(show_why, sizeof show_why, "%s", hwvideo_show_why());
+    show_ways[hwvideo_show_way()]++;
+    while (!hwvideo_show_done(fr)) show_polls++;
+    show_cs += now_cs() - t0;
+    if (show_n++ == 0 && i420) { show_worst = show_check(fr, i420, in.width, in.height, sw, sh); show_checked = 1; }
+    if (show_prev) hwvideo_frame_release(show_prev);
+    show_prev = fr;
+    return 1;
+}
+
+static void show_end(void)
+{
+    _kernel_swi_regs r;
+    if (show_prev) { hwvideo_frame_release(show_prev); show_prev = NULL; }
+    if (show_w < 0 || !show_n) return;
+    say("Shown (hwvideo_frame_show at (64, 64)%s): %d pictures, %d by the GPU, %d by IPU2, %d by the ARM; %u.%u ms each from the call to on the screen (%u polls)\n",
+        show_split ? ", two rectangles" : "", show_n, show_ways[1], show_ways[2], show_ways[3], (unsigned)(show_cs * 10 / (uint32_t)show_n),
+        (unsigned)(show_cs * 100 / (uint32_t)show_n % 10), (unsigned)show_polls);
+    if (show_why[0]) say("Shown: not the GPU or not IPU2 because %s\n", show_why);
+    if (show_checked && show_worst >= 0)
+        say("Shown: the first picture on the screen against the ARM's nearest-pixel conversion: mean %.2f out, worst %d (the GPU and IPU2 filter: a guide)\n",
+            show_mean, show_worst);
+    memset(&r, 0, sizeof r);
+    r.r[0] = -1; r.r[1] = 0; r.r[2] = 0; r.r[3] = 0x10000; r.r[4] = 0x10000;
+    probe_swi(0x400D1, &r);                       /* (Wimp_ForceRedraw: the desktop drawn again over what was shown) */
+    memset(show_ways, 0, sizeof show_ways); show_n = 0; show_cs = show_polls = 0; show_why[0] = 0; show_checked = 0;
 }
 
 /* (0.1.9) -g: every picture also converted to RGB by hwvideo_frame_to_rgb_start (the ARMX6's IPU2), timed,
@@ -402,6 +492,8 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-w") && n) { dump = n; i++; }
         else if (!strcmp(a, "-W") && n) { rgb_dump = n; i++; }
         else if (!strcmp(a, "-A")) rgb_along = 1;
+        else if (!strcmp(a, "-P") && n) { if (sscanf(n, "%dx%d", &show_w, &show_h) != 2) show_w = show_h = 0; i++; }
+        else if (!strcmp(a, "-U")) show_split = 1;
         else if (!strcmp(a, "-g") && n) { if (sscanf(n, "%dx%d", &rgb_w, &rgb_h) != 2) rgb_w = rgb_h = 0; i++; }
         else if (!strcmp(a, "-H")) hold = 1;
         else if (!strcmp(a, "-B") && n) { kit = n; i++; }
@@ -414,11 +506,11 @@ int probe_main(int argc, char **argv)
         else if (!clip) clip = a;
         else if (!crc) crc = a;
         else if (!sigs) sigs = a;
-        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-B file] [-N] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
+        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-P WxH [-U]] [-B file] [-N] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
     }
     if (kit) maxpics = 1;
     if (noread) crc = NULL;
-    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-B file] [-N] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
+    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-P WxH [-U]] [-B file] [-N] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
     if (report) out2 = fopen(report, "a");
     say("\n==== HWVTest %s (hwvideo %s): %s%s%s%s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "", noread ? ", -n" : "",
         nv12 ? ", -N (NV12 frames asked for)" : "",
@@ -502,7 +594,7 @@ int probe_main(int argc, char **argv)
                 last_progress = now_cs();
                 if (shown == 0) { hwvideo_frame_info in; hwvideo_frame_info_get(fr, &in); say("First picture: %dx%d, %u cs after the open began\n", in.width, in.height, (unsigned)(now_cs() - t_open)); }
                 shown++;
-                if (!rgb_one(fr, NULL, 0, 0)) hwvideo_frame_release(fr);   /* (0.1.16: -g with -n too, unchecked) */
+                if (!rgb_one(fr, NULL, 0, 0) && !show_one(fr, NULL)) hwvideo_frame_release(fr);   /* (0.1.16: -g with -n too, unchecked) */
                 if (maxpics && shown >= maxpics) { r = HWVIDEO_EOF; break; }
             } else if (r == HWVIDEO_OK) {
                 hwvideo_frame_info in;
@@ -551,7 +643,7 @@ int probe_main(int argc, char **argv)
                 }
                 if (shown == 0) say("First picture: %dx%d, %u cs after the open began\n", in.width, in.height, (unsigned)(now_cs() - t_open));
                 if (kit && shown == 0 && round > 0 && hold_for_kit(fr, kit, pic, in.width, in.height)) bad = 1;
-                if (rgb_one(fr, pic, in.width, in.height)) { shown++; if (maxpics && shown >= maxpics) { r = HWVIDEO_EOF; break; } continue; }
+                if (rgb_one(fr, pic, in.width, in.height) || show_one(fr, pic)) { shown++; if (maxpics && shown >= maxpics) { r = HWVIDEO_EOF; break; } continue; }
                 shown++;
                 if (hold) {                       /* (up to three held, the oldest released) */
                     if (nheld == 3) { hwvideo_frame_release(held[0]); memmove(held, held + 1, 2 * sizeof held[0]); nheld--; }
@@ -562,6 +654,7 @@ int probe_main(int argc, char **argv)
             else if (r != HWVIDEO_AGAIN) { say("Receive: %d, %s\n", r, hwvideo_error(d)); break; }
         }
         rgb_finish();                             /* (-A: the last one) */
+        show_end();                               /* (0.1.22 -P) */
         cs_all = now_cs() - t_all;
         while (nheld) hwvideo_frame_release(held[--nheld]);
         if (skipping) {
@@ -605,6 +698,7 @@ out:
     free(pic); free(s); free(want); free(au_off); free(ref_pts); free(sig); sig = NULL; nsig = 0;
     hwvideo_rgb_free(rgb_mem); rgb_mem = NULL; rgb_w = rgb_h = rgb_n = rgb_checked = rgb_worst = rgb_refused = 0; rgb_cs = rgb_polls = 0;
     rgb_wait_cs = 0; rgb_along = 0;
+    show_w = -1; show_split = 0; show_refused = 0;
     rgb_sum = rgb_cnt = rgb_far = 0;
     free(rgb_px); free(rgb_py); rgb_px = rgb_py = NULL;
     want = NULL; au_off = NULL;

@@ -49,7 +49,7 @@ it's done; without it hwvideo starts them when polled. *HWVideoIPU says
 whether it found IPU2's interrupt. The report says which was used.
 
 Options (hwvtest at the command line):
-  hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] clip.h264 [expected.crc]
+  hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-P WxH [-U]] clip.h264 [expected.crc]
   -o file   also add the report to file
   -m n      stop after n pictures
   -b name   that decoder only
@@ -86,5 +86,20 @@ u_offset and u_stride are then the interleaved UV plane, v_ 0.
 
   -N  (0.1.21) NV12 frames asked for (the Pi 4's GPU reads NV12, not
       I420); the checks still compare I420, converted.
+
+Showing pictures on the screen (0.1.22)
+---------------------------------------
+  hwvtest -P WxH [-U] clip.h264 [expected.crc]
+shows every picture with hwvideo_frame_show, scaled to WxH (0x0: its own
+size), its top left at screen pixel (64, 64), over the desktop, which is
+redrawn at the end. hwvideo picks the way: the GPU (RISC3D's YUV
+present: on the ARMX6, EtnaRender's GC320, with "Use the 2D core for
+video" ticked in Configure's RISC3D page), else IPU2 (the ARMX6), else
+the ARM. Each picture is timed from the call until it's on the screen,
+the ways are counted, and the report says why a better way wasn't used.
+-U shows it in two rectangles (top and bottom halves), as a window
+partly covered. ReelHWAccel$Show set to ipu leaves the GPU out; cpu
+leaves the GPU and IPU2 out. The Show Obey file runs these and reports
+to ResultShow.
 
 Part of riscos-reelhwaccel. GPL version 2.

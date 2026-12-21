@@ -1,0 +1,28 @@
+| Show: (HWVTest 0.1.22) every picture shown on the screen by hwvideo_frame_show,
+| the best way this machine has: the GPU (RISC3D's YUV present; on the ARMX6
+| EtnaRender's GC320 with "Use the 2D core for video" ticked in Configure's
+| RISC3D page), else IPU2 (the ARMX6), else the ARM. Each picture is timed from
+| the call to on the screen; the ways are counted and why a better one wasn't
+| used is said. Then IPU2 alone, then the ARM alone (ReelHWAccel$Show).
+| The pictures are drawn at the screen's top left, over the desktop, which is
+| redrawn after each run. Reports to ResultShow.
+| (a GCCSDK program: needs SharedUnixLibrary and ARMEABISupport loaded)
+RMEnsure SharedUnixLibrary 1.16 IfThere System:Modules.SharedULib Then RMLoad System:Modules.SharedULib
+RMEnsure SharedUnixLibrary 1.16 Error This needs SharedUnixLibrary 1.16 or later. Install it with PackMan.
+RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad System:Modules.ARMEABISupport
+RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it with PackMan.
+Set HWVTest$Dir <Obey$Dir>
+IfThere <HWVTest$Dir>.vpu_fw_imx6q Then Set ReelHWAccel$CODAFirmware <HWVTest$Dir>.vpu_fw_imx6q
+RMEnsure HWVideoIPU 0.02 IfThere <HWVTest$Dir>.HWVideoIPU Then RMLoad <HWVTest$Dir>.HWVideoIPU
+WimpSlot -min 32768K -max 32768K
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.ResultShow -P 1440x810 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.ResultShow -P 1440x810 -U <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.ResultShow -P 1280x720 -n <HWVTest$Dir>.clips.hd.h264
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.ResultShow -P 0x0 <HWVTest$Dir>.clips.odd.h264 <HWVTest$Dir>.clips.odd.crc <HWVTest$Dir>.clips.odd.sig
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.ResultShow -P 1280x720 <HWVTest$Dir>.clips.small.h264 <HWVTest$Dir>.clips.small.crc <HWVTest$Dir>.clips.small.sig
+Set ReelHWAccel$Show ipu
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.ResultShow -P 1440x810 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.ResultShow -P 1440x810 -U <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
+Set ReelHWAccel$Show cpu
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.ResultShow -P 1440x810 -m 30 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
+Unset ReelHWAccel$Show

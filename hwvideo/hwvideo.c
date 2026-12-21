@@ -18,6 +18,7 @@
 #include "coda.h"
 #include "v4l2dec.h"
 #include "ipu.h"
+#include "show.h"
 #ifndef HWVIDEO_NO_HEVC
 #include "../hevcdec/hwhevcdec.h"
 #include "../hevcdec/hevcdec_lsys.h"
@@ -93,6 +94,7 @@ struct hwvideo_frame {
     /* hevcdec: the frame (its owner's) and window */
     hevcdec_frame *hf;
     int x, y, prepared;
+    hwv_show_state show;                /* (0.13) hwvideo_frame_show's */
 };
 
 static hwvideo *open_list;
@@ -102,6 +104,7 @@ static char open_err[512];
    (frames released, decoders closed) is done first */
 static core0_job *deferred;
 static int not_core0(char *err, size_t n) { return core0_refuse(hv_swi, &deferred, err, n); }
+int hwv_not_core0(char *err, size_t n) { return not_core0(err, n); }
 static hwvideo_frame *live_coda;                /* (0.7) frames given out and not released (hwvideo_frame_find): coda's,
                                                    and (0.11) vcdec's */
 static void rgb_tick(void);                     /* (0.7.1) */
@@ -349,6 +352,7 @@ void hwvideo_close_all(void)
 {
     if (not_core0(NULL, 0)) { core0_defer(&deferred, close_all_deferred, NULL); return; }
     ipu_stop();                         /* (0.7) a conversion under way abandoned, IPU2 given up */
+    hwv_show_shutdown();                /* (0.13) the GPU's imports let go, RISC3D closed */
     while (open_list) hwvideo_close(open_list);
     coda_release_kept();                /* (hwvideo 0.4) the VPU's firmware left running, and memory kept */
 }
@@ -656,6 +660,7 @@ void hwvideo_frame_release(hwvideo_frame *f)
 
 static void frame_release_(hwvideo_frame *f)
 {
+    hwv_show_frame_gone(f);             /* (0.13) the GPU or IPU2 still showing it: finished first */
     if (f->backend == HWVIDEO_BACKEND_CODA || f->backend == HWVIDEO_BACKEND_VCDEC)
         for (hwvideo_frame **pp = &live_coda; *pp; pp = &(*pp)->live_next) if (*pp == f) { *pp = f->live_next; break; }
     if (f->hold) vcdec_release(f->hold);
@@ -697,6 +702,17 @@ int hwvideo_frame_buffer(const hwvideo_frame *f, hwvideo_buffer *b)
         return HWVIDEO_OK;
     }
     return HWVIDEO_UNSUPPORTED;
+}
+
+/* (0.13) for show.c */
+hwv_show_state *hwv_frame_show_state(hwvideo_frame *f) { return &f->show; }
+int hwv_frame_ipu_src(const hwvideo_frame *f, ipu_src *s)
+{
+    if (!f->cd || f->info.layout != HWVIDEO_LAYOUT_I420) return 0;
+    s->y = f->phys[0]; s->u = f->phys[1]; s->v = f->phys[2];
+    s->ystride = (uint32_t)f->s[0]; s->uvstride = (uint32_t)f->s[1];
+    s->w = (uint32_t)f->info.width; s->h = (uint32_t)f->info.height;
+    return 1;
 }
 
 hwvideo_frame *hwvideo_frame_find(const void *plane0)

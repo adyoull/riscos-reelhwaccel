@@ -44,6 +44,8 @@ int coda_receive(coda *c, coda_picture *p);
 void coda_skip(coda *c, int mode);
 uint32_t coda_skipped(const coda *c);
 int coda_wait(coda *c, uint32_t cs);       /* (0.4.2) the run under way waited for: 1 if there was one */
+/* (hwvideo 0.13) called with a pool's address just before it is freed */
+extern void (*coda_pool_freeing)(void *p);
 void coda_set_idle(void (*fn)(void));     /* (0.7.1) called while coda_wait waits (hwvideo: IPU2's next tile) */
 void coda_release(coda *c, int buf);    /* (after coda_close too: the last release frees it) */
 int coda_flush(coda *c);

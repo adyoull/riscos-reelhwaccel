@@ -31,10 +31,10 @@ rm -f "$O/lib/libvcdec.a"
 arm-linux-gnueabihf-ar rcs "$O/lib/libvcdec.a" "$O/lib/"*.o
 cp "$TOP/vcdec/vcdec.h" "$TOP/tests/host/fake_vc.h" "$O/lib/"
 # the host libhwvideo, H.264 only (HWVIDEO_NO_HEVC: an empty libhevcdec is enough to link)
-$CC -DHWVIDEO_HOST -DHWVIDEO_NO_HEVC -c "$TOP/hwvideo/hwvideo.c" -o "$O/hwvideo.o" && $CC -DHWVIDEO_HOST -c "$TOP/hwvideo/coda.c" -o "$O/coda.o" && $CC -DHWVIDEO_HOST -c "$TOP/hwvideo/v4l2dec.c" -o "$O/v4l2dec.o" && $CC -DHWVIDEO_HOST -c "$TOP/hwvideo/ipu.c" -o "$O/ipu.o" &&
+$CC -DHWVIDEO_HOST -DHWVIDEO_NO_HEVC -c "$TOP/hwvideo/hwvideo.c" -o "$O/hwvideo.o" && $CC -DHWVIDEO_HOST -c "$TOP/hwvideo/coda.c" -o "$O/coda.o" && $CC -DHWVIDEO_HOST -c "$TOP/hwvideo/v4l2dec.c" -o "$O/v4l2dec.o" && $CC -DHWVIDEO_HOST -c "$TOP/hwvideo/ipu.c" -o "$O/ipu.o" && $CC -DHWVIDEO_HOST -c "$TOP/hwvideo/show.c" -o "$O/show.o" &&
   $CC -c "$TOP/tests/host/coda_none.c" -o "$O/coda_none.o" || exit 1
 rm -f "$O/lib/libhwvideo.a" "$O/lib/libhevcdec.a"
-arm-linux-gnueabihf-ar rcs "$O/lib/libhwvideo.a" "$O/hwvideo.o" "$O/coda.o" "$O/v4l2dec.o" "$O/ipu.o" "$O/coda_none.o"
+arm-linux-gnueabihf-ar rcs "$O/lib/libhwvideo.a" "$O/hwvideo.o" "$O/coda.o" "$O/v4l2dec.o" "$O/ipu.o" "$O/show.o" "$O/coda_none.o"
 arm-linux-gnueabihf-ar rcs "$O/lib/libhevcdec.a"
 cp "$TOP/hwvideo/hwvideo.h" "$O/lib/"
 # FFmpeg, patched (again only if the patch has changed)
@@ -95,7 +95,7 @@ for way in "" "-ss 0.24" "-zero_copy 0"; do
   exp=$want
   [ "$way" = "-ss 0.24" ] && exp=$(echo "$want" | cut -d' ' -f7-)
   [ "$got" = "$exp" ] || { echo "FAIL: ffmpeg -c:v h264_reelhw $way: $got"; bad=1; }
-  grep -q "H.264 on vcdec (hwvideo 0.12)" "$O/reelhw.err" || { echo "FAIL: h264_reelhw $way didn't say vcdec"; bad=1; }
+  grep -q "H.264 on vcdec (hwvideo 0.13)" "$O/reelhw.err" || { echo "FAIL: h264_reelhw $way didn't say vcdec"; bad=1; }
   grep -q "fake_vc: 0 failures" "$O/reelhw.err" && ! grep -q FAIL "$O/reelhw.err" ||
     { echo "FAIL: the fake after h264_reelhw $way:"; cat "$O/reelhw.err"; bad=1; }
 done

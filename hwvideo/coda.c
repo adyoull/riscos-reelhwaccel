@@ -263,11 +263,14 @@ static void stub_check(void)
     pool_stub = 0;
 }
 
+void (*coda_pool_freeing)(void *p);       /* (hwvideo 0.13) told before a pool goes: the GPU's import of it let go first */
+
 static void pool_free(buf_t *b)
 {
     _kernel_swi_regs r;
     uint32_t *l;
     if (!b->p) return;
+    if (coda_pool_freeing) coda_pool_freeing(b->p);
     if ((l = b->pages ? malloc(b->pages * 12) : NULL) != NULL) {
         for (uint32_t j = 0; j < b->pages; j++) { l[3 * j] = j; l[3 * j + 1] = 0xFFFFFFFFu; l[3 * j + 2] = 0; }
         memset(&r, 0, sizeof r);

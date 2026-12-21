@@ -518,11 +518,107 @@ void hwv_coda_write(uint32_t a, uint32_t v)
     CHECK(0, "a write of &%X to &%08X", (unsigned)v, (unsigned)a);
 }
 
+
+/* ---- (hwvideo 0.13) a fake RISC3D (a GPU with the YUV present, as EtnaRender's GC320) and the screen ---- */
+static struct {
+    int absent, nodev, no_full, no_scale, opened, closes, presents, imports_made, releases, wait_blocking, lag, gone2d;
+    uint32_t fence_next, fence_done, ctx;
+    struct { uint32_t addr, size, handle; int live; } imp[64];
+    uint32_t last_flags, last_pitch, last_pitch2, last_p1, last_p2, last_fmt, last_sw, last_sh, last_n;
+} g3;
+static struct { uint8_t *base; int stride, w, h, log2bpp, modeflags; } vdu;
+static double nref(const uint8_t *Y, const uint8_t *U, const uint8_t *V, int ys, int cs, int W, int H, int sw, int sh, int X, int Yp,
+                   int bt709, int full, int c);
+static void g3_paint(const uint32_t *b);
+static _kernel_oserror *fake_r3d(int n, _kernel_swi_regs *r)
+{
+    static _kernel_oserror err = { 1, "SWI not known" };
+    uint32_t *b = (uint32_t *)(uintptr_t)r->r[1];
+    if (g3.absent) return &err;
+    switch (n) {
+    case 0x5AF82: CHECK(!g3.opened, "RISC3D opened twice"); g3.opened = 1; g3.ctx = 7; r->r[0] = 7; return NULL;
+    case 0x5AF83: CHECK(g3.opened && r->r[0] == 7, "RISC3D closed: not open"); g3.opened = 0; g3.closes++;
+        for (int i = 0; i < 64; i++) g3.imp[i].live = 0;
+        return NULL;
+    }
+    CHECK(g3.opened && r->r[0] == 7, "RISC3D call &%X without the context", n);
+    switch (n) {
+    case 0x5AF8E: {                         /* caps: I420 (and NV12), scale, bilinear, full range unless no_full */
+        CHECK(r->r[2] >= 44, "caps buffer %ld", r->r[2]);
+        memset(b, 0, (size_t)r->r[2]);
+        b[0] = 44; b[2] = 32 | 64; b[3] = (g3.no_scale ? 0 : 2 | 4) | 16 | 64 | (g3.no_full ? 0 : 128);
+        b[8] = 4 | 8 | 64 | (g3.gone2d ? 1024u : 0); b[9] = 256;
+        r->r[0] = 0; r->r[2] = 44; return NULL;
+    }
+    case 0x5AF8C: {
+        int i;
+        for (i = 0; i < 64 && g3.imp[i].live; i++) ;
+        CHECK(!(r->r[1] & 4095) && !(r->r[2] & 4095) && r->r[3] == 7, "import &%lX %ld flags %ld", r->r[1], r->r[2], r->r[3]);
+        g3.imp[i].addr = (uint32_t)r->r[1]; g3.imp[i].size = (uint32_t)r->r[2]; g3.imp[i].handle = (uint32_t)(i + 1); g3.imp[i].live = 1;
+        g3.imports_made++;
+        r->r[0] = 0; r->r[1] = i + 1; r->r[2] = 0x10000000; return NULL;
+    }
+    case 0x5AF8F: {
+        int h = (int)r->r[1] - 1;
+        CHECK(h >= 0 && h < 64 && g3.imp[h].live, "release of %ld", r->r[1]);
+        if (h >= 0 && h < 64) g3.imp[h].live = 0;
+        g3.releases++; r->r[0] = 0; return NULL;
+    }
+    case 0x5AF8D:                           /* wait: a fence passes after lag polls, or at once when waited for */
+        if (r->r[2] != 0) { g3.wait_blocking++; if (g3.fence_done < (uint32_t)r->r[1]) g3.fence_done = (uint32_t)r->r[1]; }
+        else if (g3.fence_done < (uint32_t)r->r[1] && g3.lag-- <= 0) g3.fence_done = (uint32_t)r->r[1];
+        r->r[0] = g3.fence_done >= (uint32_t)r->r[1] ? 0 : -110; return NULL;
+    case 0x5AF8A:
+        if (g3.nodev) { r->r[0] = -19; return NULL; }
+        CHECK(b[0] == 72 && (b[7] & 16), "present: size %u flags &%X", b[0], b[7]);
+        g3.presents++;
+        g3_paint(b);
+        b[15] = ++g3.fence_next; g3.lag = 2;
+        r->r[0] = 0; return NULL;
+    case 0x31: break;
+    }
+    CHECK(0, "RISC3D &%X", n);
+    return &err;
+}
+/* the present as the GC320 does it, nearest pixel (the test's own reference): the import read as the block says */
+static void g3_paint(const uint32_t *b)
+{
+    int h = (int)b[1] - 1, W = (int)b[5], H = (int)b[6], sw = b[7] & 2 ? (int)b[8] : W, sh = b[7] & 2 ? (int)b[9] : H;
+    const uint32_t *rr = (const uint32_t *)(uintptr_t)b[11];
+    const uint8_t *base;
+    CHECK(h >= 0 && h < 64 && g3.imp[h].live, "present of handle %u", b[1]);
+    if (h < 0 || h >= 64 || !g3.imp[h].live) return;
+    base = (const uint8_t *)(uintptr_t)g3.imp[h].addr;
+    g3.last_flags = b[7]; g3.last_pitch = b[4]; g3.last_pitch2 = b[14]; g3.last_p1 = b[16]; g3.last_p2 = b[17]; g3.last_fmt = b[2];
+    g3.last_sw = (uint32_t)sw; g3.last_sh = (uint32_t)sh; g3.last_n = b[10];
+    CHECK(b[2] == 0x32315559u && b[16] + b[14] * (uint32_t)((H + 1) / 2) <= g3.imp[h].size && b[17] + b[14] * (uint32_t)((H + 1) / 2) <= g3.imp[h].size,
+          "present: format &%X, planes beyond the import", b[2]);
+    for (uint32_t k = 0; k < b[10]; k++, rr += 6)
+        for (int y = 0; y < (int)rr[3]; y++)
+            for (int x = 0; x < (int)rr[2]; x++) {
+                uint8_t *o = vdu.base + (size_t)(rr[1] + (uint32_t)y) * (size_t)vdu.stride + (size_t)(rr[0] + (uint32_t)x) * 4;
+                for (int c = 0; c < 3; c++)
+                    o[c] = (uint8_t)(nref(base, base + b[16], base + b[17], (int)b[4], (int)b[14], W, H, sw, sh, (int)rr[4] + x, (int)rr[5] + y,
+                                         (b[7] & 64) != 0, (b[7] & 128) != 0, c) + 0.5);
+                o[3] = 0;
+            }
+}
+
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
 {
     static _kernel_oserror err = { 1, "fake error" };
     uint32_t *b = (uint32_t *)(uintptr_t)r->r[1];
+    if (n >= 0x5AF80 && n <= 0x5AF9F) return fake_r3d(n, r);
     switch (n) {
+    case 0x400D1: return NULL;                /* (Wimp_ForceRedraw: HWVTest -P at its end) */
+    case 0x31: {                              /* OS_ReadVduVariables: the fake screen */
+        const int *in = (const int *)(uintptr_t)r->r[0];
+        int *out = (int *)(uintptr_t)r->r[1];
+        for (; *in != -1; in++, out++)
+            *out = *in == 0 ? vdu.modeflags : *in == 6 ? vdu.stride : *in == 9 ? vdu.log2bpp : *in == 11 ? vdu.w - 1 : *in == 12 ? vdu.h - 1
+                 : *in == 148 ? (int)(uint32_t)(uintptr_t)vdu.base : -1;
+        return NULL;
+    }
     case 0x39:                                /* OS_SWINumberFromString: MWC (level 9) is loaded here */
         if (!strcmp((const char *)(uintptr_t)r->r[1], "MWC_CurrentCore")) { r->r[0] = MWC_CURRENTCORE; return NULL; }
         return &err;
@@ -1060,6 +1156,253 @@ static void mwc_tests(void)
     }
 }
 
+
+/* ---- (hwvideo 0.13) hwvideo_frame_show ---- */
+
+/* the frame's pixel nearest screen pixel (X, Y) of it scaled to sw x sh (centres), floating point: channel c (R G B) */
+static double nref(const uint8_t *Y, const uint8_t *U, const uint8_t *V, int ys, int cs, int W, int H, int sw, int sh, int X, int Yp,
+                   int bt709, int full, int c)
+{
+    int sx = (int)(((2LL * X + 1) * W) / (2LL * sw)), sy = (int)(((2LL * Yp + 1) * H) / (2LL * sh));
+    double y = Y[sy * ys + sx], u = U[(sy / 2) * cs + sx / 2], v = V[(sy / 2) * cs + sx / 2], k = full ? 1.0 : 255.0 / 224, out;
+    double kr = bt709 ? 1.5748 : 1.402, kgu = bt709 ? 0.187324 : 0.344136, kgv = bt709 ? 0.468124 : 0.714136, kb = bt709 ? 1.8556 : 1.772;
+    y = full ? y : (y - 16) * 255 / 219; u = (u - 128) * k; v = (v - 128) * k;
+    out = c == 0 ? y + kr * v : c == 1 ? y - kgu * u - kgv * v : y + kb * u;
+    return out < 0 ? 0 : out > 255 ? 255 : out;
+}
+
+/* the screen's rectangles against the nearest-pixel reference: the worst channel difference (999: T not 0) */
+static int show_check(hwvideo_frame *f, const hwvideo_rect *rc, int n, int sw, int sh, int bt709, int full, int rgb_order)
+{
+    hwvideo_frame_info in;
+    int worst = 0;
+    hwvideo_frame_info_get(f, &in);
+    int W = in.width, H = in.height, cw = (W + 1) / 2, ch = (H + 1) / 2;
+    uint8_t *pl[3] = { malloc((size_t)W * H), malloc((size_t)cw * ch), malloc((size_t)cw * ch) };
+    int st[3] = { W, cw, cw };
+    hwvideo_frame_to_i420(f, pl, st);
+    for (int i = 0; i < n; i++)
+        for (int y = 0; y < rc[i].h; y++)
+            for (int x = 0; x < rc[i].w; x++) {
+                const uint8_t *o = vdu.base + (size_t)(rc[i].y + y) * (size_t)vdu.stride + (size_t)(rc[i].x + x) * 4;
+                for (int c = 0; c < 3; c++) {
+                    int want = (int)(nref(pl[0], pl[1], pl[2], W, cw, W, H, sw, sh, rc[i].sx + x, rc[i].sy + y, bt709, full, c) + 0.5);
+                    int d = (int)o[rgb_order ? 2 - c : c] - want;
+                    if (d < 0) d = -d;
+                    if (d > worst) worst = d;
+                }
+                if (o[3] != 0) worst = 999;
+            }
+    for (int p = 0; p < 3; p++) free(pl[p]);
+    return worst;
+}
+
+/* bytes of the screen outside the rectangles that aren't the fill (0x55) */
+static int show_outside(const hwvideo_rect *rc, int n)
+{
+    int bad = 0;
+    for (int y = 0; y < vdu.h; y++)
+        for (int x = 0; x < vdu.w; x++) {
+            int in = 0;
+            for (int i = 0; i < n && !in; i++) in = x >= rc[i].x && x < rc[i].x + rc[i].w && y >= rc[i].y && y < rc[i].y + rc[i].h;
+            if (!in) for (int c = 0; c < 4; c++) bad += vdu.base[(size_t)y * vdu.stride + (size_t)x * 4 + c] != 0x55;
+        }
+    return bad;
+}
+
+static void screen_clear(void) { memset(vdu.base, 0x55, (size_t)vdu.stride * vdu.h); }
+
+static void show_tests(void)
+{
+    hwvideo *d;
+    hwvideo_frame *f, *f2 = NULL;
+    int r, polls, worst;
+    /* a window 864x480 (the 432x240 frame doubled), its top left at (100, 60), split by a window over its middle */
+    hwvideo_rect two[2] = { { 100, 60, 864, 200, 0, 0 }, { 100, 300, 864, 240, 0, 240 } };
+    hwvideo_rect whole = { 64, 32, 432, 240, 0, 0 };
+    reset_machine(); m.w = 432; m.h = 240; m.smooth = 1;
+    memset(&g3, 0, sizeof g3);
+    memset(&vdu, 0, sizeof vdu);
+    vdu.w = 1280; vdu.h = 720; vdu.stride = 1280 * 4; vdu.log2bpp = 5;
+    vdu.base = screen_make((uint32_t)vdu.stride * 720, 0x70000000u);
+    d = open_coda();
+    f = one_frame(d);
+    CHECK(f != NULL, "show: no frame");
+    if (!f) return;
+
+    /* the GPU: one present of both rectangles, scaled, bilinear; the buffer imported once, uncached; done after its fence */
+    screen_clear();
+    r = hwvideo_frame_show(f, two, 2, 864, 480, 0);
+    CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_GPU && !hwvideo_show_why()[0], "gpu: %d way %s why '%s'", r,
+          hwvideo_show_way_name(hwvideo_show_way()), hwvideo_show_why());
+    CHECK(g3.presents == 1 && g3.imports_made == 1 && g3.last_n == 2 && (g3.last_flags & (2 | 4 | 16)) == (2 | 4 | 16) && !(g3.last_flags & 64) &&
+          g3.last_sw == 864 && g3.last_sh == 480 && g3.last_pitch == 432 && g3.last_pitch2 == 216, "gpu: %d presents, %d imports, %u rects, flags &%X, %ux%u, pitch %u/%u",
+          g3.presents, g3.imports_made, g3.last_n, g3.last_flags, g3.last_sw, g3.last_sh, g3.last_pitch, g3.last_pitch2);
+    worst = show_check(f, two, 2, 864, 480, 0, 0, 0);
+    CHECK(worst == 0 && show_outside(two, 2) == 0, "gpu: the picture worst %d, %d bytes outside", worst, show_outside(two, 2));
+    polls = 0;
+    while (!hwvideo_show_done(f) && polls < 10) polls++;
+    CHECK(polls == 2 && !g3.wait_blocking, "gpu: done after %d polls (%d waits)", polls, g3.wait_blocking);
+    /* a redraw: the same buffer, not imported again; BT.709 passed on */
+    r = hwvideo_frame_show(f, &two[1], 1, 864, 480, HWVIDEO_SHOW_BT709);
+    CHECK(r == HWVIDEO_OK && g3.presents == 2 && g3.imports_made == 1 && (g3.last_flags & 64), "gpu redraw: %d presents %d imports flags &%X", g3.presents,
+          g3.imports_made, g3.last_flags);
+    /* 1:1: no scaling asked */
+    hwvideo_frame_show(f, &whole, 1, 0, 0, 0);
+    CHECK(!(g3.last_flags & 2) && g3.last_sw == 432, "gpu 1:1: flags &%X", g3.last_flags);
+    /* given back with its present not done: waited for first */
+    {
+        int w0 = g3.wait_blocking;
+        hwvideo_frame_release(f);
+        CHECK(g3.wait_blocking == w0 + 1, "gpu: a frame given back mid-present not waited for (%d)", g3.wait_blocking - w0);
+    }
+    /* frames from the other buffers: one import each, kept */
+    {
+        hwvideo_frame *held[3] = { NULL, NULL, NULL };
+        for (int i = 0; i < 3; i++) {
+            held[i] = one_frame(d);
+            if (!held[i]) break;
+            hwvideo_frame_show(held[i], &whole, 1, 0, 0, 0);
+            while (!hwvideo_show_done(held[i])) ;
+        }
+        for (int i = 0; i < 3; i++) hwvideo_frame_release(held[i]);
+    }
+    CHECK(g3.imports_made >= 3 && g3.imports_made <= 4 && g3.releases == 0, "gpu: %d imports, %d released over 4 frames, 3 held at once", g3.imports_made, g3.releases);
+
+    /* the 2D core off or taken: IPU2 instead, said why; the GPU not asked again for 2 s, then again */
+    f = one_frame(d);
+    g3.nodev = 1;
+    screen_clear();
+    r = hwvideo_frame_show(f, two, 2, 864, 480, 0);
+    CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_IPU2 && strstr(hwvideo_show_why(), "2D core"), "gpu off: way %s why '%s'",
+          hwvideo_show_way_name(hwvideo_show_way()), hwvideo_show_why());
+    {   /* IPU2 into its own memory, then the rectangles copied: as hwvideo_frame_to_rgb_start's own picture */
+        uint8_t *ref = hwvideo_rgb_alloc(864 * 480 * 4);
+        int bad = 0;
+        CHECK(ref && hwvideo_frame_to_rgb_start(f, ref, 864 * 4, 864, 480, 0) == HWVIDEO_OK && rgb_done(&polls) == 1, "ipu2 reference");
+        for (int i = 0; ref && i < 2; i++)
+            for (int y = 0; y < two[i].h; y++)
+                bad += memcmp(vdu.base + (size_t)(two[i].y + y) * vdu.stride + (size_t)two[i].x * 4, ref + (size_t)(two[i].sy + y) * 864 * 4 + two[i].sx * 4,
+                              (size_t)two[i].w * 4) != 0;
+        CHECK(!bad && show_outside(two, 2) == 0, "ipu2 copied: %d rows differ, %d bytes outside", bad, show_outside(two, 2));
+        hwvideo_rgb_free(ref);
+    }
+    {   /* a redraw of the same picture: copied again, not converted again; the GPU not asked (why still said) */
+        int t0 = ip.tiles, p0 = g3.presents;
+        screen_clear();
+        r = hwvideo_frame_show(f, two, 2, 864, 480, 0);
+        CHECK(strstr(hwvideo_show_why(), "2D core"), "the GPU left out within 2 s: why '%s'", hwvideo_show_why());
+        CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_IPU2 && ip.tiles == t0 && g3.presents == p0 && show_outside(two, 2) == 0,
+              "ipu2 redraw: %d tiles, %d presents", ip.tiles - t0, g3.presents - p0);
+    }
+    g3.nodev = 0;
+    now += 250;
+    r = hwvideo_frame_show(f, two, 2, 864, 480, 0);
+    CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_GPU, "gpu back after 2 s: way %s why '%s'", hwvideo_show_way_name(hwvideo_show_way()),
+          hwvideo_show_why());
+    while (!hwvideo_show_done(f)) ;
+    /* full range when the GPU takes only video range: IPU2; the GPU still on for the next */
+    g3.no_full = 1;
+    now += 250;                                   /* (the GPU's caps asked again every 2 s) */
+    {
+        int p0 = g3.presents;
+        r = hwvideo_frame_show(f, &whole, 1, 432, 240, HWVIDEO_SHOW_FULL_RANGE);
+        CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_IPU2 && g3.presents == p0 && strstr(hwvideo_show_why(), "video range"),
+              "full range: way %s why '%s'", hwvideo_show_way_name(hwvideo_show_way()), hwvideo_show_why());
+        polls = 0;
+        while (!hwvideo_show_done(f) && polls < 100000) { ip_advance(); polls++; }
+        worst = 0;
+        {
+            double mean = rgb_check(f, vdu.base + 32 * vdu.stride + 64 * 4, vdu.stride, 432, 240, 0, 1, &worst);
+            CHECK(polls > 0 && worst <= 4 && mean < 1.0, "ipu2 onto the screen: %d polls, worst %d, mean %.2f", polls, worst, mean);
+        }
+        hwvideo_frame_show(f, &whole, 1, 432, 240, 0);
+        CHECK(g3.presents == p0 + 1, "video range after: not the GPU");
+        while (!hwvideo_show_done(f)) ;
+    }
+    g3.no_full = 0;
+    /* the ARM: asked for, and by ReelHWAccel$Show; BT.709 and full range; a screen in RGB order */
+    screen_clear();
+    r = hwvideo_frame_show(f, two, 2, 864, 480, HWVIDEO_SHOW_NO_GPU | HWVIDEO_SHOW_NO_IPU | HWVIDEO_SHOW_BT709);
+    worst = show_check(f, two, 2, 864, 480, 1, 0, 0);
+    CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_CPU && hwvideo_show_done(f) && worst <= 2 && show_outside(two, 2) == 0,
+          "cpu: %d way %s worst %d, %d outside", r, hwvideo_show_way_name(hwvideo_show_way()), worst, show_outside(two, 2));
+    setenv("ReelHWAccel$Show", "cpu", 1);
+    vdu.modeflags = 1 << 14;
+    screen_clear();
+    {
+        hwvideo_rect odd = { 3, 5, 301, 177, 11, 7 };
+        r = hwvideo_frame_show(f, &odd, 1, 640, 360, HWVIDEO_SHOW_FULL_RANGE);
+        worst = show_check(f, &odd, 1, 640, 360, 0, 1, 1);
+        CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_CPU && worst <= 2 && show_outside(&odd, 1) == 0, "cpu, RGB order, by the variable: way %s worst %d",
+              hwvideo_show_way_name(hwvideo_show_way()), worst);
+    }
+    vdu.modeflags = 0;
+    setenv("ReelHWAccel$Show", "ipu", 1);
+    r = hwvideo_frame_show(f, &whole, 1, 432, 240, 0);
+    CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_IPU2, "ReelHWAccel$Show ipu: way %s", hwvideo_show_way_name(hwvideo_show_way()));
+    while (!hwvideo_show_done(f)) ip_advance();
+    unsetenv("ReelHWAccel$Show");
+    /* clipped: off the screen's top left, and past the picture's edge */
+    {
+        hwvideo_rect off = { -20, -10, 900, 600, 0, 0 }, want = { 0, 0, 844, 470, 20, 10 };
+        screen_clear();
+        r = hwvideo_frame_show(f, &off, 1, 864, 480, HWVIDEO_SHOW_NO_GPU | HWVIDEO_SHOW_NO_IPU);
+        worst = show_check(f, &want, 1, 864, 480, 0, 0, 0);
+        CHECK(r == HWVIDEO_OK && worst <= 2 && show_outside(&want, 1) == 0, "clipped: worst %d, %d outside", worst, show_outside(&want, 1));
+        hwvideo_rect gone = { 2000, 0, 10, 10, 0, 0 };
+        CHECK(hwvideo_frame_show(f, &gone, 1, 864, 480, 0) == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_NONE && hwvideo_show_done(f), "off the screen");
+    }
+    /* IPU2 can't do a width not in 8s: the ARM */
+    r = hwvideo_frame_show(f, &whole, 1, 430, 240, HWVIDEO_SHOW_NO_GPU);
+    CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_CPU && strstr(hwvideo_show_why(), "multiple of 8"), "width 430: way %s why '%s'",
+          hwvideo_show_way_name(hwvideo_show_way()), hwvideo_show_why());
+    /* a 16bpp screen: the GPU's alone; without it, none */
+    vdu.log2bpp = 4;
+    r = hwvideo_frame_show(f, &whole, 1, 432, 240, 0);
+    CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_GPU, "16bpp: way %s", hwvideo_show_way_name(hwvideo_show_way()));
+    while (!hwvideo_show_done(f)) ;
+    r = hwvideo_frame_show(f, &whole, 1, 432, 240, HWVIDEO_SHOW_NO_GPU);
+    CHECK(r == HWVIDEO_UNSUPPORTED && strstr(hwvideo_show_why(), "32"), "16bpp without the GPU: %d '%s'", r, hwvideo_show_why());
+    vdu.log2bpp = 5;
+    /* bad calls; a worker core */
+    CHECK(hwvideo_frame_show(f, two, 0, 0, 0, 0) == HWVIDEO_EINVAL && hwvideo_frame_show(NULL, two, 1, 0, 0, 0) == HWVIDEO_EINVAL, "bad calls");
+    mwc_worker = 1;
+    CHECK(hwvideo_frame_show(f, &whole, 1, 0, 0, 0) == HWVIDEO_EINVAL && strstr(hwvideo_show_why(), "core 0"), "on a worker: '%s'", hwvideo_show_why());
+    mwc_worker = 0;
+    hwvideo_frame_release(f);
+    /* the decoder closed and nothing kept: each import let go before its memory went, then RISC3D closed */
+    setenv("ReelHWAccel$CODAKeep", "0", 1);
+    hwvideo_close(d);
+    {
+        int live = 0;
+        for (int i = 0; i < 64; i++) live += g3.imp[i].live;
+        CHECK(g3.opened && live == 0 && g3.releases == g3.imports_made, "closed: %d imports live, %d of %d released", live, g3.releases, g3.imports_made);
+    }
+    unsetenv("ReelHWAccel$CODAKeep");
+    screen_free(vdu.base);
+    cleaned("show");
+    CHECK(!g3.opened && g3.closes == 1, "RISC3D not closed (%d)", g3.closes);
+    /* no RISC3D: IPU2, said why */
+    reset_machine(); m.w = 432; m.h = 240;
+    memset(&g3, 0, sizeof g3); g3.absent = 1;
+    vdu.base = screen_make((uint32_t)vdu.stride * 720, 0x70000000u);
+    d = open_coda();
+    f = one_frame(d);
+    if (f) {
+        r = hwvideo_frame_show(f, &whole, 1, 432, 240, 0);
+        CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_IPU2 && strstr(hwvideo_show_why(), "RISC3D isn't loaded"), "no RISC3D: way %s why '%s'",
+              hwvideo_show_way_name(hwvideo_show_way()), hwvideo_show_why());
+        while (!hwvideo_show_done(f)) ip_advance();
+        hwvideo_frame_release(f);
+    }
+    (void)f2;
+    hwvideo_close(d);
+    screen_free(vdu.base);
+    cleaned("show without RISC3D");
+    memset(&g3, 0, sizeof g3);
+}
+
 int main(void)
 {
     hwvideo *d;
@@ -1586,6 +1929,7 @@ int main(void)
     }
 
     rgb_tests(); m.smooth = 0;
+    show_tests(); m.smooth = 0;               /* (hwvideo 0.13) */
     mwc_tests();                              /* (after rgb_tests: its first conversion must be the program's first) */                /* (hwvideo 0.7; before HWVTest's -g, so its first conversion is this program's first) */
 
     /* HWVTest (tools/hwvtest) on the fake: a raw stream split into access units, checked against
@@ -1678,6 +2022,33 @@ int main(void)
                   strstr(rep, "First picture: 64x48, ") && strstr(rep, "Result: OK - every picture exactly as FFmpeg's, every round"),
                   "HWVTest -r 3 (%d, %d starts):\n%s", r, m.starts, rep);
             cleaned("HWVTest -r 3");
+        }
+        {   /* (HWVTest 0.1.22) -P 864x480 -U: every picture shown by the GPU (the fake RISC3D), in two rectangles; then by the ARM */
+            char *avp[] = { "hwvtest", "-o", "/tmp/coda_test_hwv.out", "-P", "864x480", "-U", "/tmp/coda_test.h264", "/tmp/coda_test.crc", NULL };
+            for (int way = 0; way < 2; way++) {
+                reset_machine();
+                memset(&g3, 0, sizeof g3);
+                vdu.w = 1280; vdu.h = 720; vdu.stride = 1280 * 4; vdu.log2bpp = 5; vdu.modeflags = 0;
+                vdu.base = screen_make((uint32_t)vdu.stride * 720, 0x70000000u);
+                if (way) setenv("ReelHWAccel$Show", "cpu", 1);
+                remove("/tmp/coda_test_hwv.out");
+                r = probe_main(8, avp);
+                unsetenv("ReelHWAccel$Show");
+                f = fopen("/tmp/coda_test_hwv.out", "r");
+                got = f ? fread(rep, 1, sizeof rep - 1, f) : 0;
+                rep[got] = 0;
+                if (f) fclose(f);
+                CHECK(r == 0 && strstr(rep, way ? "0 by the GPU, 0 by IPU2, 25 by the ARM" : "25 by the GPU, 0 by IPU2, 0 by the ARM") &&
+                      strstr(rep, "two rectangles") && strstr(rep, "Result: OK") && g3.presents == (way ? 0 : 25),
+                      "HWVTest -P %s (%d, %d presents):\n%s", way ? "(the ARM)" : "", r, g3.presents, rep);
+                {
+                    const char *w = strstr(rep, "worst ");
+                    CHECK(w && atoi(w + 6) <= (way ? 2 : 0), "HWVTest -P: the first picture's check: %s", w ? w : "none");
+                }
+                screen_free(vdu.base);
+                cleaned("HWVTest -P");
+            }
+            memset(&g3, 0, sizeof g3);
         }
         {   /* (HWVTest 0.1.5) -S n on a clip with non-reference pictures: those skipped, the rest FFmpeg's in order */
             char *avs[] = { "hwvtest", "-o", "/tmp/coda_test_hwv.out", "-S", "n", "/tmp/coda_test.h264", "/tmp/coda_test.crc", NULL };
