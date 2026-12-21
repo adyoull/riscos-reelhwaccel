@@ -1,5 +1,16 @@
 # Changes
 
+## Release 0.2.52 (2026-12-21)
+
+Covers devkit 0.2.52: `hwvideo_frame_show` (the GPU, IPU2 or the ARM, whichever is best), `hwvideo_show_wait`. Release notes: `release-notes/v0.2.52.md`.
+
+- **Assets, as delivered and tested:**
+  - devkit 0.2.52 (14b959d7…);
+  - HWVTest 0.1.22 (0f2bcb1a…);
+  - VCDecTest 0.3.14 (b630e610…);
+  - VCEncTest 0.1.8 and HEVCTest 0.1.20, as in v0.2.48.
+- **Open:** the GPU way's time on VPU buffers (asked of EtnaRender); the Pi's and ROL's ways.
+
 ## devkit 0.2.52: `hwvideo_frame_show`, the best way onto the screen; hwvideo 0.13, HWVTest 0.1.22
 
 The owner asked (through EtnaRender's handoff of 21 Dec) for Reel's faster path: one call, and whichever way is best and available is used.
