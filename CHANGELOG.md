@@ -1,5 +1,16 @@
 # Changes
 
+## Release 0.2.51 (2026-12-21)
+
+Covers devkits 0.2.49–0.2.51: the decoders' pictures for the GPU, NV12 from the VideoCore, h264_reelhw's `nv12`, and vcdec 0.4.18's fix for decoders opened bigger than the stream. Release notes: `release-notes/v0.2.51.md`.
+
+- **Assets, as delivered and tested:**
+  - devkit 0.2.51 (fc44ee79…);
+  - HWVTest 0.1.21 (bc9ef9e8…);
+  - VCDecTest 0.3.14 (b630e610…);
+  - VCEncTest 0.1.8 and HEVCTest 0.1.20, as in v0.2.48.
+- **Not yet tried:** V3DRender's kit with a real VideoCore NV12 frame (HWVTest `-N -B` is ready for it), and h264_reelhw's `nv12` inside FFmpeg on a Pi.
+
 ## devkit 0.2.51 (r101): h264_reelhw's `nv12` option; hwvideo 0.12
 
 - **Asked by riscos-ffmpeg** (`FFmpeg/handoffs/2026-12-21-ffmpeg-to-reelhwaccel-0.2.50-taken-nv12-option-yes.md`): a private `nv12` option in 0004, for the Pi 4's GPU route (V3DRender's TFU reads NV12).
