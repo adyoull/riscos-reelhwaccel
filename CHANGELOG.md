@@ -1,5 +1,21 @@
 # Changes
 
+## HWVTest 0.1.20 (r98): a VPU picture held for a GPU driver's test kit
+
+- **Why:** the owner gave the go (21 Dec) for the GPU YUV video design agreed by RISC3D, EtnaRender, riscos-mesa and V3DRender. EtnaRender's first 2D kit wants a real VPU buffer to import and present, and ReelHWAccel offered one.
+- **`hwvtest -B file clip [crc]`:**
+  - decodes the first picture and keeps it in the VPU's own buffer;
+  - writes `file`: where the buffer is (`hwvideo_frame_buffer`), as "name value" lines: layout, width, height, base, size, phys, id, cached, and each plane's offset and stride;
+  - writes `file_yuv`: the picture as plain I420, to compare a GPU conversion against;
+  - holds the picture until `file` is deleted, or for `HWVTest$HoldSecs` (default 600 s).
+  - The ARMX6 only for now: other frames don't say where their buffer is.
+- **On the ARMX6:**
+  - 1080p: base &5DB64000, 3,133,440 bytes, physical &15000000, not cacheable; Y stride 1920, U at +2,088,960, V at +2,611,200 (strides 960);
+  - 360p: 356,352 bytes;
+  - both pictures exactly FFmpeg's;
+  - deleting the file gave the picture back at once (591 cs into a 60 s hold).
+- **Tests:** coda_test runs `-B` on the fake, checking the file against the fake's own buffer and the I420 file against the picture. 3 mutants, all caught. The libraries are unchanged (devkit 0.2.48).
+
 ## Release 0.2.48 (2026-12-20)
 
 GitHub main had devkit 0.2.48 (the core 0 check) before v0.2.47 was published, so both are released: v0.2.47 on 00d1c12, for riscos-ffmpeg's `.riscos-deps` (Reel 0.1.33 and FFmpeg 5.1.10-riscos26 are built on devkit 0.2.47), and v0.2.48, the latest. Release notes: `release-notes/v0.2.48.md`.

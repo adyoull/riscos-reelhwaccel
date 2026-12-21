@@ -68,4 +68,19 @@ Options (hwvtest at the command line):
   The system variable HWVTest$Verbose (set to anything) shows what the
   decoder does.
 
+For a GPU driver's test kit (0.1.20, the ARMX6)
+----------------------------------------------
+  hwvtest -B file clip.h264 [expected.crc]
+decodes the first picture and keeps it, in the VPU's own buffer, for
+another program to use (to import it into the GPU, say). It writes:
+  file      where the buffer is, as "name value" lines: layout, width,
+            height, base (its address, &hex), size, phys (its physical
+            address), id, cached, y_offset, y_stride, u_offset,
+            u_stride, v_offset, v_stride, yuv
+  file_yuv  the picture as plain I420, to check a conversion against
+Delete file to give the picture back. Otherwise it's given back after
+600 seconds, or after HWVTest$HoldSecs if set. Run it in its own task
+window while the other program runs. Only the ARMX6's frames say
+where their buffer is, for now.
+
 Part of riscos-reelhwaccel. GPL version 2.

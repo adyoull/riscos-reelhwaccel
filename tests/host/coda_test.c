@@ -1619,6 +1619,51 @@ int main(void)
         CHECK(r == 0 && strstr(rep, "25 access units") && strstr(rep, "Decoder: coda") && strstr(rep, "exactly the same: 25, different: 0") &&
               strstr(rep, "Result: OK - every picture exactly as FFmpeg's"), "HWVTest (%d):\n%s", r, rep);
         cleaned("HWVTest");
+        {   /* (HWVTest 0.1.20) -B: the first picture held for a GPU kit, where its buffer is written out; not
+               deleted (HWVTest$HoldSecs 0), so given back at once */
+            char *avb[] = { "hwvtest", "-o", "/tmp/coda_test_hwv.out", "-B", "/tmp/coda_test_hold", "/tmp/coda_test.h264",
+                            "/tmp/coda_test.crc", NULL };
+            char line[128];
+            unsigned base = 0, size = 0, phys = 0, yo = 9, ys = 0, uo = 0, us = 0, vo = 0, vs = 0, w = 0, h = 0;
+            int found = 0;
+            uint8_t yuvb[64 * 48 * 3 / 2];
+            reset_machine();
+            remove("/tmp/coda_test_hwv.out"); remove("/tmp/coda_test_hold"); remove("/tmp/coda_test_hold_yuv");
+            setenv("HWVTest$HoldSecs", "0", 1);
+            r = probe_main(7, avb);
+            unsetenv("HWVTest$HoldSecs");
+            f = fopen("/tmp/coda_test_hwv.out", "r");
+            got = f ? fread(rep, 1, sizeof rep - 1, f) : 0;
+            rep[got] = 0;
+            if (f) fclose(f);
+            f = fopen("/tmp/coda_test_hold", "r");
+            while (f && fgets(line, sizeof line, f)) {
+                sscanf(line, "width %u", &w); sscanf(line, "height %u", &h); sscanf(line, "base &%x", &base);
+                sscanf(line, "size %u", &size); sscanf(line, "phys &%x", &phys);
+                sscanf(line, "y_offset %u", &yo); sscanf(line, "y_stride %u", &ys); sscanf(line, "u_offset %u", &uo);
+                sscanf(line, "u_stride %u", &us); sscanf(line, "v_offset %u", &vo); sscanf(line, "v_stride %u", &vs);
+            }
+            if (f) fclose(f);
+            for (int i = 0; i < nblk; i++)   /* (the buffer the file names: one of the fake's, at its physical address) */
+                if (blks[i].p && (uint32_t)(uintptr_t)blks[i].p == base && blks[i].phys == phys && blks[i].size >= size) found = 1;
+            CHECK(r == 0 && strstr(rep, "Hold: 64x48 picture held in its buffer") && strstr(rep, "not deleted in 0 s: given back") &&
+                  strstr(rep, "exactly the same: 1, different: 0") && strstr(rep, "Result: OK"), "HWVTest -B (%d):\n%s", r, rep);
+            CHECK(w == 64 && h == 48 && base && !(base & 4095) && size && !(size & 4095) && found && yo == 0 && ys >= 64 &&
+                  uo >= ys * 48 && us >= 32 && vo > uo && vs == us && vo + vs * 24 <= size,
+                  "HWVTest -B: the hold file (%ux%u base &%X size %u phys &%X found %d, Y %u/%u U %u/%u V %u/%u)", w, h, base, size, phys,
+                  found, yo, ys, uo, us, vo, vs);
+            f = fopen("/tmp/coda_test_hold_yuv", "rb");
+            got = f ? fread(yuvb, 1, sizeof yuvb, f) : 0;
+            if (f) fclose(f);
+            {
+                int ok = got == sizeof yuvb;
+                for (int y = 0; ok && y < 48; y++) for (int x = 0; x < 64; x++) if (yuvb[y * 64 + x] != pix(0, 0, x, y)) ok = 0;
+                for (int y = 0; ok && y < 24; y++) for (int x = 0; x < 32; x++)
+                    if (yuvb[64 * 48 + y * 32 + x] != pix(0, 1, x, y) || yuvb[64 * 48 + 32 * 24 + y * 32 + x] != pix(0, 2, x, y)) ok = 0;
+                CHECK(ok, "HWVTest -B: the picture's I420 file (%u bytes) isn't picture 0", (unsigned)got);
+            }
+            cleaned("HWVTest -B");
+        }
         {   /* (HWVTest 0.1.3) -r 3: three decoders in turn, the firmware loaded once */
             char *av3[] = { "hwvtest", "-o", "/tmp/coda_test_hwv.out", "-r", "3", "/tmp/coda_test.h264", "/tmp/coda_test.crc", NULL };
             reset_machine();
