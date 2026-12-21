@@ -5,7 +5,9 @@
 - **The GPU way takes the VideoCore's frames too:** any frame `hwvideo_frame_buffer` describes as I420 or NV12 (vcdec's held pictures in its pools as well as coda's). On the Pi 4 V3DRender 0.64 presents NV12 only, so open with `config.layout = HWVIDEO_LAYOUT_NV12` (h264_reelhw `-nv12 1`); I420 frames there fall to the ARM, saying why. The Pi's HEVC (SAND) waits for V3DRender's layout 10.
 - **Imports:** cacheable buffers (the VideoCore's pools) are imported with NO_CPU_WRITES only; uncached (the ARMX6's) with all three flags as before.
 - **vcdec 0.4.19:** `vcdec_set_pool_freeing(fn)`: called with an output pool's address just before it's freed, so hwvideo lets the GPU's import go first.
-- **HWVTest 0.1.23** (version only: 0.1.22's `-P` with `-N` on the Pi).
+- **NV12 pictures not a multiple of 16 wide go to the ARM** for now: V3DRender 0.64 showed the 426x240 clip wrong (mean 123 out); asked of V3DRender. `ReelHWAccel$GPUAnyWidth` (set to anything) lets them through, for trying a fix.
+- **HWVTest 0.1.23:** `-P` opens with 6 out buffers (the shown picture is held until the next is on the screen; without them the VideoCore refused the second receive).
+- **Pi 4 (native 5.31, TestAgent, 21 Dec; RISC3D 0.19, V3DRender 0.64; `SDFS::ePic.$.Test.HWVT21`, results in dist/r105/results):** with `-N`, every picture by the GPU and within rounding of FFmpeg's. 1080p to 1440x810 **7.6 ms** from the call to on the screen (two rectangles 7.8), to 1920x1080 12.6, to 1280x720 12.6 (polling the same, 12.2); 640x360 to 1280x720 3.0 ms. I420 frames: the ARM, 22.6 ms for 1080p to 1440x810, the why said.
 - **Tests:** hwvideo_test with a fake V3DRender (NV12 only) through swi_hook: an NV12 held picture shown by the GPU (format, UV plane, pitches, import flags 2), imports let go when the decoder closes, RISC3D closed; I420 on the Pi to the ARM. coda_test: cached coda frames imported with flags 2. 4 mutants, all caught.
 
 ## Release 0.2.52 (2026-12-21)

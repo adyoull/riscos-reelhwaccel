@@ -325,11 +325,16 @@ static void decoding(void)
                 hwvideo_rect rc = { 0, 0, 64, 32, 0, 0 };
                 memset(&v3d, 0, sizeof v3d);
                 swi_hook = v3d_hook;
+                CHECK(hwvideo_frame_show(f, &rc, 1, 64, 32, 0) == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_CPU && !v3d.presents &&
+                      strstr(hwvideo_show_why(), "multiple of 16"), "NV12 70 wide on the Pi: way %s why '%s'", hwvideo_show_way_name(hwvideo_show_way()),
+                      hwvideo_show_why());
+                setenv("ReelHWAccel$GPUAnyWidth", "1", 1);
                 CHECK(hwvideo_frame_show(f, &rc, 1, 64, 32, 0) == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_GPU && v3d.fmt == 0x3231564E &&
                       v3d.p1 == (int)hb.offset[1] && v3d.p2 == 0 && v3d.pitch == hb.stride[0] && v3d.pitch2 == hb.stride[1] && v3d.iflags == 2 &&
                       v3d.imports == 1 && hwvideo_show_done(f), "the Pi's GPU: way %s (%s), format &%X, UV +%d/%d, import flags %d",
                       hwvideo_show_way_name(hwvideo_show_way()), hwvideo_show_why(), (unsigned)v3d.fmt, v3d.p1, v3d.pitch2, v3d.iflags);
             }
+            unsetenv("ReelHWAccel$GPUAnyWidth");
             hwvideo_frame_release(f);
         } else CHECK(0, "NV12: no frame");
         hwvideo_close(d);

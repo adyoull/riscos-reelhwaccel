@@ -206,6 +206,11 @@ static int gpu_show(hwvideo_frame *f, const hwvideo_frame_info *in, const hwvide
         return 0;
     }
     nv12 = b.layout == HWVIDEO_LAYOUT_NV12;
+    if (nv12 && (in->width & 15) && !getenv("ReelHWAccel$GPUAnyWidth")) {   /* (0.14) the Pi 4: V3DRender 0.64 showed a 426-wide NV12
+                                                                           picture wrong (asked of it); the variable lets them through */
+        why_add("gpu", "an NV12 picture not a multiple of 16 wide (the Pi's GPU shows those wrong for now)");
+        return 0;
+    }
     if (!gpu_ready(nv12, scale, (flags & HWVIDEO_SHOW_FULL_RANGE) != 0, n)) { why_add("gpu", gpu.no); return 0; }
     for (i = 0; i < NIMP; i++) if (imp[i].live && imp[i].base == b.base) {
         if (imp[i].id == b.id && imp[i].size == b.size) k = i;

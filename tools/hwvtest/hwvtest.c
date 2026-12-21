@@ -534,7 +534,7 @@ int probe_main(int argc, char **argv)
     c.width = want_w ? want_w : 1920;
     c.height = want_h ? want_h : 1080;   /* (0.1.21: 1080, not 1088: the VideoCore opened at 1088 for a 1080p stream
                                               gave nothing on the Pi) */
-    c.out_buffers = hold ? 6 : 0;
+    c.out_buffers = hold || show_w >= 0 ? 6 : 0;   /* (0.1.23: -P holds the picture shown until the next is on the screen) */
     c.log = hv_log;
     if (nv12) c.layout = HWVIDEO_LAYOUT_NV12;
     if (backend) c.backend = !strcmp(backend, "coda") ? HWVIDEO_BACKEND_CODA : !strcmp(backend, "v4l2") ? HWVIDEO_BACKEND_V4L2 :
