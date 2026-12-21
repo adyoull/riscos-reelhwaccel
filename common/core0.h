@@ -40,8 +40,8 @@ static inline int core0_defer(core0_job **list, void (*fn)(void *), void *arg)
     core0_job *j = malloc(sizeof *j), *head;
     if (!j) return -1;
     j->fn = fn; j->arg = arg;
-    head = __atomic_load_n(list, __ATOMIC_ACQUIRE);
-    do j->next = head; while (!__atomic_compare_exchange_n(list, &head, j, 1, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE));
+    head = __atomic_load_n(list, __ATOMIC_RELAXED);   /* (the pusher never reads through head: relaxed is enough) */
+    do j->next = head; while (!__atomic_compare_exchange_n(list, &head, j, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     return 0;
 }
 
@@ -63,7 +63,8 @@ static inline int core0_refuse_if(int worker, core0_job **list, char *err, size_
         if (err && n) { strncpy(err, CORE0_WHY, n - 1); err[n - 1] = 0; }
         return 1;
     }
-    if (__atomic_load_n(list, __ATOMIC_ACQUIRE)) core0_drain(list);
+    if (__atomic_load_n(list, __ATOMIC_RELAXED)) core0_drain(list);   /* (the drain's exchange orders what it reads; the
+                                                                          look itself needs no barrier) */
     return 0;
 }
 
@@ -88,7 +89,7 @@ static inline int core0_on_worker(core0_swi_fn *sw)
         core0_mwc_swi = sw(OS_SWINumberFromString, &r) || !r.r[0] ? -1 : (int)r.r[0];
     }
     if (core0_mwc_swi < 0) return 0;
-    memset(&r, 0, sizeof r);
+    r.r[0] = 0;                                /* (MWC_CurrentCore takes nothing; only r0 is read back) */
     if (sw(core0_mwc_swi, &r)) return 0;
     return r.r[0] != 0;
 }

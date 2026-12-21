@@ -1,5 +1,16 @@
 # Changes
 
+## devkit 0.2.55: hevcdec 0.1.23, vcdec 0.4.20, hwvideo 0.15: smaller per-picture costs from the code review
+
+From the owner's code review ("please" to the cheap fixes, and to the measured ones after timing):
+- **hevcdec 0.1.23, `hevcdec_conv.c`:** where a column's piece starts is worked out once a column, not once a row, and every division is by a constant. The 10-bit width (96 or 48) was a variable, so each row called the library's `__divsi3`/`__modsi3`; GCC now multiplies by the reciprocal (96, 48) or shifts (128, 64), with no library division left (the owner's point). Pi 4 (HEVCTest 0.1.21 `-K`, old and new alternated, results in dist/r107/results): **halved 4K 7.66 → 6.66 ms (8-bit), 12.66 → 11.33 ms (10-bit)**, Reel's 4K route; 1:1 the same within the timer's 0.33 ms; every picture still exactly FFmpeg's.
+- **hevcdec 0.1.23, RISC OS on Linux:** `hevcdec_lx_poll` (called between conversion columns) asks the driver for finished slices or pictures only while some are out: no syscalls for nothing.
+- **vcdec 0.4.20:** `vcdec_check_stream` (every packet) stops at the first slice; `copy_neon` takes any alignment (VLD1.8/VST1.8 need none: unaligned rows were copied a byte at a time) and copies 16 bytes at a time after the 64-byte blocks.
+- **hwvideo 0.15:** `hwvideo_receive` keeps a spare frame structure from an empty poll instead of a calloc/free each time; `ReelHWAccel$CODASkipBits` read at the open, `ReelHWAccel$Show` once a second, not every picture; the ARM's show reads a cacheable I420 frame in place, keeps its column table, and has no byte-order test in the pixel loop.
+- **core0.h:** the drain's emptiness check and the deferring push use relaxed loads (the exchange orders what's read); only r0 set before MWC_CurrentCore.
+- **Tried and dropped:** caching IPU2's destination physical address (checking three pages instead of walking ~2,000): no difference on the ARMX6 (1440x810 onto the screen 28.6 vs 29.5 ms, the buffered way 71.5 vs 71.8 ms), so not kept. **Not done:** batching coda's register writes (~55 SVC entries a picture, about 0.1 ms against a 20 ms VPU run).
+- HEVCTest 0.1.21, HWVTest 0.1.24 (versions only). Mutation checks on the new code.
+
 ## devkit 0.2.54: the FFmpeg wrappers wait more kindly (patches 0001, 0003, 0004)
 
 From a review of the FFmpeg wrappers (the owner: "do them"):

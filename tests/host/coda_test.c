@@ -1335,7 +1335,7 @@ static void show_tests(void)
     worst = show_check(f, two, 2, 864, 480, 1, 0, 0);
     CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_CPU && hwvideo_show_done(f) && worst <= 2 && show_outside(two, 2) == 0,
           "cpu: %d way %s worst %d, %d outside", r, hwvideo_show_way_name(hwvideo_show_way()), worst, show_outside(two, 2));
-    setenv("ReelHWAccel$Show", "cpu", 1);
+    setenv("ReelHWAccel$Show", "cpu", 1); now += 200;
     vdu.modeflags = 1 << 14;
     screen_clear();
     {
@@ -1346,11 +1346,11 @@ static void show_tests(void)
               hwvideo_show_way_name(hwvideo_show_way()), worst);
     }
     vdu.modeflags = 0;
-    setenv("ReelHWAccel$Show", "ipu", 1);
+    setenv("ReelHWAccel$Show", "ipu", 1); now += 200;
     r = hwvideo_frame_show(f, &whole, 1, 432, 240, 0);
     CHECK(r == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_IPU2, "ReelHWAccel$Show ipu: way %s", hwvideo_show_way_name(hwvideo_show_way()));
     while (!hwvideo_show_done(f)) ip_advance();
-    unsetenv("ReelHWAccel$Show");
+    unsetenv("ReelHWAccel$Show"); now += 200;
     /* clipped: off the screen's top left, and past the picture's edge */
     {
         hwvideo_rect off = { -20, -10, 900, 600, 0, 0 }, want = { 0, 0, 844, 470, 20, 10 };
@@ -2039,9 +2039,10 @@ int main(void)
                 vdu.w = 1280; vdu.h = 720; vdu.stride = 1280 * 4; vdu.log2bpp = 5; vdu.modeflags = 0;
                 vdu.base = screen_make((uint32_t)vdu.stride * 720, 0x70000000u);
                 if (way) setenv("ReelHWAccel$Show", "cpu", 1);
+                now += 200;
                 remove("/tmp/coda_test_hwv.out");
                 r = probe_main(8, avp);
-                unsetenv("ReelHWAccel$Show");
+                unsetenv("ReelHWAccel$Show"); now += 200;
                 f = fopen("/tmp/coda_test_hwv.out", "r");
                 got = f ? fread(rep, 1, sizeof rep - 1, f) : 0;
                 rep[got] = 0;

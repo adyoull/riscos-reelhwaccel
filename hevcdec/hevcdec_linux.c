@@ -458,7 +458,8 @@ int hevcdec_lx_poll(hevcdec *d)
 {
     struct hevcdec_lx *lx = d->lx;
     if (!lx->streaming || d->dead) return 0;
-    for (;;) {                                       /* slices done with */
+    while (lx->srcs_busy) {                          /* slices done with ((0.1.23) none asked for when none are out: no
+                                                        syscall for nothing, as this is called between conversion columns) */
         struct lx_buffer b;
         struct lx_plane pl;
         int r;
@@ -471,7 +472,7 @@ int hevcdec_lx_poll(hevcdec *d)
         if (r < 0) { d->dead = 1; return lx_fail(d, "taking back a slice buffer", r); }
         if (b.index < (uint32_t)lx->nsrc && lx->src[b.index].busy) { lx->src[b.index].busy = 0; lx->srcs_busy--; }
     }
-    for (;;) {                                       /* pictures decoded */
+    while (lx->queued) {                             /* pictures decoded ((0.1.23) only while some are with the driver) */
         struct lx_buffer b;
         struct lx_plane pl;
         hevcdec_frame *f;

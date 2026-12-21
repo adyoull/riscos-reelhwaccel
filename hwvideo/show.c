@@ -328,46 +328,65 @@ static int ipu_show(hwvideo_frame *f, const screen *s, const hwvideo_rect *rc, i
 /* ---- the ARM ---- */
 static int cpu_show(hwvideo_frame *f, const hwvideo_frame_info *in, const screen *s, const hwvideo_rect *rc, int n, int sw, int sh, unsigned flags)
 {
+    static int *xs;                        /* ((0.15) the columns' source pixels, kept between calls) */
+    static int xs_cap;
     int W = in->width, H = in->height, cw = (W + 1) / 2, ch = (H + 1) / 2, st[3] = { W, cw, cw };
     size_t need = (size_t)W * H + 2 * (size_t)cw * ch;
-    uint8_t *pl[3];
-    int kr, kgu, kgv, kb, ys, yo, full = (flags & HWVIDEO_SHOW_FULL_RANGE) != 0;
+    const uint8_t *pl[3];
+    hwvideo_buffer b;
+    int kr, kgu, kgv, kb, ys, yo, full = (flags & HWVIDEO_SHOW_FULL_RANGE) != 0, rs = s->rgb ? 16 : 0, bs = s->rgb ? 0 : 16;
     if (s->bpp != 32) { why_add("cpu", "the screen isn't 32 bits a pixel"); return 0; }
-    if (tmp_cap < need) { free(tmp); tmp_cap = 0; if (!(tmp = malloc(need))) { why_add("cpu", "no memory"); return 0; } tmp_cap = need; }
-    pl[0] = tmp; pl[1] = tmp + (size_t)W * H; pl[2] = pl[1] + (size_t)cw * ch;
-    if (hwvideo_frame_to_i420(f, pl, st) != HWVIDEO_OK) { why_add("cpu", "the frame couldn't be read"); return 0; }
+    /* (0.15) an I420 frame in cacheable memory read where it is; otherwise (uncached, where byte reads are slow, or
+       another layout) made I420 in cached memory first */
+    if (hwvideo_frame_buffer(f, &b) == HWVIDEO_OK && b.cached && b.layout == HWVIDEO_LAYOUT_I420 && hwvideo_frame_planes(f, pl, st) == HWVIDEO_OK) {
+    } else {
+        uint8_t *t[3];
+        st[0] = W; st[1] = st[2] = cw;
+        if (tmp_cap < need) { free(tmp); tmp_cap = 0; if (!(tmp = malloc(need))) { why_add("cpu", "no memory"); return 0; } tmp_cap = need; }
+        t[0] = tmp; t[1] = tmp + (size_t)W * H; t[2] = t[1] + (size_t)cw * ch;
+        if (hwvideo_frame_to_i420(f, t, st) != HWVIDEO_OK) { why_add("cpu", "the frame couldn't be read"); return 0; }
+        pl[0] = t[0]; pl[1] = t[1]; pl[2] = t[2];
+    }
     /* the matrix in 1/256s (video range: Y scaled 255/219, chroma 255/224) */
     if (flags & HWVIDEO_SHOW_BT709) { kr = full ? 403 : 459; kgu = full ? 48 : 55; kgv = full ? 120 : 136; kb = full ? 475 : 541; }
     else { kr = full ? 359 : 409; kgu = full ? 88 : 100; kgv = full ? 183 : 208; kb = full ? 454 : 516; }
     ys = full ? 256 : 298; yo = full ? 0 : 16;
     for (int i = 0; i < n; i++) {
-        int *xs = malloc(sizeof(int) * (size_t)rc[i].w);
-        if (!xs) continue;
+        if (xs_cap < rc[i].w) {
+            int *nx = realloc(xs, sizeof(int) * (size_t)rc[i].w);
+            if (!nx) continue;
+            xs = nx; xs_cap = rc[i].w;
+        }
         for (int x = 0; x < rc[i].w; x++) xs[x] = (int)(((2LL * (rc[i].sx + x) + 1) * W) / (2LL * sw));
         for (int y = 0; y < rc[i].h; y++) {
             int sy = (int)(((2LL * (rc[i].sy + y) + 1) * H) / (2LL * sh));
-            const uint8_t *Y = pl[0] + (size_t)sy * W, *U = pl[1] + (size_t)(sy / 2) * cw, *V = pl[2] + (size_t)(sy / 2) * cw;
+            const uint8_t *Y = pl[0] + (size_t)sy * (size_t)st[0], *U = pl[1] + (size_t)(sy / 2) * (size_t)st[1], *V = pl[2] + (size_t)(sy / 2) * (size_t)st[2];
             uint32_t *o = (uint32_t *)(void *)(s->base + (size_t)(rc[i].y + y) * (size_t)s->stride + (size_t)rc[i].x * 4);
             for (int x = 0; x < rc[i].w; x++) {
                 int sx = xs[x], yy = (Y[sx] - yo) * ys, u = U[sx / 2] - 128, v = V[sx / 2] - 128;
                 int R = (yy + kr * v + 128) >> 8, G = (yy - kgu * u - kgv * v + 128) >> 8, B = (yy + kb * u + 128) >> 8;
                 R = R < 0 ? 0 : R > 255 ? 255 : R; G = G < 0 ? 0 : G > 255 ? 255 : G; B = B < 0 ? 0 : B > 255 ? 255 : B;
-                o[x] = s->rgb ? (uint32_t)(B | G << 8 | R << 16) : (uint32_t)(R | G << 8 | B << 16);
+                o[x] = (uint32_t)R << rs | (uint32_t)G << 8 | (uint32_t)B << bs;
             }
         }
-        free(xs);
     }
     return 1;
 }
 
 /* ---- the call ---- */
+/* ReelHWAccel$Show's ways left out: (0.15) read again only once a second, not every picture */
 static int env_way(void)
 {
-    const char *e = getenv("ReelHWAccel$Show");
-    if (!e || !*e) return 0;
-    if (!strcmp(e, "cpu")) return HWVIDEO_SHOW_NO_GPU | HWVIDEO_SHOW_NO_IPU;
-    if (!strcmp(e, "ipu") || !strcmp(e, "ipu2")) return HWVIDEO_SHOW_NO_GPU;
-    return 0;
+    static int way, read_once;
+    static uint32_t when;
+    uint32_t t = now_cs();
+    if (!read_once || t - when >= 100) {
+        const char *e = getenv("ReelHWAccel$Show");
+        way = !e || !*e ? 0 : !strcmp(e, "cpu") ? (int)(HWVIDEO_SHOW_NO_GPU | HWVIDEO_SHOW_NO_IPU)
+              : !strcmp(e, "ipu") || !strcmp(e, "ipu2") ? (int)HWVIDEO_SHOW_NO_GPU : 0;
+        when = t; read_once = 1;
+    }
+    return way;
 }
 
 int hwvideo_frame_show(hwvideo_frame *f, const hwvideo_rect *rects, int n, int scaled_w, int scaled_h, unsigned flags)

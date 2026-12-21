@@ -811,6 +811,8 @@ int vcdec_check_stream(const void *data, size_t len)
             uint8_t profile = p[i + 4];
             if (profile != 66 && profile != 77 && profile != 100) return VCDEC_UNSUPPORTED;
         }
+        if ((p[i + 3] & 31) >= 1 && (p[i + 3] & 31) <= 5) break;   /* (0.4.20) a slice: an access unit's SPS comes before
+                                                                       it, so the rest of the picture isn't read */
         i += 2;
     }
     return VCDEC_OK;

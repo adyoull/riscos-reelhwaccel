@@ -199,11 +199,31 @@ typedef struct {
     int x0, y0;
 } job_t;
 
-/* luma: samples [x, x+n) of the window (in one column), row y */
-static inline void luma_row(const job_t *j, int x, int n, int y)
+/* (0.1.23) where a column's piece starts: the column (its top) and the offset in it, worked out once a column, not
+   once a row (the division by 96 for 10-bit is a call to the library) */
+typedef struct { const uint8_t *s; int off; } colpos;
+/* v / per and v % per for the four column widths, each a constant where it's divided: the compiler then multiplies by the
+   reciprocal (96, 48) or shifts (128, 64), with no call to the library's division (ARMv7-A has no divide instruction) */
+static inline unsigned div_per(unsigned v, int per)
 {
-    int sx = j->x0 + x, per = j->ten ? 96 : 128, off = sx % per;
-    const uint8_t *s = j->b + (size_t)(sx / per) * j->col + (size_t)(j->y0 + y) * 128;
+    return per == 128 ? v / 128u : per == 96 ? v / 96u : per == 64 ? v / 64u : v / 48u;
+}
+static inline int mod_per(int v, int per) { return (int)((unsigned)v - div_per((unsigned)v, per) * (unsigned)per); }
+
+static inline colpos col_at(const job_t *j, int sx, int per, size_t extra)
+{
+    colpos c;
+    unsigned q = div_per((unsigned)sx, per);
+    c.off = sx - (int)q * per;
+    c.s = j->b + (size_t)q * j->col + extra;
+    return c;
+}
+
+/* luma: samples [x, x+n) of the window (in the column at c), row y */
+static inline void luma_row(const job_t *j, colpos c, int x, int n, int y)
+{
+    int off = c.off;
+    const uint8_t *s = c.s + (size_t)(j->y0 + y) * 128;
     uint8_t *d = (uint8_t *)j->planes[0] + (size_t)y * (size_t)j->strides[0] + (size_t)x * (j->bits == 16 ? 2 : 1);
     if (j->way == HEVCDEC_CONV_PLD) __builtin_prefetch(s + PLD_AHEAD);
     if (!j->ten) { copy_n(d, s + off, n); return; }
@@ -220,11 +240,11 @@ static inline void luma_row(const job_t *j, int x, int n, int y)
     }
 }
 
-/* chroma: U,V pairs [x, x+n) of the window's (in one column), chroma row y */
-static inline void chroma_row(const job_t *j, int x, int n, int y)
+/* chroma: U,V pairs [x, x+n) of the window's (in the column at c), chroma row y */
+static inline void chroma_row(const job_t *j, colpos c, int x, int n, int y)
 {
-    int sx = j->x0 / 2 + x, per = j->ten ? 48 : 64, off = sx % per, bps = j->bits == 16 ? 2 : 1;
-    const uint8_t *s = j->b + (size_t)(sx / per) * j->col + j->c_off + (size_t)(j->y0 / 2 + y) * 128;
+    int off = c.off, bps = j->bits == 16 ? 2 : 1;
+    const uint8_t *s = c.s + (size_t)(j->y0 / 2 + y) * 128;
     uint8_t *u = (uint8_t *)j->planes[1] + (size_t)y * (size_t)j->strides[1] + (size_t)x * bps;
     uint8_t *v = (uint8_t *)j->planes[2] + (size_t)y * (size_t)j->strides[2] + (size_t)x * bps;
     if (j->way == HEVCDEC_CONV_PLD) __builtin_prefetch(s + PLD_AHEAD);
@@ -253,32 +273,34 @@ void hevcdec_conv(const uint8_t *b, size_t col, size_t c_off, int ten, void *con
     if (j.way == HEVCDEC_CONV_ROWS) {           /* row by row, each across every column */
         for (int y = 0; y < h; y++) {
             for (int x = 0, n; x < w; x += n) {
-                n = per - (x0 + x) % per;
+                n = per - mod_per(x0 + x, per);
                 if (n > w - x) n = w - x;
-                luma_row(&j, x, n, y);
+                luma_row(&j, col_at(&j, x0 + x, per, 0), x, n, y);
             }
             if (tick && (y & 63) == 63) tick(arg);
         }
         for (int y = 0; y < ch; y++) {
             for (int x = 0, n; x < cw; x += n) {
-                n = per / 2 - (x0 / 2 + x) % (per / 2);
+                n = per / 2 - mod_per(x0 / 2 + x, per / 2);
                 if (n > cw - x) n = cw - x;
-                chroma_row(&j, x, n, y);
+                chroma_row(&j, col_at(&j, x0 / 2 + x, per / 2, c_off), x, n, y);
             }
             if (tick && (y & 63) == 63) tick(arg);
         }
         return;
     }
     for (int x = 0, n; x < w; x += n) {         /* column by column: each column's rows in turn */
-        n = per - (x0 + x) % per;
+        n = per - mod_per(x0 + x, per);
         if (n > w - x) n = w - x;
-        for (int y = 0; y < h; y++) luma_row(&j, x, n, y);
+        colpos c = col_at(&j, x0 + x, per, 0);
+        for (int y = 0; y < h; y++) luma_row(&j, c, x, n, y);
         if (tick) tick(arg);
     }
     for (int x = 0, n; x < cw; x += n) {
-        n = per / 2 - (x0 / 2 + x) % (per / 2);
+        n = per / 2 - mod_per(x0 / 2 + x, per / 2);
         if (n > cw - x) n = cw - x;
-        for (int y = 0; y < ch; y++) chroma_row(&j, x, n, y);
+        colpos c = col_at(&j, x0 / 2 + x, per / 2, c_off);
+        for (int y = 0; y < ch; y++) chroma_row(&j, c, x, n, y);
         if (tick) tick(arg);
     }
 }
@@ -294,10 +316,10 @@ static inline uint8_t mean10(unsigned sum)
 }
 
 /* luma: output samples [ox, ox+n) (n of them within one column), output row oy */
-static void luma_half_row(const job_t *j, int ox, int n, int oy)
+static inline void luma_half_row(const job_t *j, colpos c, int ox, int n, int oy)
 {
-    int sx = j->x0 + 2 * ox, per = j->ten ? 96 : 128, off = sx % per;
-    const uint8_t *a = j->b + (size_t)(sx / per) * j->col + (size_t)(j->y0 + 2 * oy) * 128, *b = a + 128;
+    int off = c.off;
+    const uint8_t *a = c.s + (size_t)(j->y0 + 2 * oy) * 128, *b = a + 128;
     uint8_t *d = (uint8_t *)j->planes[0] + (size_t)oy * (size_t)j->strides[0] + (size_t)ox;
     int i = 0;
     if (!j->ten) {
@@ -329,11 +351,11 @@ static void luma_half_row(const job_t *j, int ox, int n, int oy)
 }
 
 /* chroma: output U,V samples [ox, ox+n) (within one column), output chroma row oy */
-static void chroma_half_row(const job_t *j, int ox, int n, int oy)
+static inline void chroma_half_row(const job_t *j, colpos c, int ox, int n, int oy)
 {
-    int sx = j->x0 / 2 + 2 * ox, per = j->ten ? 48 : 64, off = sx % per;
+    int off = c.off;
     const int sy = j->y0 / 2 + 2 * oy;          /* (the frame's last chroma row: no row below it to read) */
-    const uint8_t *a = j->b + (size_t)(sx / per) * j->col + j->c_off + (size_t)sy * 128,
+    const uint8_t *a = c.s + (size_t)sy * 128,
                   *b = (size_t)sy + 1 < j->c_off / 256 ? a + 128 : a;
     uint8_t *u = (uint8_t *)j->planes[1] + (size_t)oy * (size_t)j->strides[1] + (size_t)ox;
     uint8_t *v = (uint8_t *)j->planes[2] + (size_t)oy * (size_t)j->strides[2] + (size_t)ox;
@@ -395,32 +417,34 @@ void hevcdec_conv_half(const uint8_t *b, size_t col, size_t c_off, int ten, uint
                                                    best), the source read a column's piece at a time */
         for (int y = 0; y < oh; y++) {
             for (int x = 0, n; x < ow; x += n) {
-                n = (per - (x0 + 2 * x) % per) / 2;
+                n = (per - mod_per(x0 + 2 * x, per)) / 2;
                 if (n > ow - x) n = ow - x;
-                luma_half_row(&j, x, n, y);
+                luma_half_row(&j, col_at(&j, x0 + 2 * x, per, 0), x, n, y);
             }
             if (tick && (y & 63) == 63) tick(arg);
         }
         for (int y = 0; y < ch; y++) {
             for (int x = 0, n; x < cw; x += n) {
-                n = (per / 2 - (x0 / 2 + 2 * x) % (per / 2)) / 2;
+                n = (per / 2 - mod_per(x0 / 2 + 2 * x, per / 2)) / 2;
                 if (n > cw - x) n = cw - x;
-                chroma_half_row(&j, x, n, y);
+                chroma_half_row(&j, col_at(&j, x0 / 2 + 2 * x, per / 2, c_off), x, n, y);
             }
             if (tick && (y & 63) == 63) tick(arg);
         }
         return;
     }
     for (int x = 0, n; x < ow; x += n) {        /* (x0 even: a column's samples pair up within it) */
-        n = (per - (x0 + 2 * x) % per) / 2;
+        n = (per - mod_per(x0 + 2 * x, per)) / 2;
         if (n > ow - x) n = ow - x;
-        for (int y = 0; y < oh; y++) luma_half_row(&j, x, n, y);
+        colpos c = col_at(&j, x0 + 2 * x, per, 0);
+        for (int y = 0; y < oh; y++) luma_half_row(&j, c, x, n, y);
         if (tick) tick(arg);
     }
     for (int x = 0, n; x < cw; x += n) {        /* (x0 a multiple of 4: so do chroma's) */
-        n = (per / 2 - (x0 / 2 + 2 * x) % (per / 2)) / 2;
+        n = (per / 2 - mod_per(x0 / 2 + 2 * x, per / 2)) / 2;
         if (n > cw - x) n = cw - x;
-        for (int y = 0; y < ch; y++) chroma_half_row(&j, x, n, y);
+        colpos c = col_at(&j, x0 / 2 + 2 * x, per / 2, c_off);
+        for (int y = 0; y < ch; y++) chroma_half_row(&j, c, x, n, y);
         if (tick) tick(arg);
     }
 }

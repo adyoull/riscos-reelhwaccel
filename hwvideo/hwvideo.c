@@ -108,6 +108,7 @@ int hwv_not_core0(char *err, size_t n) { return not_core0(err, n); }
 static hwvideo_frame *live_coda;                /* (0.7) frames given out and not released (hwvideo_frame_find): coda's,
                                                    and (0.11) vcdec's */
 static void rgb_tick(void);                     /* (0.7.1) */
+static hwvideo_frame *spare_frame;              /* (0.15) hwvideo_receive's, kept from an empty poll */
 static void frame_release_(hwvideo_frame *f);   /* (0.10) on core 0 */
 
 void hwvideo_config_init(hwvideo_config *c)
@@ -355,6 +356,7 @@ void hwvideo_close_all(void)
     hwv_show_shutdown();                /* (0.13) the GPU's imports let go, RISC3D closed */
     while (open_list) hwvideo_close(open_list);
     coda_release_kept();                /* (hwvideo 0.4) the VPU's firmware left running, and memory kept */
+    free(spare_frame); spare_frame = NULL;
 }
 
 const char *hwvideo_error(const hwvideo *d)
@@ -446,6 +448,18 @@ int hwvideo_skip(hwvideo *d, int mode)
     return HWVIDEO_OK;
 }
 
+/* (0.15) one frame structure kept back from an empty poll, so a program polling (or catching up) doesn't make and free
+   one each time */
+static hwvideo_frame *frame_new(void)
+{
+    hwvideo_frame *f = spare_frame;
+    if (!f) return calloc(1, sizeof *f);
+    spare_frame = NULL;
+    memset(f, 0, sizeof *f);
+    return f;
+}
+static void frame_spare(hwvideo_frame *f) { if (spare_frame) free(f); else spare_frame = f; }
+
 int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
 {
     uint32_t t0 = 0;
@@ -454,7 +468,7 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
     if (not_stream(d)) return HWVIDEO_EINVAL;
     rgb_tick();
     for (;;) {
-        hwvideo_frame *f = calloc(1, sizeof *f);
+        hwvideo_frame *f = frame_new();
         vcdec_picture pic;
         int r, layout = HWVIDEO_LAYOUT_I420;
         if (!f) { snprintf(d->err, sizeof d->err, "out of memory"); return HWVIDEO_ERROR; }
@@ -465,9 +479,9 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
                 memset(&t, 0, sizeof t);
                 hv_swi(OS_ReadMonotonicTime, &t);
                 if (!timed) { t0 = (uint32_t)t.r[0]; timed = 1; }
-                if ((uint32_t)t.r[0] - t0 < CATCH_UP_CS && coda_wait(d->cd, CATCH_UP_CS - ((uint32_t)t.r[0] - t0))) { free(f); continue; }
+                if ((uint32_t)t.r[0] - t0 < CATCH_UP_CS && coda_wait(d->cd, CATCH_UP_CS - ((uint32_t)t.r[0] - t0))) { frame_spare(f); continue; }
             }
-            if (r != HWVIDEO_OK) { free(f); return r; }
+            if (r != HWVIDEO_OK) { frame_spare(f); return r; }
             f->cd = d->cd; f->cbuf = cp.buf;
             for (int i = 0; i < 3; i++) f->phys[i] = cp.phys[i];
             for (int i = 0; i < 3; i++) { f->p[i] = (uint8_t *)cp.planes[i]; f->s[i] = cp.strides[i]; }
@@ -480,7 +494,7 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
             f->live_next = live_coda; live_coda = f;
         } else if (d->v4) {
             v4l2dec_picture vp;
-            if ((r = v4l2dec_receive(d->v4, &vp)) != HWVIDEO_OK) { free(f); return r; }
+            if ((r = v4l2dec_receive(d->v4, &vp)) != HWVIDEO_OK) { frame_spare(f); return r; }
             f->vset = vp.set; f->vidx = vp.index;
             for (int i = 0; i < 3; i++) { f->p[i] = (uint8_t *)vp.planes[i]; f->s[i] = vp.strides[i]; }
             pic.width = vp.width; pic.height = vp.height; pic.pts = vp.pts;
@@ -489,7 +503,7 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
             f->backend = HWVIDEO_BACKEND_V4L2;
         } else {
             r = vcdec_receive_hold(d->vc, &pic, f->p, f->s, &f->hold);
-            if (r != VCDEC_OK) { free(f); return from_vcdec(r); }
+            if (r != VCDEC_OK) { frame_spare(f); return from_vcdec(r); }
             f->backend = HWVIDEO_BACKEND_VCDEC;
             if (pic.flags & VCDEC_PIC_NV12) layout = HWVIDEO_LAYOUT_NV12;   /* (0.11) */
             f->live_next = live_coda; live_coda = f;

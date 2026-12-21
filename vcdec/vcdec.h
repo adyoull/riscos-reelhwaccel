@@ -44,7 +44,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VCDEC_VERSION "0.4.19"
+#define VCDEC_VERSION "0.4.20"
 
 /* results */
 #define VCDEC_OK           0

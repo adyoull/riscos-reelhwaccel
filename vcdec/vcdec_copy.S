@@ -108,11 +108,8 @@ copy_ldm8:
         .size   copy_ldm8, . - copy_ldm8
 
         .type   copy_neon, %function
-copy_neon:
-        orr     r12, r0, r1
-        tst     r12, #3
-        bne     copy_tail
-        subs    r2, r2, #64
+copy_neon:                              @ (0.4.20: any alignment: VLD1.8/VST1.8 without an alignment
+        subs    r2, r2, #64             @  qualifier take it, so unaligned rows aren't copied a byte at a time)
         blt     2f
 1:      vld1.8  {d0-d3}, [r1]!
         vld1.8  {d4-d7}, [r1]!
@@ -120,7 +117,13 @@ copy_neon:
         vst1.8  {d4-d7}, [r0]!
         subs    r2, r2, #64
         bge     1b
-2:      add     r2, r2, #64
+2:      adds    r2, r2, #48             @ (0.4.20) then 16 at a time
+        blt     4f
+3:      vld1.8  {d0-d1}, [r1]!
+        vst1.8  {d0-d1}, [r0]!
+        subs    r2, r2, #16
+        bge     3b
+4:      add     r2, r2, #16
         b       copy_tail
         .size   copy_neon, . - copy_neon
 

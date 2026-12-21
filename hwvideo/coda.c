@@ -149,6 +149,7 @@ struct coda {
     uint32_t ccm, anatop, src, vpu;
     uint32_t gate_was;
     int gate_ours, running, dead, closed, held;
+    int skip_bits_env;                         /* (0.15) ReelHWAccel$CODASkipBits as read at the open, or -1 */
     buf_t code, temp, bb, work, para, slice, fb[MAX_FRAMES], out[MAX_OUT];
     int nout, out_state[MAX_OUT];           /* 0 free, 1 ready (not yet received), 2 held, 3 the rotator's (a run under way) */
     int64_t out_pts[MAX_OUT];
@@ -690,6 +691,10 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
     if (width > 1920 || height > 1088) { snprintf(why, whylen, "%dx%d: at most 1920x1088", width, height); return HWVIDEO_UNSUPPORTED; }
     if (!(c = calloc(1, sizeof *c))) { snprintf(why, whylen, "out of memory"); return HWVIDEO_ERROR; }
     c->log = log; c->log_handle = log_handle;
+    {
+        const char *v = getenv("ReelHWAccel$CODASkipBits");
+        c->skip_bits_env = v && *v >= '0' && *v <= '3' ? *v - '0' : -1;
+    }
     c->w = width; c->h = height;
     c->nout = out_buffers < 2 ? 2 : out_buffers > MAX_OUT ? MAX_OUT : out_buffers;
     c->display_prev = -1;
@@ -921,7 +926,8 @@ static uint32_t skip_bits(const coda *c)
     const char *v;
     if (c->skip == CODA_SKIP_NONKEY) return SKIP_MODE_NONKEY;
     if (c->skip != CODA_SKIP_NONREF) return 0;
-    if ((v = getenv("ReelHWAccel$CODASkipBits")) != NULL && *v >= '0' && *v <= '3') return (uint32_t)(*v - '0');
+    if (c->skip_bits_env >= 0) return (uint32_t)c->skip_bits_env;   /* ((0.15) read at the open, not every run) */
+    (void)v;
     return SKIP_MODE_NONREF;
 }
 
