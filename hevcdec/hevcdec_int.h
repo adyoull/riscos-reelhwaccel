@@ -38,6 +38,8 @@ struct hevcdec_frame {
     int clean_all_cores;                 /* (0.1.18) the clean since the block wrote it was by address (every core) */
     size_t p_col, p_coff;
     int p_ten, p_w, p_h;
+    uint32_t gen, b_col, b_coff;         /* (0.1.22) which buffer made, and its geometry then (hevcdec_frame_buffer) */
+    int b_ten;
 };
 
 struct hevcdec {

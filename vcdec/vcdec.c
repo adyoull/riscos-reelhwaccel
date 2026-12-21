@@ -94,6 +94,7 @@ typedef struct {                           /* a picture (or the EOS) that has co
     uint64_t pts;
     uint32_t offsets[3], pitch[3];         /* where its planes are in the buffer */
     int width, height;                     /* visible */
+    int nv12;                              /* (0.4.17) planes 0 Y, 1 UV interleaved; 2 unused */
 } held_t;
 
 struct vcdec {
@@ -111,6 +112,11 @@ struct vcdec {
     uint32_t out_cap[MAX_OUT], out_need;
     int out_state[MAX_OUT];
     uint32_t out_area[MAX_OUT];            /* each pool buffer's dynamic area number */
+    uint32_t out_phys[MAX_OUT], out_gen[MAX_OUT];   /* (0.4.17) a pool buffer's physical start, and which one made */
+    int out_uncached[MAX_OUT];
+    uint32_t out_enc;                      /* (0.4.17) ENC_I420, or ENC_NV12 (VCDEC_OUT_NV12) */
+    uint8_t *uv_tmp;                       /* (0.4.17) an NV12 picture's UV rows, split into U and V by vcdec_receive */
+    size_t uv_tmp_size;
     int out_pool[MAX_OUT];                 /* the buffer is in a pool (else PCI memory) */
     int use_pool;                          /* new buffers in pools (cleared on falling back to PCI memory) */
     int pool_only;                         /* VCDEC_OUT_PMP: no falling back */
@@ -211,7 +217,13 @@ static int out_alloc(vcdec *d, int i, uint32_t size)
 {
     out_free(d, i);
     if (d->use_pool) {
-        if ((d->out_buf[i] = vcm_pmp_alloc(&d->m, size, &d->out_area[i], VCM_POOL_LOG | (d->pool_uncached ? VCM_POOL_UNCACHED : 0))) != NULL) d->out_pool[i] = 1;
+        if ((d->out_buf[i] = vcm_pmp_alloc(&d->m, size, &d->out_area[i], VCM_POOL_LOG | (d->pool_uncached ? VCM_POOL_UNCACHED : 0))) != NULL) {
+            static uint32_t gen;
+            d->out_pool[i] = 1;
+            d->out_phys[i] = d->m.pmp_phys;
+            d->out_gen[i] = ++gen;
+            d->out_uncached[i] = d->pool_uncached;
+        }
         else if (pool_fallback(d)) return -1;
     }
     if (!d->out_buf[i] && !(d->out_buf[i] = vcm_pci_alloc(&d->m, size))) {
@@ -280,7 +292,13 @@ static void handle_msg(vcdec *d, uint32_t got)
             p->length = b->length;
             p->flags = b->flags;
             p->pts = b->pts;
-            if (b->planes == 3 && b->pitch[0]) {
+            p->nv12 = d->out_enc == ENC_NV12;
+            if (p->nv12 && b->planes == 2 && b->pitch[0]) {   /* (0.4.17) */
+                for (int i = 0; i < 2; i++) { p->offsets[i] = b->offsets[i]; p->pitch[i] = b->pitch[i]; }
+            } else if (p->nv12) {          /* MMAL's NV12: Y, then the UV rows at the same pitch */
+                p->offsets[0] = 0; p->pitch[0] = w;
+                p->offsets[1] = w * rows; p->pitch[1] = w;
+            } else if (b->planes == 3 && b->pitch[0]) {
                 for (int i = 0; i < 3; i++) { p->offsets[i] = b->offsets[i]; p->pitch[i] = b->pitch[i]; }
             } else {                       /* MMAL's I420: planes one after another */
                 p->offsets[0] = 0; p->pitch[0] = w;
@@ -344,7 +362,7 @@ static void handle_msg(vcdec *d, uint32_t got)
             vcm_logf(&d->m, "Format changed: %ux%u (crop %dx%d), buffers %u x %u bytes", (unsigned)fc.video.width,
                   (unsigned)fc.video.height, (int)fc.video.crop[2], (int)fc.video.crop[3],
                   (unsigned)fc.buffer_num_recommended, (unsigned)fc.buffer_size_recommended);
-            if (fc.format.encoding == d->out_info.format.encoding && fc.video.width == d->out_info.video.width &&
+            if ((fc.format.encoding == d->out_info.format.encoding || d->out_enc == ENC_NV12) && fc.video.width == d->out_info.video.width &&
                 fc.video.height == d->out_info.video.height && fc.buffer_size_min <= d->out_need) {
                 /* the format set already: only the visible size, and the buffers */
                 d->out_info.video.crop[2] = fc.video.crop[2];
@@ -418,6 +436,7 @@ static int do_reformat(vcdec *d)
     d->out_on = 0;
     for (int i = 0; i < d->nout; i++) if (d->out_state[i] == OB_VC) d->out_state[i] = OB_FREE;
     d->out_info.format = fc->format;
+    d->out_info.format.encoding = d->out_enc;   /* (0.4.17: ours, NV12 or I420, whatever the event says) */
     d->out_info.video = fc->video;
     d->out_info.port.buffer_num = d->nout;
     d->out_info.port.buffer_size = fc->buffer_size_recommended > fc->buffer_size_min ?
@@ -488,7 +507,7 @@ static int create_component(vcdec *d)
     d->in_info.port.buffer_size = IN_SIZE;
     if (vcm_port_set(&d->m, PORT_INPUT, &d->in_info, "Input format")) return -1;
     d->out_info.format.type = ES_VIDEO;
-    d->out_info.format.encoding = ENC_I420;
+    d->out_info.format.encoding = d->out_enc;
     d->out_info.video.width = ((uint32_t)d->cfg.width + 31) & ~31u;
     d->out_info.video.height = ((uint32_t)d->cfg.height + 15) & ~15u;
     d->out_info.video.crop[0] = d->out_info.video.crop[1] = 0;
@@ -613,6 +632,7 @@ int vcdec_open(vcdec **out, const vcdec_config *c)
     d->use_pool = !(c->flags & VCDEC_OUT_PCI);
     d->pool_only = d->use_pool && (c->flags & VCDEC_OUT_PMP);
     d->pool_uncached = (c->flags & VCDEC_OUT_UNCACHED) != 0;
+    d->out_enc = c->flags & VCDEC_OUT_NV12 ? ENC_NV12 : ENC_I420;
     if (d->copy_way == 2 && !d->use_pool)
         vcm_logf(&d->m, "NEON is only used in USR mode: pictures from PCI memory are copied by LDM 8 instead");
     vcm_logf(&d->m, "vcdec %s: %dx%d; the VideoCore has %u MB (gpu_mem); pictures copied out by %s", VCDEC_VERSION, c->width,
@@ -693,6 +713,7 @@ void vcdec_close(vcdec *d)
    they've gone) and the structure */
 static void free_all(vcdec *d)
 {
+    free(d->uv_tmp);
     vcm_free_stub(&d->m);
     live_remove(d);
     free(d);
@@ -905,7 +926,7 @@ static void fill_info(const held_t *p, vcdec_picture *pic)
     pic->height = p->height;
     pic->pts = (int64_t)p->pts;
     pic->flags = (p->flags & FLAG_KEYFRAME ? VCDEC_PIC_KEYFRAME : 0) |
-                 (p->flags & FLAG_DISCONTINUITY ? VCDEC_PIC_DISCONTINUITY : 0);
+                 (p->flags & FLAG_DISCONTINUITY ? VCDEC_PIC_DISCONTINUITY : 0) | (p->nv12 ? VCDEC_PIC_NV12 : 0);
 }
 
 int vcdec_peek(vcdec *d, vcdec_picture *pic)
@@ -943,8 +964,23 @@ static void copy_picture(vcdec *d, const held_t *p, uint8_t *const planes[3], co
     picture_cache(d, p);
     t1 = vcm_now_cs();
     vcdec_copy_rows(planes[0], strides[0], b + p->offsets[0], (int)p->pitch[0], p->width, p->height, mode);
-    vcdec_copy_rows(planes[1], strides[1], b + p->offsets[1], (int)p->pitch[1], cw, ch, mode);
-    vcdec_copy_rows(planes[2], strides[2], b + p->offsets[2], (int)p->pitch[2], cw, ch, mode);
+    if (p->nv12) {                         /* (0.4.17) the UV rows out, then split into U and V */
+        size_t need = (size_t)cw * 2 * (size_t)ch;
+        if (need > d->uv_tmp_size) {
+            uint8_t *t = realloc(d->uv_tmp, need);
+            if (!t) { d->stats.cs_copy += vcm_now_cs() - t1; return; }
+            d->uv_tmp = t; d->uv_tmp_size = need;
+        }
+        vcdec_copy_rows(d->uv_tmp, cw * 2, b + p->offsets[1], (int)p->pitch[1], cw * 2, ch, mode);
+        for (int y = 0; y < ch; y++) {
+            const uint8_t *s = d->uv_tmp + (size_t)y * (size_t)cw * 2;
+            uint8_t *u = planes[1] + (size_t)y * (size_t)strides[1], *v = planes[2] + (size_t)y * (size_t)strides[2];
+            for (int x = 0; x < cw; x++) { u[x] = s[2 * x]; v[x] = s[2 * x + 1]; }
+        }
+    } else {
+        vcdec_copy_rows(planes[1], strides[1], b + p->offsets[1], (int)p->pitch[1], cw, ch, mode);
+        vcdec_copy_rows(planes[2], strides[2], b + p->offsets[2], (int)p->pitch[2], cw, ch, mode);
+    }
     d->stats.cs_copy += vcm_now_cs() - t1;
 }
 
@@ -965,6 +1001,9 @@ int vcdec_copy_benchmark(vcdec *d, unsigned way, int reps, uint8_t *const planes
 static int layout_bad(const held_t *p)
 {
     int cw = (p->width + 1) / 2, ch = (p->height + 1) / 2;
+    if (p->nv12)                           /* (0.4.17) Y, then UV rows of 2 x cw bytes */
+        return (uint32_t)p->width > p->pitch[0] || (uint32_t)(2 * cw) > p->pitch[1] ||
+               p->offsets[0] + p->pitch[0] * (uint32_t)p->height > p->length || p->offsets[1] + p->pitch[1] * (uint32_t)ch > p->length;
     return (uint32_t)p->width > p->pitch[0] || (uint32_t)cw > p->pitch[1] || (uint32_t)cw > p->pitch[2] ||
            p->offsets[0] + p->pitch[0] * (uint32_t)p->height > p->length ||
            p->offsets[1] + p->pitch[1] * (uint32_t)ch > p->length || p->offsets[2] + p->pitch[2] * (uint32_t)ch > p->length;
@@ -990,8 +1029,8 @@ int vcdec_receive_hold(vcdec *d, vcdec_picture *pic, uint8_t *planes[3], int str
     picture_cache(d, p);
     if (pic) fill_info(p, pic);
     for (int i = 0; i < 3; i++) {
-        planes[i] = d->out_buf[k] + p->offsets[i];
-        strides[i] = (int)p->pitch[i];
+        planes[i] = i == 2 && p->nv12 ? NULL : d->out_buf[k] + p->offsets[i];   /* (0.4.17: NV12, two planes) */
+        strides[i] = i == 2 && p->nv12 ? 0 : (int)p->pitch[i];
     }
     h = &d->holds[k];
     h->d = d; h->buf = k; h->live = 1;
@@ -1003,6 +1042,21 @@ int vcdec_receive_hold(vcdec *d, vcdec_picture *pic, uint8_t *planes[3], int str
     d->stats.pictures++;
     d->stats.holds++;
     *hold = h;
+    return VCDEC_OK;
+}
+
+int vcdec_hold_buffer(const vcdec_hold *h, vcdec_buffer *b)
+{
+    const vcdec *d;
+    int k;
+    if (!h || !h->live || !b) return VCDEC_EINVAL;
+    d = h->d; k = h->buf;
+    if (!d->out_pool[k]) return VCDEC_UNSUPPORTED;
+    b->base = d->out_buf[k];
+    b->size = (d->out_cap[k] + 4095) & ~4095u;
+    b->phys = d->out_phys[k];
+    b->id = d->out_gen[k];
+    b->cached = !d->out_uncached[k];
     return VCDEC_OK;
 }
 

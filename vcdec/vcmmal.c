@@ -242,6 +242,7 @@ void *vcm_pmp_alloc(vcm *m, uint32_t size, uint32_t *area_out, unsigned flags)
             m->pmp_svc = 1;
         }
     }
+    m->pmp_phys = phys[0];
     if (flags & VCM_POOL_LOG)
         vcm_logf(m, "A picture buffer in a Physical Memory Pool: area %u, %u pages at &%08X, physical &%08X, %s",
                  (unsigned)*area_out, (unsigned)pages, (unsigned)(uintptr_t)base, (unsigned)phys[0],

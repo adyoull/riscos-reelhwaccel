@@ -80,7 +80,11 @@ another program to use (to import it into the GPU, say). It writes:
   file_yuv  the picture as plain I420, to check a conversion against
 Delete file to give the picture back. Otherwise it's given back after
 600 seconds, or after HWVTest$HoldSecs if set. Run it in its own task
-window while the other program runs. Only the ARMX6's frames say
-where their buffer is, for now.
+window while the other program runs. (0.1.21) It works on the Pi too
+(the VideoCore's frames). With -N the Pi gives NV12 frames: layout NV12,
+u_offset and u_stride are then the interleaved UV plane, v_ 0.
+
+  -N  (0.1.21) NV12 frames asked for (the Pi 4's GPU reads NV12, not
+      I420); the checks still compare I420, converted.
 
 Part of riscos-reelhwaccel. GPL version 2.

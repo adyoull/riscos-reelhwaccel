@@ -173,6 +173,13 @@ static int hq_val[16], nhq, hold_max = 1, hold_refused, hold_copied;
 /* a held picture as the fake made it */
 static int held_right(uint8_t *const hp[3], const int hs[3], uint8_t val)
 {
+    if (!hp[2]) {                                /* (0.4.17) NV12: Y, then U and V side by side */
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) if (hp[0][y * hs[0] + x] != val) return 0;
+        for (int y = 0; y < CH; y++)
+            for (int x = 0; x < CW; x++)
+                if (hp[1][y * hs[1] + 2 * x] != (uint8_t)(val + 1) || hp[1][y * hs[1] + 2 * x + 1] != (uint8_t)(val + 2)) return 0;
+        return hs[2] == 0;
+    }
     for (int i = 0; i < 3; i++)
         for (int y = 0; y < (i ? CH : H); y++)
             for (int x = 0; x < (i ? CW : W); x++)
@@ -183,6 +190,7 @@ static int held_right(uint8_t *const hp[3], const int hs[3], uint8_t val)
 /* every picture ready, held (up to hold_max at once: at that, the oldest
    released before the next is taken; each one still held checked
    unchanged); refused ones copied */
+static int nv12_seen;                            /* (0.4.17) held pictures flagged NV12, with no third plane */
 static int take_hold(vcdec *d)
 {
     vcdec_picture p;
@@ -211,6 +219,7 @@ static int take_hold(vcdec *d)
         {
             int f = (int)(p.pts / 40000);
             if (!h || p.width != W || p.height != H || !held_right(hp, hs, mp4_val(f))) wrong_pics++;
+            if ((p.flags & VCDEC_PIC_NV12) && !hp[2]) nv12_seen++;
             if (ngot < 64) got[ngot++] = f;
             hq[nhq] = h; hq_y[nhq] = hp[0]; hq_val[nhq] = mp4_val(f); nhq++;
             for (int i = 0; i < nhq; i++)        /* (the ones still held: not written over) */
@@ -918,6 +927,37 @@ int main(int argc, char **argv)
     whole(VCDEC_SYNC_RECEIVE, 1, 0, 0, "whole, receives waited for");
     whole(0, 1, 1, 3, "whole, unaligned planes");
     whole(0, 0, 2, 1, "whole, odd strides");
+    whole(VCDEC_OUT_NV12, 0, 0, 0, "whole, NV12 (copied out as I420)");
+    whole(VCDEC_OUT_NV12, 1, 1, 3, "whole, NV12, receives late, unaligned planes");
+    {   /* (0.4.17) NV12 held: two planes, said by the flag; where the buffer is */
+        vcdec_picture pp;
+        vcdec_buffer vb, vb2;
+        uint32_t id1 = 0;
+        d = open70(VCDEC_OUT_NV12);
+        setup_planes(0, 0);
+        ngot = wrong_pics = hold_refused = hold_copied = nhq = nv12_seen = 0; hold_max = 1;
+        r = feed_hold(d, 0, 12, 1);
+        CHECK(r == VCDEC_EOF && got_is(0, 12) && !wrong_pics && !hold_refused && nhq == 1 && nv12_seen == 12 && out_nv12, "NV12 held: %d, %d pictures (%d wrong), %d refused",
+              r, ngot, wrong_pics, hold_refused);
+        CHECK(nhq == 1 && vcdec_hold_buffer(hq[0], &vb) == VCDEC_OK && vb.base && !((uintptr_t)vb.base & 4095) && !(vb.size & 4095) &&
+              hq_y[0] >= (uint8_t *)vb.base && hq_y[0] + W < (uint8_t *)vb.base + vb.size && vb.phys && !(vb.phys & 4095) && vb.id && vb.cached,
+              "vcdec_hold_buffer: base %p size %u phys &%X id %u cached %d (Y at %p)", vb.base, (unsigned)vb.size, (unsigned)vb.phys,
+              (unsigned)vb.id, vb.cached, nhq ? (void *)hq_y[0] : NULL);
+        id1 = vb.id;
+        CHECK(vcdec_hold_buffer(NULL, &vb2) == VCDEC_EINVAL, "vcdec_hold_buffer: no hold");
+        release_all();
+        close70(d, "NV12 held");
+        d = open70(VCDEC_OUT_NV12 | VCDEC_OUT_UNCACHED);
+        setup_planes(0, 0);
+        ngot = wrong_pics = hold_refused = hold_copied = nhq = 0; hold_max = 1;
+        r = feed_hold(d, 0, 6, 0);
+        for (int i = 0; i < 50 && !nhq; i++) take_hold(d);
+        CHECK(nhq == 1 && vcdec_hold_buffer(hq[0], &vb2) == VCDEC_OK && vb2.id != id1 && !vb2.cached,
+              "vcdec_hold_buffer, uncached, a new decoder: id %u (was %u), cached %d", nhq ? (unsigned)vb2.id : 0u, (unsigned)id1, vb2.cached);
+        if (nhq && vcdec_peek(d, &pp) == VCDEC_OK) {}
+        release_all();
+        close70(d, "NV12 held, uncached");
+    }
 
     /* ---- 0.4's defaults: a cached pool, LDM 8; PCI memory and LDM 4 asked for ---- */
     d = open70(0);

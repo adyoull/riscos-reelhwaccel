@@ -36,6 +36,9 @@ const char *hevcdec_error(const hevcdec *d) { (void)d; return ""; }
 void hevcdec_get_stats(const hevcdec *d, hevcdec_stats *s) { (void)d; memset(s, 0, sizeof *s); s->cs_wait = 7; }
 hevcdec *hevcdec_frame_decoder(const hevcdec_frame *f) { (void)f; return &the_hd; }
 int hevcdec_frame_done(hevcdec *d, const hevcdec_frame *f) { (void)d; return f->done; }
+int hevcdec_frame_buffer(const hevcdec_frame *f, hevcdec_buffer *b)   /* (hwvideo 0.11) a SAND frame's buffer */
+{ memset(b, 0, sizeof *b); b->base = (void *)0x20400000; b->size = 0x300000; b->phys = 0x08000000; b->id = 77 + (f->x & 1);
+  b->cached = 1; b->col_stride = 1632 * 128; b->c_off = 1088 * 128; b->ten = hd_depth == 10; return HEVCDEC_OK; }
 int hevcdec_frame_prepare(hevcdec *d, const hevcdec_frame *f) { (void)d; if (f->done) ((hevcdec_frame *)f)->prepared_by_dec++; return f->done; }
 #define WIN(f) ((hevcdec_frame *)(f))->x = x, ((hevcdec_frame *)(f))->y = y, ((hevcdec_frame *)(f))->w = w, ((hevcdec_frame *)(f))->h = h
 int hevcdec_frame_to_i420(hevcdec *d, const hevcdec_frame *f, uint8_t *const p[3], const int s[3], int x, int y, int w, int h)
@@ -161,7 +164,7 @@ static void decoding(void)
     setup_planes(0, 0);
     ngot = wrong_pics = 0;
     r = hwvideo_open(&d, &c);
-    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.10: vcdec"), "open: %d %s", r, hwvideo_open_error());
+    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.11: vcdec"), "open: %d %s", r, hwvideo_open_error());
     if (!d) return;
     r = hv_feed(d, 1);
     hwvideo_get_stats(d, &s);
@@ -233,11 +236,57 @@ static void decoding(void)
         }
         hwvideo_close_all();                 /* (as at exit) */
         CHECK(f && hwvideo_frame_to_i420(f, planes, strides) == HWVIDEO_OK && picture_right(mp4_val(0)), "held past close");
-        { hwvideo_buffer hb; CHECK(!f || hwvideo_frame_buffer(f, &hb) == HWVIDEO_UNSUPPORTED, "(0.9) a vcdec frame's buffer given"); }
+        {   /* (0.11) a vcdec frame's buffer: its pool, I420, the planes inside it (held past close too) */
+            hwvideo_buffer hb;
+            const uint8_t *pp[3]; int ps[3];
+            CHECK(f && hwvideo_frame_buffer(f, &hb) == HWVIDEO_OK && hwvideo_frame_planes(f, pp, ps) == HWVIDEO_OK && hb.layout == HWVIDEO_LAYOUT_I420 &&
+                  !((uintptr_t)hb.base & 4095) && !(hb.size & 4095) && hb.phys && hb.id && pp[0] == (const uint8_t *)hb.base + hb.offset[0] &&
+                  pp[1] == (const uint8_t *)hb.base + hb.offset[1] && pp[2] == (const uint8_t *)hb.base + hb.offset[2] &&
+                  hb.stride[0] == ps[0] && hb.stride[2] == ps[2] && hb.offset[2] + (uint32_t)hb.stride[2] * (H / 2) <= hb.size,
+                  "(0.11) a vcdec frame's buffer: layout %d base %p size %u phys &%X id %u", f ? hb.layout : 0, f ? hb.base : NULL,
+                  f ? (unsigned)hb.size : 0u, f ? (unsigned)hb.phys : 0u, f ? (unsigned)hb.id : 0u);
+        }
         hwvideo_frame_release(f);
     }
     mp4_mode = 0;
     cleaned("hwvideo held past close");
+
+    /* (0.11) NV12 frames asked for: the VideoCore's, two planes; converted to I420 right; the buffer says so */
+    reset_fake(); mp4_mode = 1;
+    c.layout = HWVIDEO_LAYOUT_NV12;
+    CHECK(hwvideo_open(&d, &c) == HWVIDEO_OK && out_nv12, "open, NV12: the VideoCore asked for NV12 (%d)", out_nv12);
+    c.layout = 0;
+    if (d) {
+        hwvideo_frame *f = NULL;
+        hwvideo_frame_info in;
+        hwvideo_caps k;
+        int kk = 0, spins = 0;
+        while (!f && spins++ < 1000) {
+            if (kk < 12 && hwvideo_send(d, aubuf, make_au(kk, 100), (int64_t)mp4_pts[kk] * 40000, (int64_t)kk * 40000,
+                                        kk % 6 == 0 ? HWVIDEO_KEYFRAME : 0) == HWVIDEO_OK) kk++;
+            hwvideo_receive(d, &f);
+        }
+        hwvideo_get_caps(d, &k);
+        CHECK(k.features & HWVIDEO_FEAT_NV12, "vcdec without HWVIDEO_FEAT_NV12");
+        if (f) {
+            hwvideo_buffer hb;
+            const uint8_t *pp[3]; int ps[3];
+            hwvideo_frame_info_get(f, &in);
+            CHECK(in.layout == HWVIDEO_LAYOUT_NV12 && hwvideo_frame_planes(f, pp, ps) == HWVIDEO_UNSUPPORTED,
+                  "NV12 frame: layout %d", in.layout);
+            CHECK(hwvideo_frame_to_i420(f, planes, strides) == HWVIDEO_OK && picture_right(mp4_val(0)), "NV12 frame to I420");
+            CHECK(hwvideo_frame_buffer(f, &hb) == HWVIDEO_OK && hb.layout == HWVIDEO_LAYOUT_NV12 && hb.offset[0] == 0 &&
+                  hb.stride[0] >= W && hb.offset[1] >= (uint32_t)hb.stride[0] * H && hb.stride[1] == hb.stride[0] && !hb.offset[2] &&
+                  !hb.stride[2] && ((const uint8_t *)hb.base)[hb.offset[1]] == (uint8_t)(mp4_val(0) + 1) &&
+                  ((const uint8_t *)hb.base)[hb.offset[1] + 1] == (uint8_t)(mp4_val(0) + 2),
+                  "NV12 frame's buffer: layout %d, Y +%u/%d, UV +%u/%d", hb.layout, (unsigned)hb.offset[0], hb.stride[0],
+                  (unsigned)hb.offset[1], hb.stride[1]);
+            hwvideo_frame_release(f);
+        } else CHECK(0, "NV12: no frame");
+        hwvideo_close(d);
+    }
+    mp4_mode = 0;
+    cleaned("hwvideo NV12");
 
     /* no VCHIQ: open says why */
     fake_no_vchiq = 1;
@@ -290,6 +339,14 @@ static void hevc_frames(void)
     CHECK(hwvideo_frame_to_i420(f, p, st) == HWVIDEO_OK && hf.i420_only == 1 &&
           hwvideo_frame_to_i420_half(f, p, st) == HWVIDEO_OK && hf.half_only == 1 && hf.w == 1920 && hf.h == 1080 &&
           hwvideo_frame_to_i420_16(f, p16, st) == HWVIDEO_OK && hf.i16_only == 1, "prepared conversions");
+    {   /* (0.11) its buffer: SAND30 (10-bit), the columns, the window */
+        hwvideo_buffer hb;
+        CHECK(hwvideo_frame_buffer(f, &hb) == HWVIDEO_OK && hb.layout == HWVIDEO_LAYOUT_SAND30 && hb.base == (void *)0x20400000 &&
+              hb.size == 0x300000 && hb.phys == 0x08000000 && hb.id == 77 && hb.cached && hb.offset[0] == 0 &&
+              hb.offset[1] == 1088 * 128 && hb.stride[0] == 1632 * 128 && hb.stride[1] == hb.stride[0] && hb.x == 4 && hb.y == 2,
+              "(0.11) an HEVC frame's buffer: layout %d, stride %d, UV +%u, window %d,%d", hb.layout, hb.stride[0], (unsigned)hb.offset[1],
+              hb.x, hb.y);
+    }
     hwvideo_frame_release(f);
     /* halving needs x a multiple of 4; 16-bit needs 10-bit */
     f = hwvideo_frame_from_hevcdec(&hf, 2, 0, 1920, 1080, 8, 0, 0);

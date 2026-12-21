@@ -841,6 +841,18 @@ int main(int argc, char **argv)
         int st[3] = { 0, 0, 0 };
         hevcdec_frame *f = hevcdec_frame_new(d);
         CHECK(f && hevcdec_frame_to_i420_16(d, f, p16, st, 0, 0, 2, 2) == HEVCDEC_UNSUPPORTED, "16-bit from an 8-bit decoder");
+        {   /* (0.1.22) where the frame's buffer is: whole pages, SAND128's geometry (384x288: three columns of 432 rows) */
+            hevcdec_buffer hb, hb2;
+            hevcdec_frame *f2 = hevcdec_frame_new(d);
+            CHECK(f && hevcdec_frame_buffer(f, &hb) == HEVCDEC_OK && hb.base && !((uintptr_t)hb.base & 4095) && !(hb.size & 4095) &&
+                  hb.size >= 3u * 128u * 432u && hb.phys && hb.id && hb.cached && !hb.ten && hb.c_off == 288u * 128u &&
+                  hb.col_stride == 432u * 128u && 2u * hb.col_stride + hb.c_off + 144u * 128u <= hb.size,
+                  "hevcdec_frame_buffer: base %p size %u phys &%X id %u cached %d col %u c_off %u", f ? hb.base : NULL, f ? (unsigned)hb.size : 0u,
+                  f ? (unsigned)hb.phys : 0u, f ? (unsigned)hb.id : 0u, f ? hb.cached : 0, f ? (unsigned)hb.col_stride : 0u, f ? (unsigned)hb.c_off : 0u);
+            CHECK(f2 && hevcdec_frame_buffer(f2, &hb2) == HEVCDEC_OK && hb2.id != hb.id && hb2.base != hb.base, "hevcdec_frame_buffer: a second frame");
+            CHECK(hevcdec_frame_buffer(NULL, &hb) == HEVCDEC_ERROR, "hevcdec_frame_buffer: no frame");
+            if (f2) hevcdec_frame_free(d, f2);
+        }
         if (f) {                                /* (0.1.10) windows checked (the frame: 384x288) */
             static uint8_t pl[3][384 * 288];
             uint8_t *p8[3] = { pl[0], pl[1], pl[2] };

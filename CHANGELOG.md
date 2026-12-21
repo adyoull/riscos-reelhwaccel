@@ -1,5 +1,35 @@
 # Changes
 
+## devkit 0.2.49 (r99): the Pi's frames for the GPU. hwvideo 0.11, vcdec 0.4.17 (NV12), hevcdec 0.1.22, HWVTest 0.1.21
+
+- **Why:** the owner's go (21 Dec) for the GPU YUV design. V3DRender 0.64 presents NV12 on the Pi 4 through the TFU, which can't read I420, and asked which layouts our Pi frames use. EtnaRender's kit 29 has already proved the ARMX6's route with real VPU frames.
+- **vcdec 0.4.17:**
+  - `VCDEC_OUT_NV12` (16384): the VideoCore writes NV12 (MMAL's `NV12`: Y, then the UV rows at the same pitch). `vcdec_receive_hold` then gives Y and UV as planes 0 and 1, plane 2 NULL, and flags the picture `VCDEC_PIC_NV12`. `vcdec_receive` still gives I420 (the UV rows copied out, then split).
+  - The encoding is kept as asked across format changes.
+  - `vcdec_hold_buffer(hold, &b)`: a held picture's whole buffer (base, size in whole pages, physical address, id, cached). Pools only; PCI memory is `VCDEC_UNSUPPORTED`.
+- **hevcdec 0.1.22:** `hevcdec_frame_buffer(f, &b)`: a frame's buffer (base, whole pages, physical address, id, cached), and its SAND geometry (column stride, where UV starts in a column, 10-bit or not). Native RISC OS only; under ROL it's `HEVCDEC_UNSUPPORTED` (see hevcdec_frame_export).
+- **hwvideo 0.11:**
+  - `hwvideo_config.layout`: `HWVIDEO_LAYOUT_NV12` asks for NV12 frames where the backend can (`HWVIDEO_FEAT_NV12`: vcdec). Frames say what they are in `info.layout`. The conversions take NV12 as before.
+  - `hwvideo_frame_buffer` answers for vcdec's frames (I420 or NV12) and hevcdec's (SAND128/SAND30: `stride[0]` the column stride, `offset[1]` UV's start in a column, `x`/`y` the window), as well as coda's.
+  - `hwvideo_buffer` gained `layout`, `x` and `y`, and `hwvideo_config` gained `layout`: **rebuild against the new header.**
+- **HWVTest 0.1.21:**
+  - `-N` asks for NV12;
+  - `-B` works on the Pi, and the hold file says the layout;
+  - fixed: an end of stream refused while the VideoCore's input is full is tried again (0.1.20 stopped there, so small clips failed on a Pi);
+  - the size, when no checksums give it, is taken as 1920×1080, not 1088. Opened at 1088, the VideoCore gave nothing for the 1080p clip on the Pi 4. Programs pass the stream's own size (FFmpeg's 1080), so they're not affected, but it's noted for vcdec.
+- **On the Pi 4 (native RISC OS, 21 Dec):**
+  - small, odd and hd were all within rounding of FFmpeg's, as I420 and as NV12;
+  - hd 1080p checked at 58.1 (I420) and 58.5 (NV12) a second; unread at 92.5 either way;
+  - held frames were NV12 too.
+  - `-B -N`: 1080p NV12 in a 3,133,440-byte cacheable pool, physical &02847000, Y stride 1920, UV at +2,088,960 (stride 1920). 426×240: Y stride 448, UV at +107,520.
+- **Tests:**
+  - the VideoCore fake writes NV12 when its output port is set to it;
+  - vcdec_test: whole decodes in NV12 copied out as I420, held NV12 pictures checked plane by plane, `vcdec_hold_buffer` cached and uncached, ids differing;
+  - hwvideo_test: NV12 frames through hwvideo, a vcdec frame's buffer matching its planes, an HEVC frame's SAND buffer;
+  - hevcdec_test: `hevcdec_frame_buffer` against the fake block's frame geometry.
+  - 11 mutants, all caught.
+- **Not run on the HEVC block:** hevcdec's buffer values are the ones the block itself is given.
+
 ## HWVTest 0.1.20 (r98): a VPU picture held for a GPU driver's test kit
 
 - **Why:** the owner gave the go (21 Dec) for the GPU YUV video design agreed by RISC3D, EtnaRender, riscos-mesa and V3DRender. EtnaRender's first 2D kit wants a real VPU buffer to import and present, and ReelHWAccel offered one.

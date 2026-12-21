@@ -55,6 +55,7 @@
 #define MMAL_MAGIC     FOURCC_LE('m', 'm', 'a', 'l')
 #define ENC_H264       FOURCC_LE('H', '2', '6', '4')
 #define ENC_I420       FOURCC_LE('I', '4', '2', '0')
+#define ENC_NV12       FOURCC_LE('N', 'V', '1', '2')   /* (vcdec 0.4.17) */
 #define EV_FORMAT_CHANGED FOURCC_LE('E', 'F', 'C', 'H')
 #define EV_ERROR       FOURCC_LE('E', 'R', 'R', 'O')
 
@@ -149,6 +150,7 @@ typedef struct vcm {
     char why[160];                         /* why a pool couldn't be had */
     uint32_t armop_cci;                    /* cached pools: the kernel's Cache_CleanInvalidateRange */
     int pmp_svc;                           /* a pool not readable in USR mode (OS_Memory 24) */
+    uint32_t pmp_phys;                     /* (0.4.17) the last pool made: its first page's physical address */
     int pool_stuck;                        /* a pool couldn't be removed: the RMA block (its handler) is kept */
     unsigned app_page_moves;               /* claims that moved the program's page at &8000 (contig.h) */
     /* (0.4.5) the VideoCore's shared memory service (vcm_smem_...): this

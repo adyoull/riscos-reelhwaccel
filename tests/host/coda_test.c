@@ -33,6 +33,7 @@ int vcdec_send(vcdec *d, const void *p, size_t n, int64_t a, int64_t b, unsigned
 int vcdec_send_eos(vcdec *d) { (void)d; return VCDEC_ERROR; }
 int vcdec_flush(vcdec *d) { (void)d; return VCDEC_ERROR; }
 int vcdec_receive_hold(vcdec *d, vcdec_picture *p, uint8_t *pl[3], int st[3], vcdec_hold **h) { (void)d; (void)p; (void)pl; (void)st; (void)h; return VCDEC_ERROR; }
+int vcdec_hold_buffer(const vcdec_hold *h, vcdec_buffer *b) { (void)h; (void)b; return VCDEC_UNSUPPORTED; }
 void vcdec_release(vcdec_hold *h) { (void)h; }
 
 /* ---- the fake machine ---- */
@@ -1646,7 +1647,7 @@ int main(void)
             if (f) fclose(f);
             for (int i = 0; i < nblk; i++)   /* (the buffer the file names: one of the fake's, at its physical address) */
                 if (blks[i].p && (uint32_t)(uintptr_t)blks[i].p == base && blks[i].phys == phys && blks[i].size >= size) found = 1;
-            CHECK(r == 0 && strstr(rep, "Hold: 64x48 picture held in its buffer") && strstr(rep, "not deleted in 0 s: given back") &&
+            CHECK(r == 0 && strstr(rep, "Hold: 64x48 I420 picture held in its buffer") && strstr(rep, "not deleted in 0 s: given back") &&
                   strstr(rep, "exactly the same: 1, different: 0") && strstr(rep, "Result: OK"), "HWVTest -B (%d):\n%s", r, rep);
             CHECK(w == 64 && h == 48 && base && !(base & 4095) && size && !(size & 4095) && found && yo == 0 && ys >= 64 &&
                   uo >= ys * 48 && us >= 32 && vo > uo && vs == us && vo + vs * 24 <= size,

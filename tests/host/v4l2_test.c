@@ -36,6 +36,7 @@ int vcdec_send(vcdec *d, const void *p, size_t n, int64_t a, int64_t b, unsigned
 int vcdec_send_eos(vcdec *d) { (void)d; return VCDEC_ERROR; }
 int vcdec_flush(vcdec *d) { (void)d; return VCDEC_ERROR; }
 int vcdec_receive_hold(vcdec *d, vcdec_picture *p, uint8_t *pl[3], int st[3], vcdec_hold **h) { (void)d; (void)p; (void)pl; (void)st; (void)h; return VCDEC_ERROR; }
+int vcdec_hold_buffer(const vcdec_hold *h, vcdec_buffer *b) { (void)h; (void)b; return VCDEC_UNSUPPORTED; }
 void vcdec_release(vcdec_hold *h) { (void)h; }
 
 static int fails;

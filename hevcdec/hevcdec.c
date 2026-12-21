@@ -352,8 +352,30 @@ hevcdec_frame *hevcdec_frame_new(hevcdec *d)
         fail(d, "No contiguous memory for a %u byte frame", (unsigned)d->ctx.dst_fmt.plane_fmt[0].sizeimage);
         return NULL;
     }
+    {                                        /* (0.1.22) for hevcdec_frame_buffer */
+        static uint32_t gen;
+        fr->gen = ++gen;
+        fr->b_col = d->ctx.dst_fmt.plane_fmt[0].bytesperline * 128u;
+        fr->b_coff = d->ctx.dst_fmt.height * 128u;
+        fr->b_ten = d->cfg.bit_depth == 10;
+    }
     d->frames[i] = fr;
     return fr;
+}
+
+int hevcdec_frame_buffer(const hevcdec_frame *f, hevcdec_buffer *b)
+{
+    if (!f || !b) return HEVCDEC_ERROR;
+    if (!f->d || f->d->lx || !f->vb.vaddr) return HEVCDEC_UNSUPPORTED;   /* (Linux's rpivid: its own memory) */
+    b->base = f->vb.vaddr;
+    b->size = (uint32_t)((((f->vb.planes[0].length + 63) & ~(size_t)63) + GUARD + 4095) & ~(size_t)4095);
+    b->phys = (uint32_t)f->vb.addr;
+    b->id = f->gen;
+    b->cached = f->cached;
+    b->col_stride = f->b_col;
+    b->c_off = f->b_coff;
+    b->ten = f->b_ten;
+    return HEVCDEC_OK;
 }
 
 /* (0.1.13) frees the frames hevcdec_frame_free left for later, once every

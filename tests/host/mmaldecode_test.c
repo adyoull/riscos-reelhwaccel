@@ -147,6 +147,8 @@ static uint32_t got_len, pending_tx, pending_tx_ctx;
 static uint32_t txq_len[32];
 static int ntxq, pending_tx_now;
 static uint32_t out_w, out_h, out_size_set;
+static int out_nv12;                        /* (vcdec 0.4.17) the output port set to NV12: UV interleaved, as the Pi's decoder */
+#define ENC_OUT() (out_nv12 ? 0x3231564Eu : 0x30323449u)
 static int out_bufs[16], nout, nout_max, frames_made, eos_in, eos_out_sent, need_rx;
 static uint32_t rx_len_expected;
 #define UNKNOWN 0x8000000000000000ull
@@ -306,6 +308,11 @@ static void render(uint8_t val, uint8_t *dst)
     uint32_t pw = (out_w + 31) & ~31u, ph = (out_h + 15) & ~15u;
     memset(dst, 0x55, pw * ph * 3 / 2);      /* padding: must not be checksummed */
     for (uint32_t y = 0; y < H; y++) memset(dst + y * pw, val, W);
+    if (out_nv12) {                          /* (NV12: U and V side by side, a full pitch a row) */
+        for (uint32_t y = 0; y < (H + 1) / 2; y++)
+            for (uint32_t x = 0; x < (W + 1) / 2; x++) { dst[pw * ph + y * pw + 2 * x] = val + 1; dst[pw * ph + y * pw + 2 * x + 1] = val + 2; }
+        return;
+    }
     for (uint32_t y = 0; y < (H + 1) / 2; y++) {
         memset(dst + pw * ph + y * (pw / 2), val + 1, (W + 1) / 2);
         memset(dst + pw * ph + (pw / 2) * (ph / 2) + y * (pw / 2), val + 2, (W + 1) / 2);
@@ -342,7 +349,7 @@ static void produce(void)
         if (big_efch || midway) { out_w = 200; out_h = 100; }
         fc[0] = ((out_w + 31) & ~31u) * ((out_h + 15) & ~15u) * 3 / 2;   /* size min */
         fc[1] = 1; fc[2] = fc[0]; fc[3] = 3;
-        fc[5 + 0] = 3; fc[5 + 1] = 0x30323449u;                          /* format: video, I420 */
+        fc[5 + 0] = 3; fc[5 + 1] = ENC_OUT();                            /* format: video, I420 (or as set) */
         fc[13 + 0] = (out_w + 31) & ~31u; fc[13 + 1] = (out_h + 15) & ~15u; /* video width/height */
         fc[13 + 4] = W; fc[13 + 5] = H;                                   /* crop w/h */
         if (crop_too_wide) fc[13 + 4] = fc[13 + 0] + 8;                   /* (wider than a row) */
@@ -501,7 +508,8 @@ static void firmware(const uint32_t *m, uint32_t len)
             CHECK(fmt[1] == 0x34363248u && vid[0] == W && vid[1] == H && port[11] == 20 && port[12] == 65536,
                   "input format %08X %ux%u, %u x %u", fmt[1], vid[0], vid[1], port[11], port[12]);
         } else if (p[1] == 3) {
-            CHECK(fmt[1] == 0x30323449u && vid[0] % 32 == 0 && vid[1] % 16 == 0, "output format %08X %ux%u", fmt[1], vid[0], vid[1]);
+            CHECK((fmt[1] == 0x30323449u || fmt[1] == 0x3231564Eu) && vid[0] % 32 == 0 && vid[1] % 16 == 0, "output format %08X %ux%u", fmt[1], vid[0], vid[1]);
+            out_nv12 = fmt[1] == 0x3231564Eu;
             r[6 + 10] = vid[0] * vid[1] * 3 / 2;               /* size recommended */
             out_size_set = port[12];
         }
@@ -538,7 +546,7 @@ static void firmware(const uint32_t *m, uint32_t len)
                     ev[1] = 3; ev[3] = 0x48434645u; ev[4] = 232;
                     out_w = 200; out_h = 100;
                     fc[0] = 224 * 112 * 3 / 2; fc[1] = 1; fc[2] = fc[0]; fc[3] = 3;
-                    fc[5 + 0] = 3; fc[5 + 1] = 0x30323449u;
+                    fc[5 + 0] = 3; fc[5 + 1] = ENC_OUT();
                     fc[13 + 0] = 224; fc[13 + 1] = 112; fc[13 + 4] = W; fc[13 + 5] = H;
                     post(16, ev, sizeof ev, 0);
                     awaiting_reformat = 1;
@@ -1465,7 +1473,7 @@ static void reset_fake(void)
     uses = releases = opens = closes = connects = disconnects = freed = created = destroyed = comp_enabled = 0;
     memset(port_on, 0, sizeof port_on);
     shorts = bulks_tx = bulks_rx = efch_sent = disables_out = flushes = aus = au_pieces_max = idr_dropped = 0;
-    got_len = pending_tx = 0; nheld = 0; awaiting_reformat = 0; hijacked = vc_stuck = 0; out_w = W; out_h = H; nout = frames_made = eos_in = eos_out_sent = need_rx = 0;
+    got_len = pending_tx = 0; nheld = 0; awaiting_reformat = 0; hijacked = vc_stuck = 0; out_w = W; out_h = H; out_nv12 = 0; nout = frames_made = eos_in = eos_out_sent = need_rx = 0;
     noutq = 0; ndeferred = deferred_ever = 0; ntxq = pending_tx_now = 0;
     in_au = 0; au_n = 0; need_idr = 0; aus_decoded = 0; n_au_pts = 0; ndpb = nready = 0; nfifo = 0; last_out_pts = UNKNOWN;
     flushed = 0; eos_lost = 0; eos_then_flush = 0; max_ready_pts = UNKNOWN; disc_seen = comp_cycles = flush_while_off = 0;

@@ -8,7 +8,7 @@
  * Choices:ReelHWAccel.vpu_fw_imx6q, where !VPUFirmware puts it), or
  * (0.1.7) under RISC OS on Linux, Linux's own decoder (V4L2).
  *
- *   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-B file] clip.h264 [expected.crc]
+ *   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-B file] [-N] clip.h264 [expected.crc]
  *      -o file   also add the report to file
  *      -m n      stop after n pictures
  *      -b name   that backend only (else this machine's)
@@ -33,7 +33,10 @@
  *                buffer is (hwvideo_frame_buffer: base, size, physical address, id, the planes) written
  *                to file as "name value" lines, the picture as I420 to file_yuv (for a CPU conversion
  *                to compare against); held until file is deleted (at most HWVTest$HoldSecs, else 600 s),
- *                then given back. Only one picture is decoded (as -m 1). The ARMX6 (coda) only, for now
+ *                then given back. Only one picture is decoded (as -m 1). (0.1.21) The ARMX6's and the
+ *                VideoCore's frames (with -N, NV12: u_ is the UV plane, v_ 0)
+ *      -N        (0.1.21) NV12 frames asked for (hwvideo_config.layout: the VideoCore gives them; the
+ *                checks and -w still see I420, converted)
  *      -F n      (0.1.6) fed as a player: n receives for each access unit
  *                sent (else one), so little is queued
  *      (0.1.6) with -S or -T, a first decode with nothing skipped learns
@@ -51,7 +54,7 @@
 #include "../../hwvideo/hwvideo.h"
 #include "../../hwvideo/ipu.h"
 
-#define HWVTEST_VERSION "0.1.20"
+#define HWVTEST_VERSION "0.1.21"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -328,6 +331,11 @@ static int rgb_one(hwvideo_frame *fr, const uint8_t *i420, int iw, int ih)
     return 0;
 }
 
+static const char *lname(int l)
+{
+    return l == HWVIDEO_LAYOUT_NV12 ? "NV12" : l == HWVIDEO_LAYOUT_SAND128 ? "SAND128" : l == HWVIDEO_LAYOUT_SAND30 ? "SAND30" : "I420";
+}
+
 /* (0.1.20) -B: the frame held for another program; 0, or 1 if its buffer can't be said */
 static int hold_for_kit(hwvideo_frame *fr, const char *file, const uint8_t *i420, int w, int h)
 {
@@ -338,20 +346,21 @@ static int hold_for_kit(hwvideo_frame *fr, const char *file, const uint8_t *i420
     uint32_t t0;
     size_t n = (size_t)w * h + 2 * (size_t)((w + 1) / 2) * ((h + 1) / 2);
     if ((r = hwvideo_frame_buffer(fr, &b)) != HWVIDEO_OK) {
-        say("Hold: hwvideo_frame_buffer %d (only the ARMX6's VPU frames say where their buffer is, for now)\n", r);
+        say("Hold: hwvideo_frame_buffer %d (the frame doesn't say where its buffer is)\n", r);
         return 1;
     }
     snprintf(yuv, sizeof yuv, "%s_yuv", file);
     if (!(f = fopen(yuv, "wb")) || fwrite(i420, 1, n, f) != n) { say("Hold: can't write %s\n", yuv); if (f) fclose(f); return 1; }
     fclose(f);
     if (!(f = fopen(file, "w"))) { say("Hold: can't write %s\n", file); return 1; }
-    fprintf(f, "layout I420\nwidth %d\nheight %d\nbase &%08X\nsize %u\nphys &%08X\nid %u\ncached %d\n", w, h,
+    fprintf(f, "layout %s\nwidth %d\nheight %d\nbase &%08X\nsize %u\nphys &%08X\nid %u\ncached %d\n", lname(b.layout), w, h,
             (unsigned)(uintptr_t)b.base, (unsigned)b.size, (unsigned)b.phys, (unsigned)b.id, b.cached);
+    if (b.layout != HWVIDEO_LAYOUT_I420) fprintf(f, "x %d\ny %d\n", b.x, b.y);
     for (int i = 0; i < 3; i++) fprintf(f, "%c_offset %u\n%c_stride %u\n", "yuv"[i], (unsigned)b.offset[i], "yuv"[i], (unsigned)b.stride[i]);
     fprintf(f, "yuv %s\n", yuv);
     fclose(f);
-    say("Hold: %dx%d picture held in its buffer: base &%08X, %u bytes, physical &%08X, id %u, %s; Y +%u (stride %u), U +%u (%u), "
-        "V +%u (%u)\n", w, h, (unsigned)(uintptr_t)b.base, (unsigned)b.size, (unsigned)b.phys, (unsigned)b.id,
+    say("Hold: %dx%d %s picture held in its buffer: base &%08X, %u bytes, physical &%08X, id %u, %s; Y +%u (stride %u), U +%u (%u), "
+        "V +%u (%u)\n", w, h, lname(b.layout), (unsigned)(uintptr_t)b.base, (unsigned)b.size, (unsigned)b.phys, (unsigned)b.id,
         b.cached ? "cacheable" : "not cacheable", (unsigned)b.offset[0], (unsigned)b.stride[0], (unsigned)b.offset[1],
         (unsigned)b.stride[1], (unsigned)b.offset[2], (unsigned)b.stride[2]);
     say("Hold: written to %s (the picture as I420: %s); delete %s to give it back (else in %d s)\n", file, yuv, file, secs);
@@ -370,6 +379,7 @@ static int hold_for_kit(hwvideo_frame *fr, const char *file, const uint8_t *i420
 int probe_main(int argc, char **argv)
 {
     const char *report = NULL, *clip = NULL, *crc = NULL, *backend = NULL, *dump = NULL, *sigs = NULL, *kit = NULL;
+    int nv12 = 0;
     int skip = HWVIDEO_SKIP_NONE, last_j = -1, rounds = 1, round, bad = 0, maxpics = 0, hold = 0, noread = 0, ret = 1, shown = 0, right = 0, wrong = 0, k = 0, eos = 0, r = 0;
     uint32_t last_progress;
     uint8_t *s = NULL, *pic = NULL;
@@ -395,6 +405,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-g") && n) { if (sscanf(n, "%dx%d", &rgb_w, &rgb_h) != 2) rgb_w = rgb_h = 0; i++; }
         else if (!strcmp(a, "-H")) hold = 1;
         else if (!strcmp(a, "-B") && n) { kit = n; i++; }
+        else if (!strcmp(a, "-N")) nv12 = 1;
         else if (!strcmp(a, "-n")) noread = 1;
         else if (!strcmp(a, "-S") && n) { skip = n[0] == 'k' ? HWVIDEO_SKIP_NONKEY : HWVIDEO_SKIP_NONREF; i++; }
         else if (!strcmp(a, "-T") && n) { toggle = atoi(n) < 1 ? 1 : atoi(n); i++; }
@@ -403,13 +414,14 @@ int probe_main(int argc, char **argv)
         else if (!clip) clip = a;
         else if (!crc) crc = a;
         else if (!sigs) sigs = a;
-        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-B file] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
+        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-B file] [-N] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
     }
     if (kit) maxpics = 1;
     if (noread) crc = NULL;
-    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-B file] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
+    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-B file] [-N] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
     if (report) out2 = fopen(report, "a");
-    say("\n==== HWVTest %s (hwvideo %s): %s%s%s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "", noread ? ", -n" : "",
+    say("\n==== HWVTest %s (hwvideo %s): %s%s%s%s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "", noread ? ", -n" : "",
+        nv12 ? ", -N (NV12 frames asked for)" : "",
         skip == HWVIDEO_SKIP_NONREF ? ", -S n (non-reference pictures skipped)" : skip == HWVIDEO_SKIP_NONKEY ? ", -S k (all but I pictures skipped)" : "");
     if (!(f = fopen(clip, "rb")) || fseek(f, 0, SEEK_END) || (len = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) ||
         !(s = malloc((size_t)len)) || fread(s, 1, (size_t)len, f) != (size_t)len) {
@@ -424,9 +436,11 @@ int probe_main(int argc, char **argv)
     hwvideo_config_init(&c);
     c.codec = HWVIDEO_H264;
     c.width = want_w ? want_w : 1920;
-    c.height = want_h ? want_h : 1088;
+    c.height = want_h ? want_h : 1080;   /* (0.1.21: 1080, not 1088: the VideoCore opened at 1088 for a 1080p stream
+                                              gave nothing on the Pi) */
     c.out_buffers = hold ? 6 : 0;
     c.log = hv_log;
+    if (nv12) c.layout = HWVIDEO_LAYOUT_NV12;
     if (backend) c.backend = !strcmp(backend, "coda") ? HWVIDEO_BACKEND_CODA : !strcmp(backend, "v4l2") ? HWVIDEO_BACKEND_V4L2 :
                              HWVIDEO_BACKEND_VCDEC;
     say("Stream: %ld bytes, %d access units%s\n", len, nau, crc ? "" : " (no checksums: not checked)");
@@ -476,8 +490,9 @@ int probe_main(int argc, char **argv)
                 }
                 else if (r != HWVIDEO_AGAIN) { say("Send %d: %d, %s\n", k, r, hwvideo_error(d)); break; }
             } else if (!eos) {
-                if ((r = hwvideo_send_eos(d)) != HWVIDEO_OK) { say("End of stream: %d, %s\n", r, hwvideo_error(d)); break; }
-                eos = 1;
+                if ((r = hwvideo_send_eos(d)) == HWVIDEO_AGAIN) {}   /* (0.1.21: the VideoCore's input full: again) */
+                else if (r != HWVIDEO_OK) { say("End of stream: %d, %s\n", r, hwvideo_error(d)); break; }
+                else eos = 1;
             }
             t0 = now_cs();
             r = hwvideo_receive(d, &fr);

@@ -32,6 +32,8 @@ typedef struct { unsigned waits, cs_wait; } hevcdec_stats;
 static void hevcdec_config_init(hevcdec_config *c) { memset(c, 0, sizeof *c); }
 static int hevcdec_open(hevcdec **d, const hevcdec_config *c) { (void)d; (void)c; return HEVCDEC_UNSUPPORTED; }
 static const char *hevcdec_open_error(void) { return "not in this build (H.264 only)"; }
+typedef struct { void *base; uint32_t size, phys, id; int cached; uint32_t col_stride, c_off; int ten; } hevcdec_buffer;
+static int hevcdec_frame_buffer(const hevcdec_frame *f, hevcdec_buffer *b) { (void)f; (void)b; return HEVCDEC_UNSUPPORTED; }
 static void hevcdec_close(hevcdec *d) { (void)d; }
 static const char *hevcdec_error(const hevcdec *d) { (void)d; return ""; }
 static void hevcdec_get_stats(const hevcdec *d, hevcdec_stats *s) { (void)d; memset(s, 0, sizeof *s); }
@@ -125,7 +127,7 @@ static const backend_t backends[] = {
       HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_DIRECT, "v4l2" },
     /* H.264: the VideoCore, then the i.MX6's VPU */
     { HWVIDEO_BACKEND_VCDEC, HWVIDEO_H264, HWVIDEO_KIND_STREAM, 1920, 1088, 0,
-      HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_DIRECT, "vcdec" },
+      HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_DIRECT | HWVIDEO_FEAT_NV12, "vcdec" },
     { HWVIDEO_BACKEND_CODA, HWVIDEO_H264, HWVIDEO_KIND_STREAM, 1920, 1088, 0,
       HWVIDEO_FEAT_DROP_BEFORE | HWVIDEO_FEAT_HALF | HWVIDEO_FEAT_SKIP_NONREF | HWVIDEO_FEAT_RGB, "coda" },
     /* HEVC: the Pi 4's block (or Linux's rpivid under RISC OS on Linux) */
@@ -238,6 +240,7 @@ static int open_backend(hwvideo *d, const backend_t *b, char *why, size_t whylen
         vc.width = d->c.width; vc.height = d->c.height;
         vc.out_buffers = d->c.out_buffers;
         vc.log = d->c.log; vc.log_handle = d->c.log_handle;
+        if (d->c.layout == HWVIDEO_LAYOUT_NV12) vc.flags |= VCDEC_OUT_NV12;   /* (0.11) */
         if ((r = vcdec_open(&d->vc, &vc)) != VCDEC_OK) {
             snprintf(why, whylen, "vcdec: %s", vcdec_open_error());
             return r == VCDEC_UNSUPPORTED ? HWVIDEO_UNSUPPORTED : HWVIDEO_ERROR;
@@ -483,6 +486,7 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
             r = vcdec_receive_hold(d->vc, &pic, f->p, f->s, &f->hold);
             if (r != VCDEC_OK) { free(f); return from_vcdec(r); }
             f->backend = HWVIDEO_BACKEND_VCDEC;
+            if (pic.flags & VCDEC_PIC_NV12) layout = HWVIDEO_LAYOUT_NV12;   /* (0.11) */
         }
         f->info.width = pic.width;
         f->info.height = pic.height;
@@ -663,9 +667,34 @@ static void frame_release_(hwvideo_frame *f)
 int hwvideo_frame_buffer(const hwvideo_frame *f, hwvideo_buffer *b)
 {
     if (!f || !b) return HWVIDEO_EINVAL;
-    if (!f->cd || !f->buf.base || f->info.layout != HWVIDEO_LAYOUT_I420) return HWVIDEO_UNSUPPORTED;
-    *b = f->buf;
-    return HWVIDEO_OK;
+    if (f->cd) {
+        if (!f->buf.base || f->info.layout != HWVIDEO_LAYOUT_I420) return HWVIDEO_UNSUPPORTED;
+        *b = f->buf;
+        b->layout = HWVIDEO_LAYOUT_I420; b->x = b->y = 0;
+        return HWVIDEO_OK;
+    }
+    if (f->hold) {                      /* (0.11) the VideoCore's: a held picture in one of vcdec's pools */
+        vcdec_buffer vb;
+        int planes = f->info.layout == HWVIDEO_LAYOUT_NV12 ? 2 : 3;
+        if (vcdec_hold_buffer(f->hold, &vb) != VCDEC_OK) return HWVIDEO_UNSUPPORTED;
+        memset(b, 0, sizeof *b);
+        b->base = vb.base; b->size = vb.size; b->phys = vb.phys; b->id = vb.id; b->cached = vb.cached;
+        for (int i = 0; i < planes; i++) { b->offset[i] = (uint32_t)(f->p[i] - (uint8_t *)vb.base); b->stride[i] = f->s[i]; }
+        b->layout = f->info.layout;
+        return HWVIDEO_OK;
+    }
+    if (f->hf) {                        /* (0.11) the Pi 4 HEVC block's: SAND */
+        hevcdec_buffer hb;
+        if (hevcdec_frame_buffer(f->hf, &hb) != HEVCDEC_OK) return HWVIDEO_UNSUPPORTED;
+        memset(b, 0, sizeof *b);
+        b->base = hb.base; b->size = hb.size; b->phys = hb.phys; b->id = hb.id; b->cached = hb.cached;
+        b->offset[1] = hb.c_off;
+        b->stride[0] = b->stride[1] = (int)hb.col_stride;
+        b->layout = hb.ten ? HWVIDEO_LAYOUT_SAND30 : HWVIDEO_LAYOUT_SAND128;
+        b->x = f->x; b->y = f->y;
+        return HWVIDEO_OK;
+    }
+    return HWVIDEO_UNSUPPORTED;
 }
 
 hwvideo_frame *hwvideo_frame_find(const void *plane0)
