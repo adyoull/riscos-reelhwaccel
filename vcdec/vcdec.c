@@ -192,11 +192,15 @@ static void direct_in_off(vcdec *d, const char *why)
 }
 
 /* output buffer i made `size` bytes (any old one freed): 0, or -1 failed */
+static void (*pool_freeing)(void *base);   /* (0.4.19) vcdec_set_pool_freeing */
+void vcdec_set_pool_freeing(void (*fn)(void *base)) { pool_freeing = fn; }
+
 static void out_free(vcdec *d, int i)
 {
     if (!d->out_buf[i]) return;
     vcm_smem_free(&d->m, d->out_vch[i]);   /* (the VideoCore's handle before the memory) */
     d->out_vch[i] = 0;
+    if (d->out_pool[i] && d->out_buf[i] && pool_freeing) pool_freeing(d->out_buf[i]);   /* (0.4.19) */
     if (d->out_pool[i]) vcm_pmp_free(&d->m, d->out_area[i], (d->out_cap[i] + 4095) >> 12);
     else vcm_pci_free(&d->m, d->out_buf[i]);
     d->out_buf[i] = NULL;

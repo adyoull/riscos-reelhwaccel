@@ -77,7 +77,7 @@ so a program asks for one decoder and needn't know which:
     2. **IPU2** (the ARMX6): straight onto the screen for one whole rectangle, else into hwvideo's own memory (waited for, once a picture) and the rectangles copied;
     3. **the ARM**, nearest pixel.
 
-    It never waits for the GPU: keep the frame until `hwvideo_show_done(f)` says 1 (give frame N back once N+1 is shown). `hwvideo_show_why()` says why a better way wasn't used. `ReelHWAccel$Show` `ipu` or `cpu` leaves ways out. For now the GPU way takes the ARMX6's frames; the Pi's (VideoOverlay, then V3DRender with NV12) and ROL come later. No structure changed shape: programs built against 0.2.51 link unchanged.
+    It never waits for the GPU: keep the frame until `hwvideo_show_done(f)` says 1 (give frame N back once N+1 is shown). `hwvideo_show_why()` says why a better way wasn't used. `ReelHWAccel$Show` `ipu` or `cpu` leaves ways out. (0.2.53) The GPU way takes the Pi 4's VideoCore frames too, through V3DRender's NV12 present: open with `config.layout = HWVIDEO_LAYOUT_NV12` (h264_reelhw `-nv12 1`). The Pi's VideoOverlay way and ROL come later. No structure changed shape: programs built against 0.2.51 link unchanged.
   - **(0.2.44, hwvideo 0.7.1)** the decoder's own calls move a conversion on too, so waiting in `avcodec_receive_frame` doesn't stall it. Decoding 1080p with every picture converted alongside runs at about 15.5 pictures a second on the ARMX6 (23 decoding alone): the two share the memory.
 - **`h264_vchiq` stays** as it is, for programs that ask for the VideoCore by name.
 - **hwvideo on its own:**

@@ -34,6 +34,7 @@ int vcdec_send_eos(vcdec *d) { (void)d; return VCDEC_ERROR; }
 int vcdec_flush(vcdec *d) { (void)d; return VCDEC_ERROR; }
 int vcdec_receive_hold(vcdec *d, vcdec_picture *p, uint8_t *pl[3], int st[3], vcdec_hold **h) { (void)d; (void)p; (void)pl; (void)st; (void)h; return VCDEC_ERROR; }
 int vcdec_hold_buffer(const vcdec_hold *h, vcdec_buffer *b) { (void)h; (void)b; return VCDEC_UNSUPPORTED; }
+void vcdec_set_pool_freeing(void (*fn)(void *base)) { (void)fn; }
 void vcdec_release(vcdec_hold *h) { (void)h; }
 
 /* ---- the fake machine ---- */
@@ -553,7 +554,8 @@ static _kernel_oserror *fake_r3d(int n, _kernel_swi_regs *r)
     case 0x5AF8C: {
         int i;
         for (i = 0; i < 64 && g3.imp[i].live; i++) ;
-        CHECK(!(r->r[1] & 4095) && !(r->r[2] & 4095) && r->r[3] == 7, "import &%lX %ld flags %ld", r->r[1], r->r[2], r->r[3]);
+        CHECK(!(r->r[1] & 4095) && !(r->r[2] & 4095) && r->r[3] == ((getenv("ReelHWAccel$CODACached") && atoi(getenv("ReelHWAccel$CODACached"))) ? 2 : 7),
+              "import &%lX %ld flags %ld", r->r[1], r->r[2], r->r[3]);
         g3.imp[i].addr = (uint32_t)r->r[1]; g3.imp[i].size = (uint32_t)r->r[2]; g3.imp[i].handle = (uint32_t)(i + 1); g3.imp[i].live = 1;
         g3.imports_made++;
         r->r[0] = 0; r->r[1] = i + 1; r->r[2] = 0x10000000; return NULL;

@@ -6,14 +6,14 @@ hardware instead of the ARM, for Reel and for FFmpeg on RISC OS
 
 | Library | What it drives | Codecs | Machines | FFmpeg codec |
 |---|---|---|---|---|
-| `hwvideo` (0.13) | one interface over the decoders below: it uses the one this machine has (`ReelHWAccel$Backend` or the `backend` option names one) | H.264 (and HEVC where the machine has it) | Pi, ARMX6, ROL | `h264_reelhw` |
+| `hwvideo` (0.14) | one interface over the decoders below: it uses the one this machine has (`ReelHWAccel$Backend` or the `backend` option names one) | H.264 (and HEVC where the machine has it) | Pi, ARMX6, ROL | `h264_reelhw` |
 | `vcdec` (0.4.18, in libvcdec) | the VideoCore's decoder, through RISC OS's VCHIQ module and the firmware's MMAL service | H.264 (8-bit 4:2:0, up to 1080p), Motion JPEG | Pi 4 (tested); Pi 2, 3 (untested) | `h264_vchiq`, and `h264_reelhw` through hwvideo |
 | `vcenc` (0.1.10, in libvcdec) | the VideoCore's encoder, the same way | H.264 encoding (8-bit 4:2:0, up to 1080p) | Pi 4 (tested) | `h264_encvchiq` |
 | `hevcdec` (0.1.22) | the Pi 4's HEVC block ("rpivid" on Linux) directly: its registers, clock and memory from RISC OS, its commands built by `rpivid_h265.c` from the Raspberry Pi Linux kernel, unmodified. On RISC OS on Linux (ROL), Linux's own rpivid driver instead, through V4L2 | HEVC (H.265), 8-bit and 10-bit 4:2:0, up to 4096x4096 (4K) | Pi 4, 400, CM4; on ROL also Pi 5 and CM5 (untested) | `hevc_hwdec` |
 | hwvideo's `coda` backend | the i.MX6's VPU (Chips&Media CODA960) directly, with NXP's firmware (not included: see below) | H.264 (8-bit 4:2:0, up to 1920x1088) | R-Comp ARMX6 (tested) | `h264_reelhw` |
 | hwvideo's `v4l2` backend | Linux's own stateful V4L2 decoder under ROL, whichever the machine has (found by asking each `/dev/video*`) | H.264, and HEVC where the device takes it | Pi 4 under ROL (tested: bcm2835-codec); Windows Dev Kit 2023 and others (untested) | `h264_reelhw` |
 | hwvideo's IPU2 path, and the **HWVideoIPU** module | the i.MX6's IPU2 Image Converter: a decoded frame converted to 32bpp RGB and scaled, while the ARM works; the module's interrupt starts each part and sets a poll word | YUV to RGB, scaling | R-Comp ARMX6 (tested) | (`hwvideo_frame_to_rgb_start`, used by Reel) |
-| `hwvideo_frame_show` (hwvideo 0.13) | a decoded frame shown on the screen the best way the machine has: the GPU through RISC3D's YUV present (on the ARMX6 EtnaRender's GC320), else IPU2, else the ARM; the program gives the screen rectangles and hwvideo chooses | YUV to RGB, scaling, onto the screen | R-Comp ARMX6 (the GPU's way for its frames); the ARM's way anywhere | (Reel, next) |
+| `hwvideo_frame_show` (hwvideo 0.13) | a decoded frame shown on the screen the best way the machine has: the GPU through RISC3D's YUV present (on the ARMX6 EtnaRender's GC320), else IPU2, else the ARM; the program gives the screen rectangles and hwvideo chooses | YUV to RGB, scaling, onto the screen | R-Comp ARMX6 (GPU: EtnaRender's GC320); Pi 4 (GPU: V3DRender, NV12 frames); the ARM's way anywhere | (Reel, next) |
 
 Reel and FFmpeg use them through this project's devkit (0.2.51): the
 libraries, their headers, the HWVideoIPU module and four FFmpeg 5.1.10

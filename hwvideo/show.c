@@ -18,6 +18,7 @@
 #include "show.h"
 #include "ipu.h"
 #include "coda.h"
+#include "../vcdec/vcdec.h"
 
 #ifdef HWVIDEO_HOST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -71,6 +72,7 @@ typedef struct {
 #define R3D_CAPS_IMPORT     8u
 #define R3D_CAPS_SCALE_LINEAR 64u
 #define R3D_CAPS_2D_GONE    1024u
+#define R3D_IMPORT_NO_CPU_WRITES 2u
 #define R3D_IMPORT_ALL_OFF  7u           /* uncached, no CPU writes, no CPU reads: no cache work */
 
 /* a RISC3D call: r0 = ctx, r1-r3 as given; 0 or minus a Linux errno; an error from the SWI itself is ENOTTY (not
@@ -165,6 +167,7 @@ static int gpu_ready(int nv12, int scale, int full, int n)
         gpu.ctx = (uint32_t)r.r[0]; gpu.open = 1;
         if (!exit_set) { exit_set = 1; atexit(show_exit); }
         coda_pool_freeing = pool_freeing;
+        vcdec_set_pool_freeing(pool_freeing);   /* (0.14) the VideoCore's pools too */
     }
     memset(&gpu.caps, 0, sizeof gpu.caps);
     if (r3d(RISC3D_GPUCaps, gpu.ctx, (uint32_t)(uintptr_t)&gpu.caps, sizeof gpu.caps, 0, NULL, &filled) < 0 || filled < 40) {
@@ -193,10 +196,13 @@ static int gpu_show(hwvideo_frame *f, const hwvideo_frame_info *in, const hwvide
     r3d_present_yuv p;
     hwv_show_state *st = hwv_frame_show_state(f);
     int i, k = -1, nv12, scale = sw != in->width || sh != in->height, r;
-    ipu_src dummy;
-    if (!hwv_frame_ipu_src(f, &dummy)) { why_add("gpu", "only the ARMX6's frames for now"); return 0; }
-    if (hwvideo_frame_buffer(f, &b) != HWVIDEO_OK || b.offset[0] != 0 || (b.layout == HWVIDEO_LAYOUT_I420 && b.stride[1] != b.stride[2])) {
-        why_add("gpu", "the frame's buffer isn't one the GPU can read");
+    unsigned iflags;
+    /* (0.14) any frame whose buffer hwvideo_frame_buffer describes as I420 or NV12: the ARMX6's (coda) and the
+       VideoCore's held pictures (vcdec); not yet the Pi's HEVC (SAND: no GPU driver takes it yet) */
+    if (hwvideo_frame_buffer(f, &b) != HWVIDEO_OK || b.offset[0] != 0 || (b.layout != HWVIDEO_LAYOUT_I420 && b.layout != HWVIDEO_LAYOUT_NV12) ||
+        (b.layout == HWVIDEO_LAYOUT_I420 && b.stride[1] != b.stride[2])) {
+        why_add("gpu", b.layout == HWVIDEO_LAYOUT_SAND128 || b.layout == HWVIDEO_LAYOUT_SAND30 ? "no GPU driver takes the HEVC block's SAND frames yet"
+                : "the frame's buffer isn't one the GPU can read");
         return 0;
     }
     nv12 = b.layout == HWVIDEO_LAYOUT_NV12;
@@ -210,7 +216,10 @@ static int gpu_show(hwvideo_frame *f, const hwvideo_frame_info *in, const hwvide
         uint32_t h = 0;
         for (i = 0; i < NIMP && imp[i].live; i++) ;
         if (i == NIMP) { imp_drop(0); i = 0; }
-        if ((r = r3d(RISC3D_Import, gpu.ctx, (uint32_t)(uintptr_t)b.base, b.size, R3D_IMPORT_ALL_OFF, &h, NULL)) < 0 || !h) {
+        /* uncached memory: no cache work at all; cacheable (the VideoCore's pools): the CPU never writes it, so nothing to
+           clean (it may read it: the GPU only reads too) */
+        iflags = b.cached ? R3D_IMPORT_NO_CPU_WRITES : R3D_IMPORT_ALL_OFF;
+        if ((r = r3d(RISC3D_Import, gpu.ctx, (uint32_t)(uintptr_t)b.base, b.size, iflags, &h, NULL)) < 0 || !h) {
             char t[60];
             snprintf(t, sizeof t, "the frame's buffer not imported (%d)", r);
             why_add("gpu", t);

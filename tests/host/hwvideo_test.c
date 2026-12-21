@@ -151,6 +151,35 @@ static int hv_feed(hwvideo *d, int half)
     return r;
 }
 
+
+/* ---- (hwvideo 0.14) a fake RISC3D as V3DRender's on the Pi 4 (NV12 presents only) and a screen, through swi_hook ---- */
+static struct { int opened, presents, imports, releases, live, iflags, fmt, p1, p2, pitch, pitch2, n; } v3d;
+static uint32_t v3d_screen[64 * 64];
+static int v3d_hook(int n, _kernel_swi_regs *r, _kernel_oserror **e)
+{
+    uint32_t *b = (uint32_t *)(uintptr_t)r->r[1];
+    *e = NULL;
+    switch (n) {
+    case 0x31: {                              /* OS_ReadVduVariables: 64x64 at 32bpp */
+        const int *in = (const int *)(uintptr_t)r->r[0];
+        int *out = (int *)(uintptr_t)r->r[1];
+        for (; *in != -1; in++, out++)
+            *out = *in == 0 ? 0 : *in == 6 ? 256 : *in == 9 ? 5 : *in == 11 || *in == 12 ? 63 : *in == 148 ? (int)(uintptr_t)v3d_screen : -1;
+        return 1;
+    }
+    case 0x5AF82: v3d.opened = 1; r->r[0] = 9; return 1;
+    case 0x5AF83: v3d.opened = 0; return 1;
+    case 0x5AF8E: memset(b, 0, (size_t)r->r[2]); b[0] = 44; b[2] = 64; b[3] = 2 | 4 | 16 | 64; b[8] = 4 | 8 | 64; b[9] = 256; r->r[0] = 0; r->r[2] = 44; return 1;
+    case 0x5AF8C: v3d.imports++; v3d.live++; v3d.iflags = (int)r->r[3]; r->r[0] = 0; r->r[1] = v3d.imports; r->r[2] = 0; return 1;
+    case 0x5AF8F: v3d.releases++; v3d.live--; r->r[0] = 0; return 1;
+    case 0x5AF8D: r->r[0] = 0; return 1;
+    case 0x5AF8A:
+        v3d.presents++; v3d.fmt = (int)b[2]; v3d.pitch = (int)b[4]; v3d.pitch2 = (int)b[14]; v3d.p1 = (int)b[16]; v3d.p2 = (int)b[17]; v3d.n = (int)b[10];
+        b[15] = (uint32_t)v3d.presents; r->r[0] = 0; return 1;
+    }
+    return 0;
+}
+
 static void decoding(void)
 {
     hwvideo_config c;
@@ -164,7 +193,7 @@ static void decoding(void)
     setup_planes(0, 0);
     ngot = wrong_pics = 0;
     r = hwvideo_open(&d, &c);
-    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.13: vcdec"), "open: %d %s", r, hwvideo_open_error());
+    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.14: vcdec"), "open: %d %s", r, hwvideo_open_error());
     if (!d) return;
     r = hv_feed(d, 1);
     hwvideo_get_stats(d, &s);
@@ -245,6 +274,16 @@ static void decoding(void)
                   hb.stride[0] == ps[0] && hb.stride[2] == ps[2] && hb.offset[2] + (uint32_t)hb.stride[2] * (H / 2) <= hb.size,
                   "(0.11) a vcdec frame's buffer: layout %d base %p size %u phys &%X id %u", f ? hb.layout : 0, f ? hb.base : NULL,
                   f ? (unsigned)hb.size : 0u, f ? (unsigned)hb.phys : 0u, f ? (unsigned)hb.id : 0u);
+            if (f) {   /* (0.14) I420 on the Pi: the GPU (V3DRender) shows NV12 only, there's no IPU2: the ARM, said why */
+                hwvideo_rect rc = { 0, 0, 64, 32, 0, 0 };
+                memset(&v3d, 0, sizeof v3d);
+                swi_hook = v3d_hook;
+                CHECK(hwvideo_frame_show(f, &rc, 1, 64, 32, 0) == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_CPU && !v3d.presents &&
+                      strstr(hwvideo_show_why(), "doesn't show I420"), "I420 on the Pi: way %s why '%s'", hwvideo_show_way_name(hwvideo_show_way()),
+                      hwvideo_show_why());
+                hwvideo_close_all();
+                swi_hook = NULL;
+            }
         }
         hwvideo_frame_release(f);
     }
@@ -281,9 +320,23 @@ static void decoding(void)
                   ((const uint8_t *)hb.base)[hb.offset[1] + 1] == (uint8_t)(mp4_val(0) + 2),
                   "NV12 frame's buffer: layout %d, Y +%u/%d, UV +%u/%d", hb.layout, (unsigned)hb.offset[0], hb.stride[0],
                   (unsigned)hb.offset[1], hb.stride[1]);
+            {   /* (0.14) shown by the Pi's GPU (a fake V3DRender: NV12 only): the held picture's pool imported (cacheable:
+                   no CPU writes), presented as NV12 with its UV plane */
+                hwvideo_rect rc = { 0, 0, 64, 32, 0, 0 };
+                memset(&v3d, 0, sizeof v3d);
+                swi_hook = v3d_hook;
+                CHECK(hwvideo_frame_show(f, &rc, 1, 64, 32, 0) == HWVIDEO_OK && hwvideo_show_way() == HWVIDEO_SHOW_GPU && v3d.fmt == 0x3231564E &&
+                      v3d.p1 == (int)hb.offset[1] && v3d.p2 == 0 && v3d.pitch == hb.stride[0] && v3d.pitch2 == hb.stride[1] && v3d.iflags == 2 &&
+                      v3d.imports == 1 && hwvideo_show_done(f), "the Pi's GPU: way %s (%s), format &%X, UV +%d/%d, import flags %d",
+                      hwvideo_show_way_name(hwvideo_show_way()), hwvideo_show_why(), (unsigned)v3d.fmt, v3d.p1, v3d.pitch2, v3d.iflags);
+            }
             hwvideo_frame_release(f);
         } else CHECK(0, "NV12: no frame");
         hwvideo_close(d);
+        CHECK(v3d.live == 0 && v3d.releases == v3d.imports, "the Pi's GPU: %d imports still live after the decoder closed", v3d.live);
+        hwvideo_close_all();
+        CHECK(!v3d.opened, "the Pi's GPU: RISC3D not closed");
+        swi_hook = NULL;
     }
     mp4_mode = 0;
     cleaned("hwvideo NV12");

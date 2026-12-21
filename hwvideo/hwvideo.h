@@ -38,7 +38,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define HWVIDEO_VERSION "0.13"
+#define HWVIDEO_VERSION "0.14"
 
 /* results (the same numbers as vcdec's and hevcdec's) */
 #define HWVIDEO_OK           0
@@ -263,8 +263,9 @@ int hwvideo_frame_buffer(const hwvideo_frame *f, hwvideo_buffer *b);
    The ways, best first, each falling through to the next when it can't (hwvideo_show_why says why):
    - HWVIDEO_SHOW_GPU: the GPU converts and scales the frame where it is, straight onto the screen, through RISC3D's
      YUV present (RISC3D 0.18+: on the ARMX6 EtnaRender 0.28+ with the GC320, "Use the 2D core for video" ticked in
-     Configure's RISC3D page). Each picture buffer is imported once, for as long as it exists. The ARMX6's frames
-     (coda's) for now; video range only unless the driver takes full range. When the GPU refuses (the setting off,
+     Configure's RISC3D page). Each picture buffer is imported once, for as long as it exists. (0.14) Frames whose
+     buffer is I420 or NV12: the ARMX6's, and the VideoCore's (the Pi 4's V3DRender presents NV12 only: open with
+     config.layout NV12); video range only unless the driver takes full range. When the GPU refuses (the setting off,
      Turbo Graphics holding the core) it is asked again every 2 seconds.
    - HWVIDEO_SHOW_IPU2: the ARMX6's IPU2 (as hwvideo_frame_to_rgb_start), on a 32bpp screen with scaled_w a multiple
      of 8 and scaled_h even. One rectangle covering the whole scaled picture is converted straight onto the screen;
