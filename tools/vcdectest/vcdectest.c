@@ -31,6 +31,8 @@
  *      -I        (0.3.12) no direct input (VCDEC_NO_DIRECT_IN): the stream by
  *                bulk transfer, as before vcdec 0.4.12
  *      -g        open even if gpu_mem looks too small
+ *      -y WxH    (0.3.14) the decoder opened at WxH, not the MP4's own size (to see what an
+ *                open size the stream doesn't have does)
  *      -s N      after N pictures, vcdec_flush, and on from the last
  *                keyframe (a seek before the end: the EOS not yet sent)
  *      -E        decode to the end (EOF), then vcdec_flush (the decoder is
@@ -130,6 +132,7 @@ static sample_t *samples;
 static int nsamples, nal_size;
 static uint8_t ps[1024];                   /* the avcC's SPS and PPS, as Annex B */
 static uint32_t ps_len, mp4_w, mp4_h;
+static unsigned open_w, open_h;            /* (0.3.14) -y WxH: the size the decoder is opened at, not the MP4's */
 
 static uint32_t be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -861,6 +864,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(argv[i], "-W")) wait_efch = 1;
         else if (!strcmp(argv[i], "-L") && i + 1 < argc) reverse_n = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-g")) gpu_any = 1;
+        else if (!strcmp(argv[i], "-y") && i + 1 < argc) { if (sscanf(argv[++i], "%ux%u", &open_w, &open_h) != 2) open_w = open_h = 0; }
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) seek_after = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-E")) seek_end = 1;
         else if (!strcmp(argv[i], "-t")) timing = 1;
@@ -934,8 +938,9 @@ int probe_main(int argc, char **argv)
     strides[1] = strides[2] = (want_w + 1) / 2;
 
     vcdec_config_init(&cfg);
-    cfg.width = (int)mp4_w;
-    cfg.height = (int)mp4_h;
+    cfg.width = (int)(open_w ? open_w : mp4_w);
+    cfg.height = (int)(open_h ? open_h : mp4_h);
+    if (open_w) say("-y: the decoder opened at %ux%u, not the MP4's %ux%u\n", open_w, open_h, (unsigned)mp4_w, (unsigned)mp4_h);
     cfg.flags = (sync ? VCDEC_SYNC_RECEIVE : 0) | (gpu_any ? VCDEC_NO_GPU_MEM_CHECK : 0) | (verbose ? VCDEC_LOG_MESSAGES : 0) |
                 (no_direct ? VCDEC_NO_DIRECT : 0) | (no_direct_in ? VCDEC_NO_DIRECT_IN : 0) | (stop_on_par ? VCDEC_STOP_ON_PAR : 0) | (early_out ? VCDEC_OUT_EARLY : 0) |
                 (wait_efch ? VCDEC_OUT_AFTER_EFCH : 0) | way | memory;

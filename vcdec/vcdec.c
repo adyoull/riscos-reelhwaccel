@@ -362,8 +362,12 @@ static void handle_msg(vcdec *d, uint32_t got)
             vcm_logf(&d->m, "Format changed: %ux%u (crop %dx%d), buffers %u x %u bytes", (unsigned)fc.video.width,
                   (unsigned)fc.video.height, (int)fc.video.crop[2], (int)fc.video.crop[3],
                   (unsigned)fc.buffer_num_recommended, (unsigned)fc.buffer_size_recommended);
+            /* (0.4.18) the same crop too: on the Pi 4, a format change to a crop the output port wasn't set to
+               (a decoder opened at 1920x1088 for a 1080p stream, or 640x368 for 360p) gives no pictures until the
+               port is set again, which the reformat does */
             if ((fc.format.encoding == d->out_info.format.encoding || d->out_enc == ENC_NV12) && fc.video.width == d->out_info.video.width &&
-                fc.video.height == d->out_info.video.height && fc.buffer_size_min <= d->out_need) {
+                fc.video.height == d->out_info.video.height && fc.buffer_size_min <= d->out_need &&
+                fc.video.crop[2] == d->out_info.video.crop[2] && fc.video.crop[3] == d->out_info.video.crop[3]) {
                 /* the format set already: only the visible size, and the buffers */
                 d->out_info.video.crop[2] = fc.video.crop[2];
                 d->out_info.video.crop[3] = fc.video.crop[3];

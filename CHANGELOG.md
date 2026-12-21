@@ -1,5 +1,21 @@
 # Changes
 
+## devkit 0.2.50 (r100): vcdec 0.4.18, opened at a bigger size than the stream's; VCDecTest 0.3.14
+
+- **The cause of 0.2.49's "1088 oddity", found on the Pi 4.** The VideoCore gave no pictures when vcdec was opened at a size bigger than the stream's but the same once rounded up to the decoder's 16 lines:
+  - 1920×1088 or 1920×1084 for a 1080p stream;
+  - 640×368 for 360p.
+
+  Its format change then carries a crop (1080) different from the one the output port was set to (the open size), with the same buffer size. vcdec took that as "nothing to set up again" and only noted the crop. On the Pi 4 the decoder waits for the port to be set again first. Sizes that round to a different height (1072, 720, or a different width) already went through the full set-up, so they worked.
+- **vcdec 0.4.18:** a format change whose crop differs from the port's is handled as a new format: the port is disabled, set, enabled, and the buffers are given back. That's one more set-up, a few centiseconds, and only when the open size wasn't the stream's own.
+- **Who was affected:** a program that opens vcdec with a rounded-up or guessed size. FFmpeg's `h264_vchiq` and `h264_reelhw` pass the stream's own size, so Reel wasn't. HWVTest 0.1.21 was, without a checksum file; it now takes 1080 by default.
+- **VCDecTest 0.3.14:** `-y WxH` opens the decoder at that size instead of the MP4's.
+- **On the Pi 4 (native):**
+  - before the fix: 1080p opened at 1920×1088 (also with `-I`, `-D`, `-I -D`, `-W`) and at 1920×1084, and 360p at 640×368, gave no pictures; 1080, 1072 and 1280×720 were fine;
+  - with it: all ten runs decode every picture within rounding of FFmpeg's.
+  - Results in `dist/r99/results`.
+- **The fake** does as the Pi: a format change to a crop the output port wasn't set to waits until the port is set again. The new vcdec_test case opens 70×42 for a 70×38 stream. The mutant that ignores the crop is caught.
+
 ## devkit 0.2.49 (r99): the Pi's frames for the GPU. hwvideo 0.11, vcdec 0.4.17 (NV12), hevcdec 0.1.22, HWVTest 0.1.21
 
 - **Why:** the owner's go (21 Dec) for the GPU YUV design. V3DRender 0.64 presents NV12 on the Pi 4 through the TFU, which can't read I420, and asked which layouts our Pi frames use. EtnaRender's kit 29 has already proved the ARMX6's route with real VPU frames.

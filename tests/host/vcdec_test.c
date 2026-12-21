@@ -927,6 +927,23 @@ int main(int argc, char **argv)
     whole(VCDEC_SYNC_RECEIVE, 1, 0, 0, "whole, receives waited for");
     whole(0, 1, 1, 3, "whole, unaligned planes");
     whole(0, 0, 2, 1, "whole, odd strides");
+    {   /* (0.4.18) opened at a bigger size than the stream's (as HWVTest at 1088 for a 1080p clip): the format
+           change's crop differs, so the output port is set again; the fake, as the Pi 4, gives nothing until it is */
+        vcdec_config c2;
+        vcdec *d2 = NULL;
+        vcdec_config_init(&c2);
+        c2.width = W; c2.height = H + 4;     /* (H 38 and 42 both round up to 48: only the crop differs) */
+        reset_fake(); mp4_mode = 1; open_size_any = 1;
+        CHECK(vcdec_open(&d2, &c2) == VCDEC_OK, "open at %dx%d: %s", W, H + 4, vcdec_open_error());
+        if (d2) {
+            setup_planes(0, 0);
+            ngot = wrong_pics = 0;
+            r = feed(d2, 0, 12, 1);
+            CHECK(r == VCDEC_EOF && got_is(0, 12) && !wrong_pics && disables_out >= 1, "opened at %dx%d for %dx%d: %d, %d pictures (%d wrong), "
+                  "%d output disables", W, H + 4, W, H, r, ngot, wrong_pics, disables_out);
+            close70(d2, "opened at a bigger size");
+        }
+    }
     whole(VCDEC_OUT_NV12, 0, 0, 0, "whole, NV12 (copied out as I420)");
     whole(VCDEC_OUT_NV12, 1, 1, 3, "whole, NV12, receives late, unaligned planes");
     {   /* (0.4.17) NV12 held: two planes, said by the flag; where the buffer is */
