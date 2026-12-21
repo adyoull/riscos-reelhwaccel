@@ -1,5 +1,12 @@
 # Changes
 
+## devkit 0.2.54: the FFmpeg wrappers wait more kindly (patches 0001, 0003, 0004)
+
+From a review of the FFmpeg wrappers (the owner: "do them"):
+- **h264_reelhw, h264_vchiq and h264_encvchiq:** when nothing moved (the hardware's input full and no picture or packet ready, or the end being drained), the receive loop calls `sched_yield()` before trying again, so the program's other threads on that core get a turn (UnixLib's threads take turns on core 0). It isn't a sleep, so it adds no delay when they have nothing to do. Returning EAGAIN instead stays impossible (FFmpeg 5.1 loses a buffered packet at the end).
+- **h264_reelhw and h264_vchiq:** a keyframe given the stream's SPS/PPS in front (an MP4's avcC) is joined once and kept while the decoder's input is full, not scanned and copied again on every retry; `has_sps` stops at the first slice (an access unit's SPS comes before it), instead of looking through the whole picture.
+- No library changed; the devkit's patches are regenerated. FFmpeg host tests (decoders and encoder) pass.
+
 ## devkit 0.2.53: `hwvideo_frame_show`'s GPU way on the Pi 4 (V3DRender's NV12 present); hwvideo 0.14, vcdec 0.4.19, HWVTest 0.1.23
 
 - **The GPU way takes the VideoCore's frames too:** any frame `hwvideo_frame_buffer` describes as I420 or NV12 (vcdec's held pictures in its pools as well as coda's). On the Pi 4 V3DRender 0.64 presents NV12 only, so open with `config.layout = HWVIDEO_LAYOUT_NV12` (h264_reelhw `-nv12 1`); I420 frames there fall to the ARM, saying why. The Pi's HEVC (SAND) waits for V3DRender's layout 10.

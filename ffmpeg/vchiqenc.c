@@ -45,6 +45,7 @@
 #include <vcenc.h>
 
 #include "libavutil/opt.h"
+#include <sched.h>
 #include "libavutil/time.h"
 #include "avcodec.h"
 #include "codec_internal.h"
@@ -267,10 +268,13 @@ static int vchiqenc_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
             t0 = 0;
         } else if (!t0) {
             t0 = av_gettime_relative();
-        } else if (av_gettime_relative() - t0 > WAIT_US) {
-            av_log(avctx, AV_LOG_ERROR, "No packet from the VideoCore in %d s\n", WAIT_US / 1000000);
-            log_state(avctx, s);
-            return s->failed = AVERROR_EXTERNAL;
+        } else {
+            sched_yield();                  /* (nothing moved: the program's other threads on this core have a turn) */
+            if (av_gettime_relative() - t0 > WAIT_US) {
+                av_log(avctx, AV_LOG_ERROR, "No packet from the VideoCore in %d s\n", WAIT_US / 1000000);
+                log_state(avctx, s);
+                return s->failed = AVERROR_EXTERNAL;
+            }
         }
     }
 }

@@ -49,6 +49,7 @@
 #include "libavutil/avassert.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
+#include <sched.h>
 #include "libavutil/time.h"
 #include "avcodec.h"
 #include "codec_internal.h"
@@ -66,6 +67,7 @@ typedef struct VCHIQContext {
     int ps_size;                            /* front of each keyframe that hasn't its own (as */
     uint8_t *join;                          /* h264_mp4toannexb does from an avcC) */
     int join_size;
+    int joined;                             /* the waiting keyframe's size in join, once joined (0: not) */
     int draining;                           /* the caller has no more packets */
     int eos_sent;
     int failed;                             /* the AVERROR every call returns from now on */
@@ -180,8 +182,12 @@ static int has_sps(const uint8_t *p, int n)
 {
     for (int i = 0; i + 3 < n; i++)
         if (!p[i] && !p[i + 1] && p[i + 2] == 1) {
-            if ((p[i + 3] & 31) == 7)
+            int t = p[i + 3] & 31;
+            if (t == 7)
                 return 1;
+            if (t >= 1 && t <= 5)           /* (a slice: an access unit's SPS comes before its first, so the rest
+                                               of the picture needn't be looked through) */
+                return 0;
             i += 2;
         }
     return 0;
@@ -194,7 +200,10 @@ static int send_pkt(AVCodecContext *avctx, VCHIQContext *s)
     int size = s->pkt->size, r;
     unsigned flags = s->pkt->flags & AV_PKT_FLAG_KEY ? VCDEC_KEYFRAME : 0;
 
-    if (s->ps && (flags & VCDEC_KEYFRAME) && !has_sps(data, size)) {
+    if (s->joined) {                        /* (joined already: a retry while the decoder's input was full) */
+        data = s->join;
+        size = s->joined;
+    } else if (s->ps && (flags & VCDEC_KEYFRAME) && !has_sps(data, size)) {
         if (s->join_size < s->ps_size + size) {
             av_freep(&s->join);
             s->join_size = 0;
@@ -206,6 +215,7 @@ static int send_pkt(AVCodecContext *avctx, VCHIQContext *s)
         memcpy(s->join + s->ps_size, data, size);
         data = s->join;
         size += s->ps_size;
+        s->joined = size;
     }
     r = vcdec_send(s->d, data, size, s->pkt->pts, s->pkt->dts, flags);
     if (r == VCDEC_AGAIN)
@@ -216,6 +226,7 @@ static int send_pkt(AVCodecContext *avctx, VCHIQContext *s)
         return map_result(avctx, s, r, "Sending");
     }
     av_packet_unref(s->pkt);
+    s->joined = 0;
     return 1;
 }
 
@@ -345,9 +356,12 @@ static int vchiq_receive_frame(AVCodecContext *avctx, AVFrame *frame)
             t0 = 0;
         } else if (!t0) {
             t0 = av_gettime_relative();
-        } else if (av_gettime_relative() - t0 > WAIT_US) {
-            av_log(avctx, AV_LOG_ERROR, "No picture from the VideoCore in %d s\n", WAIT_US / 1000000);
-            return s->failed = AVERROR_EXTERNAL;
+        } else {
+            sched_yield();                  /* (nothing moved: the program's other threads on this core have a turn) */
+            if (av_gettime_relative() - t0 > WAIT_US) {
+                av_log(avctx, AV_LOG_ERROR, "No picture from the VideoCore in %d s\n", WAIT_US / 1000000);
+                return s->failed = AVERROR_EXTERNAL;
+            }
         }
     }
 }
@@ -357,6 +371,7 @@ static void vchiq_flush(AVCodecContext *avctx)
     VCHIQContext *s = avctx->priv_data;
     int r;
     av_packet_unref(s->pkt);
+    s->joined = 0;
     s->draining = s->eos_sent = 0;
     if (!s->failed && (r = vcdec_flush(s->d)) != VCDEC_OK)
         map_result(avctx, s, r, "Flushing");
