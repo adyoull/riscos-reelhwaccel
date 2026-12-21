@@ -1376,6 +1376,13 @@ int main(int argc, char **argv)
     CHECK(vcdec_check_stream(aubuf, make_au(0, 66)) == VCDEC_OK && vcdec_check_stream(aubuf, make_au(0, 77)) == VCDEC_OK &&
           vcdec_check_stream(aubuf, make_au(0, 244)) == VCDEC_UNSUPPORTED && vcdec_check_stream(aubuf, make_au(1, 244)) == VCDEC_OK,
           "vcdec_check_stream");
+    {   /* (0.4.20) the SPS looked for up to the first slice only: after an AUD and an SEI it's still found; after a slice
+           (another access unit's, if a packet held two) it isn't read */
+        static const uint8_t aud_sps[] = { 0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x06, 5, 1, 0x80, 0, 0, 0, 1, 0x67, 110, 0, 40, 0, 0, 1, 0x65, 0x88, 0x80 };
+        static const uint8_t slice_sps[] = { 0, 0, 0, 1, 0x65, 0x88, 0x80, 0x11, 0, 0, 0, 1, 0x67, 110, 0, 40 };
+        CHECK(vcdec_check_stream(aud_sps, sizeof aud_sps) == VCDEC_UNSUPPORTED && vcdec_check_stream(slice_sps, sizeof slice_sps) == VCDEC_OK,
+              "vcdec_check_stream: an SPS after an AUD and SEI, or after a slice");
+    }
 
     CHECK(vcdec_gpu_mem() == 76, "gpu_mem %u", vcdec_gpu_mem());
     vcdec_config_init(&c);
