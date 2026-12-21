@@ -1247,6 +1247,12 @@ static void show_tests(void)
     r = hwvideo_frame_show(f, &two[1], 1, 864, 480, HWVIDEO_SHOW_BT709);
     CHECK(r == HWVIDEO_OK && g3.presents == 2 && g3.imports_made == 1 && (g3.last_flags & 64), "gpu redraw: %d presents %d imports flags &%X", g3.presents,
           g3.imports_made, g3.last_flags);
+    /* (0.13) hwvideo_show_wait: one wait that sleeps, not polls */
+    {
+        int w0 = g3.wait_blocking;
+        hwvideo_frame_show(f, &two[1], 1, 864, 480, 0);
+        CHECK(hwvideo_show_wait(f, 10) == 1 && g3.wait_blocking == w0 + 1 && hwvideo_show_done(f), "show_wait: %d blocking waits", g3.wait_blocking - w0);
+    }
     /* 1:1: no scaling asked */
     hwvideo_frame_show(f, &whole, 1, 0, 0, 0);
     CHECK(!(g3.last_flags & 2) && g3.last_sw == 432, "gpu 1:1: flags &%X", g3.last_flags);

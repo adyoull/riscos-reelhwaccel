@@ -413,6 +413,25 @@ int hwvideo_show_done(hwvideo_frame *f)
     return 1;
 }
 
+/* waits up to cs centiseconds (-1: until done) for what was shown of f: 1 done, 0 not yet */
+int hwvideo_show_wait(hwvideo_frame *f, int cs)
+{
+    hwv_show_state *st;
+    if (!f) return 1;
+    st = hwv_frame_show_state(f);
+    if (st->fence) {
+        int r = r3d(RISC3D_Wait, gpu.ctx, st->fence, (uint32_t)cs, 0, NULL, NULL);
+        if (r == -R3D_ETIMEDOUT || r == -4) return 0;     /* (timed out, or interrupted: ask again) */
+        st->fence = 0;
+    }
+    if (ipu_job == f) {
+        if (hwv_not_core0(NULL, 0)) return 0;
+        if (ipu_wait(cs < 0 ? 100 : cs) == 0) return 0;
+        ipu_job = NULL;
+    }
+    return 1;
+}
+
 void hwv_show_frame_gone(hwvideo_frame *f)
 {
     hwv_show_state *st = hwv_frame_show_state(f);

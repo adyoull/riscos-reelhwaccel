@@ -288,6 +288,8 @@ typedef struct { int x, y, w, h, sx, sy; } hwvideo_rect;
 #define HWVIDEO_SHOW_CPU  3
 int hwvideo_frame_show(hwvideo_frame *f, const hwvideo_rect *rects, int n, int scaled_w, int scaled_h, unsigned flags);
 int hwvideo_show_done(hwvideo_frame *f);      /* 1: what was shown of f is on the screen, f may go back; never waits */
+int hwvideo_show_wait(hwvideo_frame *f, int cs);   /* as hwvideo_show_done, waiting up to cs centiseconds (-1: until done; the GPU's
+                                                 wait sleeps until its interrupt): 1 done, 0 not yet */
 int hwvideo_show_way(void);                   /* the way the last call used (HWVIDEO_SHOW_...) */
 const char *hwvideo_show_way_name(int way);   /* "gpu", "ipu2", "cpu", "none" */
 const char *hwvideo_show_why(void);           /* why the last call didn't use a better way ("" if it used the best) */

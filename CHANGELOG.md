@@ -10,7 +10,12 @@ The owner asked (through EtnaRender's handoff of 21 Dec) for Reel's faster path:
   3. **the ARM**, nearest pixel, BT.601/709, video or full range, either 32bpp order.
 - `hwvideo_show_done(f)` never waits; a frame given back before it says 1 waits up to 0.2 s first. `ReelHWAccel$Show` `ipu`/`cpu` leaves ways out. `hwvideo_close_all` (and exit) let the imports go and close RISC3D. Core 0 only.
 - No structure changed shape: programs built against 0.2.51 link unchanged.
-- **HWVTest 0.1.22:** `-P WxH` shows every picture at (64, 64) as a player would, timed to on the screen, ways counted, the first compared with the ARM's conversion; `-U` two rectangles; Show Obey file → ResultShow.
+- `hwvideo_show_wait(f, cs)`: as `hwvideo_show_done`, sleeping in RISC3D_Wait (or IPU2's wait) up to cs centiseconds.
+- **ARMX6 (TestAgent2, 21 Dec; `SCSI::HardDisc4.$.Test.HWVTest`, results in dist/r103/results):** every way works and every picture decoded is FFmpeg's.
+  - **GPU** (EtnaRender 0.30, the setting on for the run): every picture of hd, odd and small by the GPU, onto the screen. From the call to on the screen, 1080p to 1440x810 41.6–42.8 ms (two rectangles 62 ms), to 1920x1080 50 ms, to 1280x720 39 ms; 640x360 to 1280x720 18 ms; 426x240 1:1 1 ms. The same with `hwvideo_show_wait` as with polling, so the time is the present's own on these VPU buffers, well above EtnaRender kit 32's 6–10 ms for its own buffers: asked of EtnaRender.
+  - **IPU2** (the setting off: "the GPU doesn't show I420" said): 1080p to 1440x810 straight onto the screen 31 ms; two rectangles (converted, waited for, copied) 58 ms.
+  - **ARM**: 1080p to 1440x810 94 ms, within 1 of floating point.
+- **HWVTest 0.1.22:** `-P WxH` shows every picture at (64, 64) as a player would, timed to on the screen, ways counted, the first compared with the ARM's conversion; `-U` two rectangles; `-Q` polls instead of waiting; Show Obey file → ResultShow.
 - **Tests:** a fake RISC3D (caps, import, release, a present that paints the screen from the imported memory as the block says, fences after polls) and a fake screen in coda_test: the GPU way (two rectangles scaled, one import, done after its fence, a frame given back mid-present waited for, imports kept per buffer), the 2D core taken (IPU2, asked again after 2 s), full range not taken, IPU2 copied and onto the screen, a redraw not converted again, the ARM (BT.709, full range, RGB order, by the variable), clipping, 16bpp, bad calls, a worker core, imports released before the memory goes and RISC3D closed; HWVTest -P -U on the fake by the GPU and by the ARM.
 
 ## Release 0.2.51 (2026-12-21)

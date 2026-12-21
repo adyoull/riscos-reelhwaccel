@@ -8,7 +8,7 @@
  * Choices:ReelHWAccel.vpu_fw_imx6q, where !VPUFirmware puts it), or
  * (0.1.7) under RISC OS on Linux, Linux's own decoder (V4L2).
  *
- *   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-P WxH [-U]] [-B file] [-N] clip.h264 [expected.crc]
+ *   hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-P WxH [-U] [-Q]] [-B file] [-N] clip.h264 [expected.crc]
  *      -o file   also add the report to file
  *      -m n      stop after n pictures
  *      -b name   that backend only (else this machine's)
@@ -44,6 +44,7 @@
  *                picture on the screen compared with the ARM's nearest-pixel conversion. The screen is
  *                redrawn at the end (Wimp_ForceRedraw)
  *      -U        (0.1.22) with -P: two rectangles (the top and bottom halves), as a window partly covered
+ *      -Q        (0.1.22) with -P: hwvideo_show_done polled until it says done (else hwvideo_show_wait)
  *      -F n      (0.1.6) fed as a player: n receives for each access unit
  *                sent (else one), so little is queued
  *      (0.1.6) with -S or -T, a first decode with nothing skipped learns
@@ -208,7 +209,7 @@ static int close_to(const uint8_t *p, int w, int h, int j)
 
 
 /* (0.1.22) -P: shown by hwvideo_frame_show, as a player: the frame before given back once this one is on the screen */
-static int show_w = -1, show_h, show_split, show_n, show_ways[4], show_refused, show_checked;
+static int show_poll, show_w = -1, show_h, show_split, show_n, show_ways[4], show_refused, show_checked;
 static hwvideo_frame *show_prev;
 static uint32_t show_cs, show_polls;
 static double show_mean;
@@ -263,7 +264,8 @@ static int show_one(hwvideo_frame *fr, const uint8_t *i420)
     if (r != HWVIDEO_OK) { say("Show: picture %d not shown: %s\n", show_n, hwvideo_show_why()); show_refused = 1; return 0; }
     if (!show_why[0] && hwvideo_show_why()[0]) snprintf(show_why, sizeof show_why, "%s", hwvideo_show_why());
     show_ways[hwvideo_show_way()]++;
-    while (!hwvideo_show_done(fr)) show_polls++;
+    if (show_poll) while (!hwvideo_show_done(fr)) show_polls++;
+    else while (!hwvideo_show_wait(fr, 100)) show_polls++;
     show_cs += now_cs() - t0;
     if (show_n++ == 0 && i420) { show_worst = show_check(fr, i420, in.width, in.height, sw, sh); show_checked = 1; }
     if (show_prev) hwvideo_frame_release(show_prev);
@@ -276,9 +278,10 @@ static void show_end(void)
     _kernel_swi_regs r;
     if (show_prev) { hwvideo_frame_release(show_prev); show_prev = NULL; }
     if (show_w < 0 || !show_n) return;
-    say("Shown (hwvideo_frame_show at (64, 64)%s): %d pictures, %d by the GPU, %d by IPU2, %d by the ARM; %u.%u ms each from the call to on the screen (%u polls)\n",
+    say("Shown (hwvideo_frame_show at (64, 64)%s): %d pictures, %d by the GPU, %d by IPU2, %d by the ARM; %u.%u ms each from the call to on the screen (%u %s)\n",
         show_split ? ", two rectangles" : "", show_n, show_ways[1], show_ways[2], show_ways[3], (unsigned)(show_cs * 10 / (uint32_t)show_n),
-        (unsigned)(show_cs * 100 / (uint32_t)show_n % 10), (unsigned)show_polls);
+        (unsigned)(show_cs * 100 / (uint32_t)show_n % 10), (unsigned)show_polls,
+        show_poll ? "polls of hwvideo_show_done" : "waits of a second timed out (hwvideo_show_wait)");
     if (show_why[0]) say("Shown: not the GPU or not IPU2 because %s\n", show_why);
     if (show_checked && show_worst >= 0)
         say("Shown: the first picture on the screen against the ARM's nearest-pixel conversion: mean %.2f out, worst %d (the GPU and IPU2 filter: a guide)\n",
@@ -494,6 +497,7 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-A")) rgb_along = 1;
         else if (!strcmp(a, "-P") && n) { if (sscanf(n, "%dx%d", &show_w, &show_h) != 2) show_w = show_h = 0; i++; }
         else if (!strcmp(a, "-U")) show_split = 1;
+        else if (!strcmp(a, "-Q")) show_poll = 1;
         else if (!strcmp(a, "-g") && n) { if (sscanf(n, "%dx%d", &rgb_w, &rgb_h) != 2) rgb_w = rgb_h = 0; i++; }
         else if (!strcmp(a, "-H")) hold = 1;
         else if (!strcmp(a, "-B") && n) { kit = n; i++; }
@@ -506,11 +510,11 @@ int probe_main(int argc, char **argv)
         else if (!clip) clip = a;
         else if (!crc) crc = a;
         else if (!sigs) sigs = a;
-        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-P WxH [-U]] [-B file] [-N] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
+        else { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-P WxH [-U] [-Q]] [-B file] [-N] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
     }
     if (kit) maxpics = 1;
     if (noread) crc = NULL;
-    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-P WxH [-U]] [-B file] [-N] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
+    if (!clip) { printf("Usage: hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-w file] [-g WxH] [-W file] [-A] [-P WxH [-U] [-Q]] [-B file] [-N] clip.h264 [expected.crc [expected.sig]]\n"); return 2; }
     if (report) out2 = fopen(report, "a");
     say("\n==== HWVTest %s (hwvideo %s): %s%s%s%s%s\n", HWVTEST_VERSION, HWVIDEO_VERSION, clip, hold ? ", -H" : "", noread ? ", -n" : "",
         nv12 ? ", -N (NV12 frames asked for)" : "",
@@ -698,7 +702,7 @@ out:
     free(pic); free(s); free(want); free(au_off); free(ref_pts); free(sig); sig = NULL; nsig = 0;
     hwvideo_rgb_free(rgb_mem); rgb_mem = NULL; rgb_w = rgb_h = rgb_n = rgb_checked = rgb_worst = rgb_refused = 0; rgb_cs = rgb_polls = 0;
     rgb_wait_cs = 0; rgb_along = 0;
-    show_w = -1; show_split = 0; show_refused = 0;
+    show_w = -1; show_split = 0; show_refused = 0; show_poll = 0;
     rgb_sum = rgb_cnt = rgb_far = 0;
     free(rgb_px); free(rgb_py); rgb_px = rgb_py = NULL;
     want = NULL; au_off = NULL;
