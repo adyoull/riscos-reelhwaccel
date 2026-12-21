@@ -95,7 +95,7 @@ for way in "" "-ss 0.24" "-zero_copy 0"; do
   exp=$want
   [ "$way" = "-ss 0.24" ] && exp=$(echo "$want" | cut -d' ' -f7-)
   [ "$got" = "$exp" ] || { echo "FAIL: ffmpeg -c:v h264_reelhw $way: $got"; bad=1; }
-  grep -q "H.264 on vcdec (hwvideo 0.11)" "$O/reelhw.err" || { echo "FAIL: h264_reelhw $way didn't say vcdec"; bad=1; }
+  grep -q "H.264 on vcdec (hwvideo 0.12)" "$O/reelhw.err" || { echo "FAIL: h264_reelhw $way didn't say vcdec"; bad=1; }
   grep -q "fake_vc: 0 failures" "$O/reelhw.err" && ! grep -q FAIL "$O/reelhw.err" ||
     { echo "FAIL: the fake after h264_reelhw $way:"; cat "$O/reelhw.err"; bad=1; }
 done

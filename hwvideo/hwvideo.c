@@ -102,7 +102,8 @@ static char open_err[512];
    (frames released, decoders closed) is done first */
 static core0_job *deferred;
 static int not_core0(char *err, size_t n) { return core0_refuse(hv_swi, &deferred, err, n); }
-static hwvideo_frame *live_coda;                /* (0.7) */
+static hwvideo_frame *live_coda;                /* (0.7) frames given out and not released (hwvideo_frame_find): coda's,
+                                                   and (0.11) vcdec's */
 static void rgb_tick(void);                     /* (0.7.1) */
 static void frame_release_(hwvideo_frame *f);   /* (0.10) on core 0 */
 
@@ -487,6 +488,7 @@ int hwvideo_receive(hwvideo *d, hwvideo_frame **out)
             if (r != VCDEC_OK) { free(f); return from_vcdec(r); }
             f->backend = HWVIDEO_BACKEND_VCDEC;
             if (pic.flags & VCDEC_PIC_NV12) layout = HWVIDEO_LAYOUT_NV12;   /* (0.11) */
+            f->live_next = live_coda; live_coda = f;
         }
         f->info.width = pic.width;
         f->info.height = pic.height;
@@ -654,7 +656,7 @@ void hwvideo_frame_release(hwvideo_frame *f)
 
 static void frame_release_(hwvideo_frame *f)
 {
-    if (f->backend == HWVIDEO_BACKEND_CODA)
+    if (f->backend == HWVIDEO_BACKEND_CODA || f->backend == HWVIDEO_BACKEND_VCDEC)
         for (hwvideo_frame **pp = &live_coda; *pp; pp = &(*pp)->live_next) if (*pp == f) { *pp = f->live_next; break; }
     if (f->hold) vcdec_release(f->hold);
     if (f->cd) coda_release(f->cd, f->cbuf);

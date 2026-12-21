@@ -24,6 +24,7 @@
 #include <libavformat/avformat.h>
 #include <libavutil/opt.h>
 #include "fake_vc.h"
+#include "hwvideo.h"                         /* (hwvideo 0.11) hwvideo_frame_find on h264_reelhw's NV12 frames */
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL: " __VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -33,10 +34,24 @@ static AVFrame *kept[8];                     /* (decode: the last `keep` frames 
 static int keep;
 
 /* a frame from the fake: 70x38, Y = value, U +1, V +2 */
+static int nv12_frames, nv12_found;           /* (hwvideo 0.11) h264_reelhw -nv12: NV12 frames, and ones hwvideo_frame_find finds */
 static void take_frame(const AVFrame *f, int64_t frames_pts)
 {
     int k = (int)frames_pts, v = fake_vc_value(k), ok = f->width == fake_vc_width() && f->height == fake_vc_height() &&
-        f->format == AV_PIX_FMT_YUV420P;
+        (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_NV12);
+    if (ok && f->format == AV_PIX_FMT_NV12) {   /* Y, then U and V side by side */
+        for (int y = 0; y < f->height && ok; y++)
+            for (int x = 0; x < f->width && ok; x++) ok = f->data[0][y * f->linesize[0] + x] == (uint8_t)v;
+        for (int y = 0; y < (f->height + 1) / 2 && ok; y++)
+            for (int x = 0; x < (f->width + 1) / 2 && ok; x++)
+                ok = f->data[1][y * f->linesize[1] + 2 * x] == (uint8_t)(v + 1) && f->data[1][y * f->linesize[1] + 2 * x + 1] == (uint8_t)(v + 2);
+        nv12_frames++;
+        if (hwvideo_frame_find(f->data[0])) nv12_found++;
+        if (!ok) wrong++;
+        if (fake_vc_in_pool(f->data[0])) from_pool++;
+        if (ngot < 64) got[ngot++] = k;
+        return;
+    }
     for (int p = 0; p < 3 && ok; p++) {
         int w = p ? (f->width + 1) / 2 : f->width, h = p ? (f->height + 1) / 2 : f->height;
         for (int y = 0; y < h && ok; y++)
@@ -60,6 +75,7 @@ static int pci_option;                       /* open_file: -pci_memory 1 (h264_v
 static const char *dec_name = "h264_vchiq";  /* (hwvideo 0.1) or h264_reelhw: the same cases through hwvideo */
 static int reelhw;
 static int copy_option;                      /* open_file: -zero_copy 0 */
+static int nv12_option;                      /* open_file: -nv12 1 (h264_reelhw's) */
 static int open_file(run_t *r)
 {
     const AVCodec *c = avcodec_find_decoder_by_name(dec_name);
@@ -76,6 +92,7 @@ static int open_file(run_t *r)
     r->frame = av_frame_alloc();
     if (pci_option) av_opt_set_int(r->dec->priv_data, "pci_memory", 1, 0);
     if (copy_option) av_opt_set_int(r->dec->priv_data, "zero_copy", 0, 0);
+    if (nv12_option) av_opt_set_int(r->dec->priv_data, "nv12", 1, 0);
     return avcodec_open2(r->dec, c, NULL);
 }
 
@@ -186,6 +203,25 @@ int main(int argc, char **argv)
     }
     close_file(&r);
     CHECK(fake_vc_cleaned("zero_copy 0"), "zero_copy 0: not cleaned up");
+
+    if (reelhw) {   /* (hwvideo 0.11) -nv12 1: NV12 frames from the VideoCore, in place (found by hwvideo_frame_find) and copied */
+        for (int cp = 0; cp < 2; cp++) {
+            fake_vc_reset();
+            ngot = wrong = from_pool = nv12_frames = nv12_found = 0;
+            nv12_option = 1; copy_option = cp;
+            e = open_file(&r);
+            nv12_option = copy_option = 0;
+            CHECK(!e && r.dec->pix_fmt == AV_PIX_FMT_NV12, "nv12%s: open %d, pix_fmt %d", cp ? ", zero_copy 0" : "", e, e ? -1 : (int)r.dec->pix_fmt);
+            if (!e) {
+                e = decode(&r, 0);
+                CHECK(e == AVERROR_EOF && got_is(0, 12) && !wrong && nv12_frames == 12 && from_pool == (cp ? 0 : 12) && nv12_found == (cp ? 0 : 12),
+                      "nv12%s: %d, %d frames, %d wrong, %d NV12, %d from the pool, %d found", cp ? ", zero_copy 0" : "", e, ngot, wrong,
+                      nv12_frames, from_pool, nv12_found);
+            }
+            close_file(&r);
+            CHECK(fake_vc_cleaned("nv12"), "nv12: not cleaned up");
+        }
+    }
 
     /* frames kept (three at a time, as a player's queue; with the one being taken, the four that
        out_buffers 6 lets be held): still held, not written over; past

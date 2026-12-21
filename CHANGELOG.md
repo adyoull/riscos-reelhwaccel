@@ -1,5 +1,22 @@
 # Changes
 
+## devkit 0.2.51 (r101): h264_reelhw's `nv12` option; hwvideo 0.12
+
+- **Asked by riscos-ffmpeg** (`FFmpeg/handoffs/2026-12-21-ffmpeg-to-reelhwaccel-0.2.50-taken-nv12-option-yes.md`): a private `nv12` option in 0004, for the Pi 4's GPU route (V3DRender's TFU reads NV12).
+- **h264_reelhw `nv12`** (bool, 0 by default):
+  - when set, hwvideo is opened with `layout = HWVIDEO_LAYOUT_NV12`;
+  - frames come out as `AV_PIX_FMT_NV12` where the backend gave NV12 (the VideoCore), and as `yuv420p` where it didn't (the ARMX6's VPU);
+  - each frame's format follows its own layout, so a frame is never described as the wrong one;
+  - with `zero_copy` (the default), `data[0]` and `data[1]` are the decoder's own buffer (from `hwvideo_frame_buffer`); with `zero_copy 0`, the rows are copied into an ordinary NV12 frame;
+  - the open line says ", NV12", or "(nv12: this decoder gives YUV420P)";
+  - `pix_fmts` lists NV12 too.
+- **hwvideo 0.12:** `hwvideo_frame_find` also finds the VideoCore's frames (held, not yet released), so `hwvideo_frame_find(avframe->data[0])` gives the frame for `hwvideo_frame_buffer` on the Pi, as on the ARMX6. `hwvideo_frame_to_rgb_start` still takes only the ARMX6's frames.
+- **Tests:**
+  - vchiq_test (h264_reelhw) decodes with `nv12` 1, in place and copied. Every frame must be NV12 with the fake's values in Y and the interleaved UV; in place, every frame must come from the pool and be found by `hwvideo_frame_find`.
+  - Three mutants, all caught: the option ignored, UV taken from Y's offset, and the VideoCore's frames left out of the find list.
+  - The first mutant also showed a frame described with the wrong format could crash, hence each frame's own format.
+- Patches 0001–0003 and the HWVideoIPU module are unchanged; 0004 is regenerated.
+
 ## devkit 0.2.50 (r100): vcdec 0.4.18, opened at a bigger size than the stream's; VCDecTest 0.3.14
 
 - **The cause of 0.2.49's "1088 oddity", found on the Pi 4.** The VideoCore gave no pictures when vcdec was opened at a size bigger than the stream's but the same once rounded up to the decoder's 16 lines:

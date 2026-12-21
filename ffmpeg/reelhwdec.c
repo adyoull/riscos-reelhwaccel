@@ -18,6 +18,10 @@
  * other than Baseline, Main and High, 10-bit or 4:2:2, too big, or no
  * hardware. ReelHWAccel$Backend (or the backend option) names one.
  *
+ * (hwvideo 0.11) nv12: NV12 frames (data[0] Y, data[1] the interleaved UV)
+ * where the decoder can give them (the VideoCore), for GPUs that read NV12
+ * (the Pi 4's TFU); YUV420P elsewhere (the i.MX6's VPU) and when off.
+ *
  * Copyright (C) 2026 Andrew Youll
  *
  * This file is part of FFmpeg's RISC OS port.
@@ -65,6 +69,8 @@ typedef struct ReelHWContext {
     int skip_set;                           /* the skip mode given to hwvideo (from skip_frame), or -1 */
     char *backend;                          /* option: "" any, "vcdec", "coda", "v4l2" */
     int zero_copy;                          /* option */
+    int nv12;                               /* option (hwvideo 0.11) */
+    enum AVPixelFormat pix_fmt;             /* YUV420P, or NV12 (nv12, where the backend gives it) */
     int out_buffers;                        /* option */
     int64_t drop_before;                    /* option */
 } ReelHWContext;
@@ -146,6 +152,7 @@ static av_cold int reelhw_init(AVCodecContext *avctx)
     c.out_buffers = s->out_buffers ? s->out_buffers : s->zero_copy ? 6 : 3;
     c.log = reelhw_log;
     c.log_handle = avctx;
+    if (s->nv12) c.layout = HWVIDEO_LAYOUT_NV12;
     if (s->backend && *s->backend) {
         if (!strcmp(s->backend, "vcdec")) c.backend = HWVIDEO_BACKEND_VCDEC;
         else if (!strcmp(s->backend, "coda")) c.backend = HWVIDEO_BACKEND_CODA;
@@ -164,9 +171,11 @@ static av_cold int reelhw_init(AVCodecContext *avctx)
     hwvideo_get_caps(s->d, &s->caps);
     s->drop_set = AV_NOPTS_VALUE;
     s->skip_set = -1;
-    avctx->pix_fmt = AV_PIX_FMT_YUV420P;
-    av_log(avctx, AV_LOG_VERBOSE, "H.264 on %s (hwvideo %s), %dx%d, %d buffers%s\n", s->caps.name, HWVIDEO_VERSION, w, h,
-           c.out_buffers, s->zero_copy ? ", zero-copy" : "");
+    s->pix_fmt = s->nv12 && (s->caps.features & HWVIDEO_FEAT_NV12) ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+    avctx->pix_fmt = s->pix_fmt;
+    av_log(avctx, AV_LOG_VERBOSE, "H.264 on %s (hwvideo %s), %dx%d, %d buffers%s%s\n", s->caps.name, HWVIDEO_VERSION, w, h,
+           c.out_buffers, s->zero_copy ? ", zero-copy" : "", s->pix_fmt == AV_PIX_FMT_NV12 ? ", NV12" :
+           s->nv12 ? " (nv12: this decoder gives YUV420P)" : "");
     return 0;
 }
 
@@ -233,8 +242,46 @@ static int output_frame(AVCodecContext *avctx, ReelHWContext *s, AVFrame *frame,
             return r;
         }
     }
-    avctx->pix_fmt = AV_PIX_FMT_YUV420P;
-    if (s->zero_copy && hwvideo_frame_planes(f, planes, strides) == HWVIDEO_OK) {
+    avctx->pix_fmt = in.layout == HWVIDEO_LAYOUT_NV12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;   /* (each frame's own) */
+    if (in.layout == HWVIDEO_LAYOUT_NV12) {   /* (hwvideo 0.11, nv12) Y and the UV rows, from the frame's buffer */
+        hwvideo_buffer b;
+        const uint8_t *src[2];
+        if (hwvideo_frame_buffer(f, &b) != HWVIDEO_OK) {
+            hwvideo_frame_release(f);
+            av_log(avctx, AV_LOG_ERROR, "An NV12 frame that can't be given\n");
+            return AVERROR_BUG;
+        }
+        src[0] = (const uint8_t *)b.base + b.offset[0];
+        src[1] = (const uint8_t *)b.base + b.offset[1];
+        if (s->zero_copy) {
+            frame->buf[0] = av_buffer_create((uint8_t *)b.base, b.size, release_frame, f, AV_BUFFER_FLAG_READONLY);
+            if (!frame->buf[0]) {
+                hwvideo_frame_release(f);
+                return AVERROR(ENOMEM);
+            }
+            if ((r = ff_decode_frame_props(avctx, frame)) < 0) {
+                av_frame_unref(frame);
+                return r;
+            }
+            for (int i = 0; i < 2; i++) {
+                frame->data[i] = (uint8_t *)src[i];
+                frame->linesize[i] = b.stride[i];
+            }
+            frame->width = in.width;
+            frame->height = in.height;
+            frame->format = AV_PIX_FMT_NV12;
+        } else {                            /* copied into an ordinary frame */
+            if ((r = ff_get_buffer(avctx, frame, 0)) < 0) {
+                hwvideo_frame_release(f);
+                return r;
+            }
+            for (int y = 0; y < in.height; y++)
+                memcpy(frame->data[0] + (size_t)y * frame->linesize[0], src[0] + (size_t)y * b.stride[0], in.width);
+            for (int y = 0; y < (in.height + 1) / 2; y++)
+                memcpy(frame->data[1] + (size_t)y * frame->linesize[1], src[1] + (size_t)y * b.stride[1], 2 * ((in.width + 1) / 2));
+            hwvideo_frame_release(f);
+        }
+    } else if (s->zero_copy && hwvideo_frame_planes(f, planes, strides) == HWVIDEO_OK) {
         const uint8_t *end = planes[0];     /* (the buffer: every plane, so each is inside it) */
         for (int i = 0; i < 3; i++) {
             const uint8_t *e = planes[i] + strides[i] * (i ? (in.height + 1) / 2 : in.height);
@@ -368,6 +415,8 @@ static const AVOption options[] = {
       AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 16, VD },
     { "drop_before", "pictures before this pts (the packets' time base) decoded but not output", OFFSET(drop_before),
       AV_OPT_TYPE_INT64, { .i64 = AV_NOPTS_VALUE }, INT64_MIN, INT64_MAX, VD },
+    { "nv12", "NV12 frames where the decoder gives them (the VideoCore), for GPUs that read NV12; YUV420P elsewhere",
+      OFFSET(nv12), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VD },
     { NULL }
 };
 
@@ -392,7 +441,7 @@ const FFCodec ff_h264_reelhw_decoder = {
     .p.priv_class   = &reelhw_class,
     .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING | AV_CODEC_CAP_HARDWARE,
     .caps_internal  = FF_CODEC_CAP_SETS_PKT_DTS | FF_CODEC_CAP_INIT_CLEANUP,
-    .p.pix_fmts     = (const enum AVPixelFormat[]) { AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE },
+    .p.pix_fmts     = (const enum AVPixelFormat[]) { AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12, AV_PIX_FMT_NONE },
     .p.profiles     = NULL_IF_CONFIG_SMALL(ff_h264_profiles),
     .p.wrapper_name = "reelhw",
 };
