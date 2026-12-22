@@ -7,6 +7,7 @@
 - **A stream larger than the size given to `hwvideo_open`** is decoded too (up to 1920x1088); it was refused.
 - The VideoCore and V4L2 backends already followed size changes.
 - **HWVTest 0.1.26:** `clips.sizes`, five sizes in one stream.
+- **ARMX6 (results in dist/r110/results):** a stream of 220 pictures, 384x216 to 960x540, 704x396, 384x216, 1280x720 and 384x216, opened at the smallest: every picture exactly FFmpeg's, plain, with three held, with little queued, with skipping toggled and in three decoders in turn. A change costs 0-10 cs for the new frames, 0 once their memory is kept. 1080p, 640x360 and 426x240 still exact.
 - **Tests:** size up, down, with frames held, with runs waiting for stream, skipping, slow runs; more references; only the VUI different; a seek in the middle of a change; too big a change. Six of them decode into the wrong frames without the fix. Mutation checks on the new code.
 
 ## IPUProbe 0.04: the ARMX6's display side, read only (22 Dec 2026)
