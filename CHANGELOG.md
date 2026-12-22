@@ -1,5 +1,11 @@
 # Changes
 
+## IPUProbe 0.04: the ARMX6's display side, read only (22 Dec 2026)
+
+- **`ipuprobe -d`** (`-w SECS` then watches IPU1 and says each change): the interface each IPU drives, the display processor's planes, key and conversion, and the IDMAC channels behind them. Asked for by EtnaRender, with the owner's yes to reading IPU1. No register is written (`tools/ipuprobe/ipudisp.c` has no write in it).
+- **Found on the ARMX6 (1920x1200):** IPU1 drives the desktop through its DP and DI0: channel 23, 32bpp, one buffer at physical &10000000, never flipped. **The DP's foreground plane is the hardware mouse pointer** (channel 27, 32x32, alpha per pixel): its position followed the pointer each time it was moved. So there's no spare plane for a video overlay. IPU2 is idle.
+- **Corrected:** the DP registers were read from the SRM's shadow (&340000), which IMXVideo never writes and holds junk; the live ones are at &218000. 0.01-0.03's DP_COM_CONF line (plane on or off) was that junk, and named the wrong bit for global alpha.
+
 ## devkit 0.2.56: hwvideo 0.16, the ARMX6's VPU decodes while a picture is shown; HWVTest 0.1.25
 
 - **`coda_receive` starts the next decode before it gives a picture.** It used to start only at the next receive, so the VPU stood idle for as long as the program took to show each picture. No call or structure changed. With every other picture buffer held it still waits for one.

@@ -40,6 +40,9 @@
  * addresses, not stopped), with the IDMAC's bursts locked, and with the
  * channels' priority high. -K: then again with IPU2 at 264 MHz from the
  * MMDC clock (its own divider only, gated while changed, put back after).
+ * (0.04) -d: the display's side, read only (ipudisp.c): the interface each
+ * IPU drives, the display processor's planes, key and conversion, and the
+ * IDMAC channels behind them. -w SECS: then IPU1 watched, each change said.
  *
  * Part of riscos-reelhwaccel. GPL version 2 (see COPYING).
  */
@@ -52,7 +55,7 @@
 #include "kernel.h"
 #include "../../common/contig.h"
 
-#define IPUPROBE_VERSION "0.03"
+#define IPUPROBE_VERSION "0.04"
 
 uint32_t coda_svc_read(uint32_t addr);     /* (CODAProbe's: a word read in SVC mode) */
 void coda_svc_write(uint32_t addr, uint32_t value);
@@ -65,7 +68,8 @@ void coda_svc_copy(void *dst, const void *src, uint32_t n);
 #define IPU2_PHYS      0x02800000u
 #define IPU_CM         0x00200000u          /* common: IPU_CONF, IDMAC at +0x8000 */
 #define IPU_IC         0x00220000u
-#define IPU_SRM        0x00340000u          /* the DP's registers (sync flow at +0) */
+#define IPU_SRM        0x00340000u          /* the DP's shadow registers (junk unless a driver uses them) */
+#define IPU_DP_LIVE    0x00218000u          /* the DP's own (its main flow at +0) */
 #define IPU_CONF       0x000
 #define IPU_DISP_GEN   0x0C4
 #define IDMAC_CONF     0x8000
@@ -117,7 +121,7 @@ static void look_ipu(int n, uint32_t phys, int clock_on)
     uint32_t cm, ic, srm, conf, ch1, ch2;
     say("\nIPU%d (physical &%08X): clock %s\n", n, (unsigned)phys, clock_on ? "on" : "off (not read)");
     if (!clock_on) return;
-    if (!(cm = map_io(phys + IPU_CM, 0x10000)) || !(ic = map_io(phys + IPU_IC, 0x1000)) || !(srm = map_io(phys + IPU_SRM, 0x1000))) {
+    if (!(cm = map_io(phys + IPU_CM, 0x10000)) || !(ic = map_io(phys + IPU_IC, 0x1000)) || !(srm = map_io(phys + IPU_DP_LIVE, 0x1000))) {
         say("  its registers can't be mapped\n");
         return;
     }
@@ -136,8 +140,7 @@ static void look_ipu(int n, uint32_t phys, int clock_on)
     }
     {
         uint32_t dp = coda_svc_read(srm + 0);
-        say("  DP_COM_CONF (sync) &%08X: foreground plane %s, CSC %u, %s\n", (unsigned)dp, dp & 1 ? "ON" : "off",
-            (unsigned)(dp >> 8 & 3), dp & 2 ? "global alpha" : "local alpha");
+        say("  DP_COM_CONF (live) &%08X: foreground plane %s (-d says more)\n", (unsigned)dp, dp & 1 ? "ON" : "off");
     }
 }
 
@@ -175,16 +178,24 @@ static void try_overlay(const char *what, int log2bpp, int modeflags, int ncolou
 }
 
 #include "ipuconv.c"
+#include "ipudisp.c"
 
 int main(int argc, char **argv)
 {
     uint32_t ccm, g;
-    int conv = 0;
+    int conv = 0, disp = 0, watch = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out2 = fopen(argv[++i], "a");
         else if (!strcmp(argv[i], "-c")) conv = 1;
         else if (!strcmp(argv[i], "-s")) conv = ipu_speed = 1;
         else if (!strcmp(argv[i], "-K")) ipu_clock = 1;
+        else if (!strcmp(argv[i], "-d")) disp = 1;
+        else if (!strcmp(argv[i], "-w") && i + 1 < argc) { disp = 1; watch = atoi(argv[++i]); }
+    }
+    if (disp) {
+        int r = disp_main(watch);
+        if (out2) fclose(out2);
+        return r;
     }
     if (conv) {
         int r = convert_main();
