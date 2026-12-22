@@ -62,7 +62,7 @@
 #include "../../hwvideo/hwvideo.h"
 #include "../../hwvideo/ipu.h"
 
-#define HWVTEST_VERSION "0.1.25"
+#define HWVTEST_VERSION "0.1.26"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -547,7 +547,7 @@ int probe_main(int argc, char **argv)
         say("No hardware decoder: %s\n\nResult: no decoder here\n", caps.why_not);
         goto out;
     }
-    pic = malloc((size_t)c.width * (size_t)c.height * 2);
+    pic = malloc((size_t)1920 * 1088 * 2);     /* (0.1.26: the largest, as a stream may grow part way) */
     if (toggle || feed > 1) say("Fed: %d receives an access unit%s\n", feed, toggle ? "; skipping turned on and off every" : "");
     if (toggle) say("  %d access units\n", toggle);
     ptscheck = crc && (skip || toggle) && (ref_pts = calloc((size_t)nwant + 1, sizeof *ref_pts)) != NULL;

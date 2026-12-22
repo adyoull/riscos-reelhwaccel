@@ -174,6 +174,8 @@ struct coda {
     uint32_t skipped, skip_odd;             /* (0.5) pictures skipped; runs with skipping on that said neither (logged once) */
     uint32_t run_fed;                       /* (0.5.1) when stream last came for the run under way */
     uint32_t run_bits;                      /* (0.5.1) the skip bits the run under way was started with */
+    uint32_t sps_key;                       /* (hwvideo 0.17) what the sequence's SPS says that its frames depend on, or 0 */
+    int changing;                           /* (0.17) an SPS saying otherwise came: draining, before it's taken */
     int w, h, w16, h16, vw, vh, left, top;  /* (w, h: the size asked for; w16, h16 the stream's) */
     void (*log)(void *, const char *);
     void *log_handle;
@@ -777,13 +779,114 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
 
 /* ---- the stream ---- */
 
+/* (hwvideo 0.17) an access unit's SPS, as far as its size: a bit reader over the NAL, its emulation prevention
+   bytes left out */
+typedef struct { const uint8_t *p, *end; int zeros, bit, bad; } bits_t;
+static uint32_t bit(bits_t *b)
+{
+    uint32_t v;
+    if (b->p >= b->end) { b->bad = 1; return 0; }
+    v = *b->p >> (7 - b->bit) & 1;
+    if (++b->bit == 8) {
+        b->bit = 0;
+        b->zeros = *b->p ? 0 : b->zeros + 1;
+        b->p++;
+        if (b->zeros >= 2 && b->p < b->end && *b->p == 3) { b->p++; b->zeros = 0; }
+    }
+    return v;
+}
+static uint32_t bits(bits_t *b, int n) { uint32_t v = 0; while (n--) v = v << 1 | bit(b); return v; }
+static uint32_t ue(bits_t *b)
+{
+    int n = 0;
+    while (!b->bad && !bit(b)) if (++n > 31) { b->bad = 1; return 0; }
+    return b->bad ? 0 : (1u << n) - 1 + bits(b, n);
+}
+static int32_t se(bits_t *b) { uint32_t v = ue(b); return v & 1 ? (int32_t)(v / 2 + 1) : -(int32_t)(v / 2); }
+
+static uint32_t mix(uint32_t h, uint32_t v) { for (int i = 0; i < 4; i++, v >>= 8) h = (h ^ (v & 255)) * 16777619u; return h; }
+
+/* the SPS at p (after its NAL header) to end: its profile, level, size, cropping and number of reference frames, as
+   one number (its VUI, which doesn't change the frames' size, left out). If it can't be read, all its bytes */
+static uint32_t sps_mix(uint32_t h, const uint8_t *p, const uint8_t *end)
+{
+    bits_t b = { p, end, 0, 0, 0 };
+    uint32_t profile = bits(&b, 8), v = bits(&b, 16) & 0xff, k = mix(mix(h, profile), v), n;   /* (the constraint flags left out) */
+    ue(&b);
+    if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 || profile == 86 ||
+        profile == 118 || profile == 128) {
+        uint32_t chroma = ue(&b);
+        k = mix(k, chroma);
+        if (chroma == 3) bit(&b);
+        ue(&b); ue(&b); bit(&b);
+        if (bit(&b))                           /* the scaling lists */
+            for (int i = 0; i < (chroma == 3 ? 12 : 8) && !b.bad; i++)
+                if (bit(&b))
+                    for (int j = 0, last = 8, next = 8; j < (i < 6 ? 16 : 64) && !b.bad; j++) {
+                        if (next) next = (last + se(&b)) & 255;
+                        if (next) last = next;
+                    }
+    }
+    ue(&b);
+    v = ue(&b);                                /* pic_order_cnt_type */
+    if (v == 0) ue(&b);
+    else if (v == 1) { bit(&b); se(&b); se(&b); for (n = ue(&b); n && !b.bad; n--) se(&b); }
+    k = mix(k, ue(&b));                        /* reference frames */
+    bit(&b);
+    k = mix(k, ue(&b));                        /* the width and height, in macroblocks (or pairs) */
+    k = mix(k, ue(&b));
+    v = bit(&b);
+    k = mix(k, v);
+    if (!v) bit(&b);
+    bit(&b);
+    if (bit(&b)) for (int i = 0; i < 4; i++) k = mix(k, ue(&b));   /* cropping */
+    if (!b.bad) return k;
+    while (p < end) h = (h ^ *p++) * 16777619u;
+    return h;
+}
+
+/* an access unit's SPSs (there's usually one or none), so: 0 if it has none. They come before its first slice, so
+   the rest of the picture isn't looked through */
+static uint32_t sps_key(const uint8_t *p, size_t len)
+{
+    uint32_t h = 2166136261u;
+    int any = 0;
+    for (size_t i = 0; i + 3 < len; i++) {
+        int t;
+        size_t e;
+        if (p[i] || p[i + 1] || p[i + 2] != 1) continue;
+        t = p[i + 3] & 31;
+        if (t >= 1 && t <= 5) break;
+        i += 3;
+        if (t != 7) continue;
+        for (e = i + 1; e < len && !(e + 2 < len && !p[e] && !p[e + 1] && p[e + 2] <= 1); e++) {}
+        h = sps_mix(h, p + i + 1, p + e);
+        any = 1;
+        i = e - 1;
+    }
+    return any ? (h ? h : 1) : 0;
+}
+
 int coda_send(coda *c, const void *data, size_t len, int64_t pts, int keyframe)
 {
     uint32_t mask = c->bb.size - 1, at;
+    uint32_t key;
     if (c->dead) return HWVIDEO_ERROR;
+    if (c->changing) return HWVIDEO_AGAIN;     /* (until the pictures before the change have all been received) */
     if (c->eos) { snprintf(c->err, sizeof c->err, "sent after the end of the stream"); return HWVIDEO_EINVAL; }
     if (len + 1024 > c->bb.size) { snprintf(c->err, sizeof c->err, "an access unit of %u bytes: too big", (unsigned)len); return HWVIDEO_EINVAL; }
+    /* (hwvideo 0.17) an SPS with another size (or needing other frames) than the sequence's: the VPU would go on with
+       the frames it was given, writing a bigger picture past their ends (iPlayer in Strada, its quality going up:
+       green, torn pictures, and whatever memory was after them). So what's before it is drained as at the end of a
+       stream, and coda_receive starts a new sequence; until then this isn't taken */
+    if ((key = sps_key(data, len)) != 0 && c->sps_key && key != c->sps_key) {
+        c->changing = 1;
+        coda_log(c, "coda: the stream's SPS changed: a new sequence after the pictures before it");
+        coda_send_eos(c);
+        return HWVIDEO_AGAIN;
+    }
     if ((c->in - c->outpos) + len + 512 >= c->bb.size || c->mcount == NMETA) return HWVIDEO_AGAIN;
+    if (key) c->sps_key = key;
     at = c->in & mask;
     if (at + len <= c->bb.size) memcpy((uint8_t *)c->bb.p + at, data, len);
     else {
@@ -804,6 +907,7 @@ int coda_send(coda *c, const void *data, size_t len, int64_t pts, int keyframe)
 int coda_send_eos(coda *c)
 {
     if (c->dead) return HWVIDEO_ERROR;
+    if (c->changing && c->eos) return HWVIDEO_AGAIN;   /* (0.17: the program's own, with a change under way: after it) */
     c->eos = 1;
     c->hold = 0;
     if (c->run_out >= 0) wr(c->vpu, BIT_BIT_STREAM_PARAM, STREAM_END_FLAG);   /* (0.5.1) a run under way: no more is coming */
@@ -865,6 +969,7 @@ static int seq_init(coda *c)
     sync_from_device(c);
     while (c->mcount && (int32_t)(c->outpos - c->meta[c->mhead].end) >= 0) { c->mhead = (c->mhead + 1) % NMETA; c->mcount--; }
     if (!rd(c->vpu, 0x1c0)) {                /* RET_DEC_SEQ_SUCCESS */
+        if (c->eos && c->changing) { c->eof = 1; return HWVIDEO_AGAIN; }   /* (0.17: nothing in it, before the change) */
         if (c->eos) return fail(c, HWVIDEO_ERROR, "SEQ_INIT failed: error &%X", (unsigned)rd(c->vpu, 0x1e0));
         c->hold = 1;                         /* (not enough of the stream yet) */
         return HWVIDEO_AGAIN;
@@ -879,8 +984,9 @@ static int seq_init(coda *c)
     c->vh = c->h16 - c->top - (int)(tb & 0x3ff);
     coda_log(c, "coda: %dx%d (shown %dx%d), %d frames, picture buffers %s", c->w16, c->h16, c->vw, c->vh, c->nframes,
              c->armop_cci ? "cached" : "not cacheable");
-    if (c->w16 > (((c->w + 15) & ~15)) || c->h16 > ((c->h + 15) & ~15) || c->vw <= 0 || c->vh <= 0 || (c->left & 1) || (c->top & 1))
-        return fail(c, HWVIDEO_UNSUPPORTED, "the stream is %dx%d, larger than the %dx%d asked for", c->w16, c->h16, c->w, c->h);
+    /* (0.17) larger than was asked for at the open: the picture buffers made bigger as they're used (out_fits) */
+    if (c->w16 > 1920 || c->h16 > 1088 || c->vw <= 0 || c->vh <= 0 || (c->left & 1) || (c->top & 1))
+        return fail(c, HWVIDEO_UNSUPPORTED, "the stream is %dx%d (shown %dx%d): at most 1920x1088", c->w16, c->h16, c->vw, c->vh);
     if (c->nframes <= 0 || c->nframes > MAX_FRAMES) return fail(c, HWVIDEO_UNSUPPORTED, "%d frames needed: at most %d", c->nframes, MAX_FRAMES);
     c->seq = 1;
     return HWVIDEO_OK;
@@ -1022,6 +1128,15 @@ static int free_out(const coda *c)
     return -1;
 }
 
+/* (0.17) output buffer o, which nobody has, big enough for this sequence's pictures */
+static int out_fits(coda *c, int o)
+{
+    uint32_t need = (uint32_t)(c->w16 * c->h16) * 3 / 2;
+    if (c->out[o].cap >= need) { c->out[o].size = need; return HWVIDEO_OK; }
+    pool_free(&c->out[o]);
+    return take(c, &c->out[o], need, K_OUT, "picture", c->armop_cci != 0, NULL);
+}
+
 int coda_receive(coda *c, coda_picture *p)
 {
     for (;;) {
@@ -1046,7 +1161,8 @@ int coda_receive(coda *c, coda_picture *p)
             p->buf_gen = c->out[b].gen; p->buf_cached = c->out[b].cached;
             /* (0.16) the next run started before this picture is given, so the VPU decodes while the program shows it
                (it stood idle for exactly the time a picture took to show: 170 of 392 cs on the ARMX6) */
-            if (!c->dead && !c->eof && c->seq && c->run_out < 0 && job_ready(c) && (o = free_out(c)) >= 0) pic_start(c, o);
+            if (!c->dead && !c->eof && c->seq && c->run_out < 0 && job_ready(c) && (o = free_out(c)) >= 0 &&
+                out_fits(c, o) == HWVIDEO_OK) pic_start(c, o);
             return HWVIDEO_OK;
         }
         if (c->dead) return HWVIDEO_ERROR;
@@ -1064,6 +1180,10 @@ int coda_receive(coda *c, coda_picture *p)
             pic_finish(c);
             continue;
         }
+        if (c->eof && c->changing) {           /* (0.17) everything before the change given: ready for the new sequence */
+            r = coda_flush(c);
+            return r == HWVIDEO_OK ? HWVIDEO_AGAIN : r;
+        }
         if (c->eof) return HWVIDEO_EOF;
         if (!job_ready(c)) { if (c->seq && !c->eos) c->starved++; return HWVIDEO_AGAIN; }
         if (!c->seq) {
@@ -1072,6 +1192,7 @@ int coda_receive(coda *c, coda_picture *p)
             continue;
         }
         if ((o = free_out(c)) < 0) { c->all_held++; return HWVIDEO_AGAIN; }   /* every picture buffer held: release some */
+        if ((r = out_fits(c, o)) != HWVIDEO_OK) return r;
         pic_start(c, o);                       /* (and back round: finished already?) */
     }
 }
@@ -1118,6 +1239,8 @@ int coda_flush(coda *c)
     c->in = c->outpos = 0;
     c->mhead = c->mcount = 0;
     c->seq = c->hold = c->eos = c->eof = 0;
+    c->changing = 0;
+    c->sps_key = 0;
     c->dis = 0;
     c->display_prev = -1;
     return r;

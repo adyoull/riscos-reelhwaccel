@@ -21,6 +21,8 @@ WimpSlot -min 32768K -max 32768K
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.small.h264 <HWVTest$Dir>.clips.small.crc <HWVTest$Dir>.clips.small.sig
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.odd.h264 <HWVTest$Dir>.clips.odd.crc <HWVTest$Dir>.clips.odd.sig
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
+| (0.1.26) a stream whose size changes part way, on an ARMX6 (no signatures: the Pi may differ by rounding)
+Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result <HWVTest$Dir>.clips.sizes.h264 <HWVTest$Dir>.clips.sizes.crc
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -H <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -n <HWVTest$Dir>.clips.hd.h264
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.Result -r 3 -m 30 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig

@@ -35,6 +35,17 @@ $FFMPEG -v error -y -f lavfi -i testsrc2=size=426x240:rate=25 -frames:v 30 -c:v 
   -pix_fmt yuv420p -f h264 "$C/odd/h264"
 $FFMPEG -v error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -frames:v 150 -c:v libx264 -profile:v high \
   -level 4.1 -crf 26 -bf 3 -g 50 -pix_fmt yuv420p -f h264 "$C/hd/h264"
+# (0.1.26) one stream whose size changes part way, as a site's does when it changes quality: each part checked against
+# FFmpeg's decode of it alone
+mkdir -p "$C/sizes"
+: > "$C/sizes/h264"; : > "$C/sizes/crc"
+for z in 384x216 960x540 704x396 384x216 1280x720; do
+  $FFMPEG -v error -y -f lavfi -i testsrc2=size=$z:rate=25 -frames:v 30 -c:v libx264 -profile:v high -bf 2 -g 24 \
+    -pix_fmt yuv420p -f h264 "$TMP/part"
+  cat "$TMP/part" >> "$C/sizes/h264"
+  $FFMPEG -v error -y -f h264 -i "$TMP/part" -f framecrc -pix_fmt yuv420p "$TMP/part.crc"
+  if [ -s "$C/sizes/crc" ]; then grep -v '^#' "$TMP/part.crc" >> "$C/sizes/crc"; else cp "$TMP/part.crc" "$C/sizes/crc"; fi
+done
 for c in small odd hd; do
   $FFMPEG -v error -y -f h264 -i "$C/$c/h264" -f framecrc -pix_fmt yuv420p "$C/$c/crc"
   # (0.1.8) block-mean signatures: "within rounding" (the Pi's VideoCore isn't always bit-exact)

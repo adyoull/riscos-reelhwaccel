@@ -38,7 +38,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define HWVIDEO_VERSION "0.16"
+#define HWVIDEO_VERSION "0.17"
 
 /* results (the same numbers as vcdec's and hevcdec's) */
 #define HWVIDEO_OK           0
@@ -140,7 +140,10 @@ int hwvideo_open(hwvideo **out, const hwvideo_config *c);
 const char *hwvideo_open_error(void);
 void hwvideo_get_caps(const hwvideo *d, hwvideo_caps *caps);
 
-/* stream decoders */
+/* stream decoders. HWVIDEO_AGAIN from a send: not taken, receive and send it again. (0.17) That includes an access
+   unit whose SPS changes the picture's size part way (a site changing quality): it's taken once every picture before
+   it has been received, and the frames after it are the new size (each frame's info says its own). hwvideo_send_eos
+   may say it too, then */
 int hwvideo_send(hwvideo *d, const void *data, size_t len, int64_t pts, int64_t dts, unsigned flags);
 int hwvideo_send_eos(hwvideo *d);
 int hwvideo_receive(hwvideo *d, hwvideo_frame **f);   /* a frame held until hwvideo_frame_release */

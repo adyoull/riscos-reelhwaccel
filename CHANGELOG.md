@@ -1,5 +1,14 @@
 # Changes
 
+## devkit 0.2.57: hwvideo 0.17, the ARMX6's VPU and a stream whose size changes; HWVTest 0.1.26
+
+- **Fixed: a picture size that changes part way (ARMX6).** The VPU was given its frames once, for the first SPS. When a stream went on at another size in the same decoder (iPlayer raising its quality in Strada: 384x216, then larger), the VPU decoded the new pictures into the old size's frames: green, torn pictures, and a bigger picture was written **past the ends of the frame buffers, over whatever physical memory came next**. That could stop or crash anything on the machine.
+- **Now** `coda_send` reads each SPS (profile, level, size, cropping, reference frames; not its VUI). If it differs from the sequence's, the pictures before it are drained as at the end of a stream, then a new sequence is started with frames of the new size. Until then the send says HWVIDEO_AGAIN, as when the input is full, and so does `hwvideo_send_eos`: h264_reelhw needs no change. Picture buffers grow as they're next used, and frames the program holds stay as they are.
+- **A stream larger than the size given to `hwvideo_open`** is decoded too (up to 1920x1088); it was refused.
+- The VideoCore and V4L2 backends already followed size changes.
+- **HWVTest 0.1.26:** `clips.sizes`, five sizes in one stream.
+- **Tests:** size up, down, with frames held, with runs waiting for stream, skipping, slow runs; more references; only the VUI different; a seek in the middle of a change; too big a change. Six of them decode into the wrong frames without the fix. Mutation checks on the new code.
+
 ## IPUProbe 0.04: the ARMX6's display side, read only (22 Dec 2026)
 
 - **`ipuprobe -d`** (`-w SECS` then watches IPU1 and says each change): the interface each IPU drives, the display processor's planes, key and conversion, and the IDMAC channels behind them. Asked for by EtnaRender, with the owner's yes to reading IPU1. No register is written (`tools/ipuprobe/ipudisp.c` has no write in it).

@@ -15,6 +15,10 @@ time, as h264_reelhw does, and checks every picture against FFmpeg's.
 Run Test and send back Result: each clip should end "every picture
 exactly as FFmpeg's".
 
+New in 0.1.26: clips.sizes, a stream whose size changes four times, as a
+site's does when it changes quality. On an ARMX6 every picture should be
+exactly FFmpeg's. On a Pi some may differ by rounding.
+
 The ARMX6's firmware
 --------------------
 The VPU runs NXP's firmware, which can't be included: it's NXP's, under

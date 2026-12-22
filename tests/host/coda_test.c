@@ -59,6 +59,8 @@ static struct {
     int frame_pic[32], frame_order[32];       /* the picture each frame holds, and its place in decode order */
     uint32_t fy[32], w16, h16, ysize;
     int seq_inits, seq_ends, set_frames, pic_runs, rot_writes, hung, refused, no_free, early_runs;
+    struct { uint8_t sps[64]; int n; uint32_t w, h, tb; } sz[4];   /* (0.17) sizes a stream's SPSs give, for streams whose size changes */
+    int nsz, wrong_size;                      /* (0.17) pictures of another size decoded into this sequence's frames: past their ends */
     int smooth;                               /* (hwvideo 0.7) pictures smooth (no wrap), for scaling */
     char why[160];
 } m;
@@ -122,6 +124,18 @@ static void write_picture(int pic)
     m.rot_writes++;
 }
 
+/* (0.17) the size the SPS at ring offset s gives, if it's one of sz[]: its place, else -1 */
+static int sps_size(uint32_t s)
+{
+    uint32_t rdo = R(0x120) - ring_base;
+    for (int i = 0; i < m.nsz; i++) {
+        int k = 0;
+        while (k < m.sz[i].n && ring_at(rdo + s + 3 + (uint32_t)k) == m.sz[i].sps[k]) k++;
+        if (k == m.sz[i].n) return i;
+    }
+    return -1;
+}
+
 static void seq_init(void)
 {
     uint32_t avail, k = 0, s, e;
@@ -134,6 +148,8 @@ static void seq_init(void)
     avail = ring_avail();
     while (!next_nal(k, avail, end, &s, &e, &t)) {
         if (t == 7) {                         /* the SPS: past the headers, up to the first slice */
+            int z = sps_size(s);
+            if (z >= 0) { m.w = (m.sz[z].w + 15) & ~15u; m.h = (m.sz[z].h + 15) & ~15u; m.crop_tb = m.sz[z].tb; }
             while (!next_nal(k, avail, 1, &s, &e, &t) && t != 1 && t != 5) k = e;
             R(0x120) = ring_base + (R(0x120) - ring_base + (t == 1 || t == 5 ? s : k)) % ring_size;
             m.w16 = (m.w + 15) & ~15u; m.h16 = (m.h + 15) & ~15u; m.ysize = m.w16 * m.h16;
@@ -171,7 +187,11 @@ static int pic_run(void)                      /* -1: hangs */
     avail = ring_avail();
     {   /* the next slice, whole? */
         uint32_t k = 0;
-        while (!next_nal(k, avail, end, &s, &e, &t)) { if (t == 1 || t == 5) { found = 1; break; } k = e; }
+        while (!next_nal(k, avail, end, &s, &e, &t)) {
+            if (t == 1 || t == 5) { found = 1; break; }
+            if (t == 7) { int z = sps_size(s); if (z >= 0 && ((m.sz[z].w + 15) & ~15u) != m.w16) m.wrong_size++; }
+            k = e;
+        }
     }
     /* (it reads ahead in chunks: a slice is only taken with more than 512 bytes past its end, 256-aligned) */
     if (found && !end && (int32_t)(avail - ((e + 255) & ~255u)) <= 512 - 256) found = 0;
@@ -810,6 +830,154 @@ static void cleaned(const char *what)
     CHECK(live() == 0 && !stub_live && !m.running && m.ccgr6 == 0xffffffff && m.gdi_stops >= 1 && m.gdi_stops == m.starts,
           "%s: %d pools left, handler %d, running %d, %d memory-interface stops for %d starts", what, live(), stub_live, m.running,
           m.gdi_stops, m.starts);
+}
+
+/* ---- (0.17) streams whose size changes ---- */
+static uint8_t bw[64];
+static int bwn;
+static void put(uint32_t v, int n) { while (n--) { if (v >> n & 1) bw[bwn / 8] |= (uint8_t)(0x80 >> bwn % 8); bwn++; } }
+static void put_ue(uint32_t v) { int n = 0; while ((v + 1) >> (n + 1)) n++; put(0, n); put(v + 1, n + 1); }
+
+/* a real SPS (High, level 3.1, refs reference frames; vui: only its VUI flag differs), as sz[i] */
+static void size_is(int i, uint32_t w, uint32_t h, int refs, int vui)
+{
+    uint32_t h16 = (h + 15) & ~15u;
+    memset(bw, 0, sizeof bw); bwn = 0;
+    put(0x67, 8); put(100, 8); put(0, 8); put(31, 8);
+    put_ue(0); put_ue(1); put_ue(0); put_ue(0); put(0, 1);
+    put(1, 1);                                /* scaling lists: the first there (all 8s, then the default), the rest not */
+    put(1, 1); for (int k = 0; k < 16; k++) put_ue(0);
+    put(1, 1); put_ue(16);                    /* (se -8: the default list) */
+    put(0, 6);
+    put_ue(0);
+    put_ue(1); put(0, 1); put_ue(0); put_ue(0); put_ue(1); put_ue((1u << 30) - 1 + (uint32_t)vui);   /* (30 zero bits: escaped; the
+                                                 order count offset, no part of the frames, differs with the VUI) */
+    put_ue((uint32_t)refs); put(0, 1);
+    put_ue((w + 15) / 16 - 1); put_ue(h16 / 16 - 1);
+    put(1, 1); put(1, 1);
+    put(h16 != h, 1); if (h16 != h) { put_ue(0); put_ue(0); put_ue(0); put_ue((h16 - h) / 2); }
+    put((uint32_t)vui, 1); if (vui) put(0, 9);
+    put(1, 1);
+    m.sz[i].n = 0;                            /* (with emulation prevention, as in a stream) */
+    for (int k = 0, z = 0; k < (bwn + 7) / 8; k++) {
+        if (z == 2 && bw[k] <= 3) { m.sz[i].sps[m.sz[i].n++] = 3; z = 0; }
+        m.sz[i].sps[m.sz[i].n++] = bw[k];
+        z = bw[k] ? 0 : z + 1;
+    }
+    m.sz[i].w = w; m.sz[i].h = h; m.sz[i].tb = h16 - h;
+    if (i >= m.nsz) m.nsz = i + 1;
+}
+
+/* pictures from..to-1 in sz[z], a GOP of their own; everything taken as it comes. Each picture is checked, and its size */
+static int bad_size, z_first, z_then;   /* (pictures before 12 are z_first's size, the rest z_then's) */
+static int take_size(hwvideo *d, hwvideo_frame **keep, int *nkeep)
+{
+    hwvideo_frame *f;
+    int r;
+    while ((r = hwvideo_receive(d, &f)) == HWVIDEO_OK) {
+        hwvideo_frame_info in;
+        int k, z;
+        hwvideo_frame_info_get(f, &in);
+        k = (int)(in.pts / 1000); z = k < 12 ? z_first : z_then;
+        if (!pic_right(f, k)) wrong++;
+        if (in.width != (int)m.sz[z].w || in.height != (int)m.sz[z].h) bad_size++;
+        if (ngot < 1024) got[ngot++] = k;
+        if (keep && *nkeep > 0) keep[--*nkeep] = f; else hwvideo_frame_release(f);
+    }
+    return r;
+}
+static int feed_size(hwvideo *d, int from, int to, int z, hwvideo_frame **keep, int nkeep)
+{
+    int k = from, spins = 0, r;
+    while (k < to && spins++ < 100000) {
+        static uint8_t b[4096];
+        size_t n = 0, a = make_au(k - from, 1000);
+        if (k == from) {
+            memcpy(b, "\0\0\0\1", 4); memcpy(b + 4, m.sz[z].sps, (size_t)m.sz[z].n); n = 4 + (size_t)m.sz[z].n;
+            memcpy(b + n, au + 9, a - 9); n += a - 9;   /* (make_au's PPS and slice) */
+        } else { memcpy(b, au, a); n = a; }
+        for (size_t i = 0; i + 5 < n; i++)    /* (numbered on from the pictures before) */
+            if (!b[i] && !b[i + 1] && b[i + 2] == 1 && (b[i + 3] == 0x65 || b[i + 3] == 0x41)) b[i + 4] = (uint8_t)(0x80 | (k % 100 + 1));
+        r = hwvideo_send(d, b, n, (int64_t)k * 1000, k, k == from ? HWVIDEO_KEYFRAME : 0);
+        if (r == HWVIDEO_OK) k++;
+        else if (r != HWVIDEO_AGAIN) return r;
+        r = take_size(d, keep, &nkeep);
+        if (r < 0) return r;
+    }
+    return HWVIDEO_OK;
+}
+
+static void size_change_tests(void)
+{
+    for (int way = 0; way < 6; way++) {       /* up, down, up with frames held, up while runs wait for stream, up skipping, slowly */
+        int a = way == 1 ? 1 : 0, r;
+        hwvideo_frame *held[3] = { NULL, NULL, NULL };
+        hwvideo *d;
+        reset_machine();
+        size_is(0, 64, 40, 2, 0);
+        size_is(1, 160, 90, 3, 0);
+        m.w = m.sz[a].w; m.h = m.sz[a].h;     /* (opened at the first's size) */
+        if (way == 3) m.stream_wait = 1;
+        if (way == 5) m.busy_delay = 40;
+        d = open_coda();
+        if (!d) continue;
+        ngot = wrong = bad_size = 0; z_first = a; z_then = !a;
+        r = feed_size(d, 0, 12, a, held, way == 2 ? 3 : 0);
+        CHECK(r == HWVIDEO_OK, "size change %d, first part: %d %s", way, r, hwvideo_error(d));
+        if (way == 4) hwvideo_skip(d, HWVIDEO_SKIP_NONREF);
+        r = feed_size(d, 12, 30, !a, NULL, 0);
+        CHECK(r == HWVIDEO_OK, "size change %d, second part: %d %s", way, r, hwvideo_error(d));
+        r = feed_size(d, 30, 40, !a, NULL, 0);   /* (the same SPS again: nothing started again) */
+        CHECK(r == HWVIDEO_OK, "size change %d, third part: %d %s", way, r, hwvideo_error(d));
+        if (hwvideo_send_eos(d) == HWVIDEO_OK) for (int i = 0; i < 20000 && (r = take_size(d, NULL, NULL)) == HWVIDEO_AGAIN; i++) {}
+        CHECK(!m.wrong_size && r == HWVIDEO_EOF && seq_is(0, 40) && !wrong && !bad_size && m.seq_inits == 2 && m.seq_ends == 1 && !m.refused && !m.hung,
+              "size change %d: %d pictures decoded into frames of another size; %d, %d pictures, %d wrong, %d the wrong size, %d SEQ_INITs, "
+              "%d SEQ_ENDs %s", way, m.wrong_size, r, ngot, wrong, bad_size, m.seq_inits, m.seq_ends, m.why);
+        for (int i = 0; i < 3; i++) if (held[i]) {
+            m.crop_tb = 8;
+            CHECK(pic_right(held[i], 2 - i), "size change: held frame %d still right", 2 - i);
+            hwvideo_frame_release(held[i]);
+        }
+        hwvideo_close(d);
+        cleaned("size change");
+    }
+    {   /* the size the same: other references start again (more frames may be needed); only the VUI doesn't */
+        hwvideo *d;
+        for (int vui = 0; vui < 2; vui++) {
+            reset_machine();
+            size_is(0, 64, 40, 2, 0);
+            size_is(1, 64, 40, vui ? 2 : 4, vui);
+            m.w = 64; m.h = 40;
+            if (!(d = open_coda())) continue;
+            ngot = wrong = bad_size = 0; z_first = 0; z_then = 1;
+            CHECK(feed_size(d, 0, 12, 0, NULL, 0) == HWVIDEO_OK && feed_size(d, 12, 30, 1, NULL, 0) == HWVIDEO_OK, "SPS change: %s", hwvideo_error(d));
+            CHECK(!wrong && m.seq_inits == (vui ? 1 : 2), "SPS change, %s: %d SEQ_INITs, %d wrong", vui ? "only the VUI" : "more references", m.seq_inits, wrong);
+            hwvideo_close(d);
+            cleaned("SPS change");
+        }
+        /* a seek while the pictures before a change are still coming; then too big a change */
+        reset_machine();
+        size_is(0, 64, 40, 2, 0);
+        size_is(1, 160, 90, 3, 0);
+        size_is(2, 2048, 90, 3, 0);
+        m.w = 64; m.h = 40;
+        if ((d = open_coda())) {
+            static uint8_t b[4096];
+            int r;
+            ngot = wrong = bad_size = 0; z_first = 0; z_then = 1;
+            feed_size(d, 0, 12, 0, NULL, 0);
+            memcpy(b, "\0\0\0\1", 4); memcpy(b + 4, m.sz[1].sps, (size_t)m.sz[1].n);
+            CHECK(hwvideo_send(d, b, 4 + (size_t)m.sz[1].n, 0, 0, 1) == HWVIDEO_AGAIN && hwvideo_send_eos(d) == HWVIDEO_AGAIN, "refused until the change is made");
+            hwvideo_flush(d);
+            ngot = 0; z_first = 1;
+            r = feed_size(d, 0, 12, 1, NULL, 0);
+            for (int i = 0; i < 300 && r == HWVIDEO_OK; i++) if (take_size(d, NULL, NULL) < 0) r = HWVIDEO_ERROR;
+            CHECK(r == HWVIDEO_OK && !wrong && !bad_size && !m.wrong_size && ngot > 4, "a seek in the middle of a change: %d, %d wrong", ngot, wrong);
+            CHECK(feed_size(d, 12, 20, 2, NULL, 0) == HWVIDEO_UNSUPPORTED && strstr(hwvideo_error(d), "2048"), "changed to 2048 wide: %s", hwvideo_error(d));
+            hwvideo_close(d);
+            cleaned("a seek in a change");
+        }
+    }
 }
 
 /* ---- (hwvideo 0.7) frames to RGB on the fake IPU2 ---- */
@@ -1525,6 +1693,10 @@ int main(void)
         hwvideo_close(d);
         cleaned("seek");
     }
+
+    /* (0.17) the stream's size changes part way (iPlayer's quality going up in Strada: 384x216, then 960x540, in the
+       same decoder): the pictures before it all given, then a new sequence with frames, and picture buffers, its size */
+    size_change_tests();
 
     /* a long stream: the ring (64 KB in this build) wraps many times */
     reset_machine();
