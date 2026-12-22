@@ -1015,6 +1015,13 @@ static int pic_finish(coda *c)
     return shown;
 }
 
+/* an output buffer nobody has, or -1 */
+static int free_out(const coda *c)
+{
+    for (int i = 0; i < c->nout; i++) if (!c->out_state[i]) return i;
+    return -1;
+}
+
 int coda_receive(coda *c, coda_picture *p)
 {
     for (;;) {
@@ -1037,6 +1044,9 @@ int coda_receive(coda *c, coda_picture *p)
             p->buf = b;
             p->buf_base = c->out[b].p; p->buf_size = c->out[b].cap; p->buf_phys = c->out[b].phys;
             p->buf_gen = c->out[b].gen; p->buf_cached = c->out[b].cached;
+            /* (0.16) the next run started before this picture is given, so the VPU decodes while the program shows it
+               (it stood idle for exactly the time a picture took to show: 170 of 392 cs on the ARMX6) */
+            if (!c->dead && !c->eof && c->seq && c->run_out < 0 && job_ready(c) && (o = free_out(c)) >= 0) pic_start(c, o);
             return HWVIDEO_OK;
         }
         if (c->dead) return HWVIDEO_ERROR;
@@ -1061,8 +1071,7 @@ int coda_receive(coda *c, coda_picture *p)
             if ((r = start_decoding(c)) != HWVIDEO_OK) return r;
             continue;
         }
-        for (int i = 0; i < c->nout && o < 0; i++) if (!c->out_state[i]) o = i;
-        if (o < 0) { c->all_held++; return HWVIDEO_AGAIN; }   /* every picture buffer held: release some */
+        if ((o = free_out(c)) < 0) { c->all_held++; return HWVIDEO_AGAIN; }   /* every picture buffer held: release some */
         pic_start(c, o);                       /* (and back round: finished already?) */
     }
 }

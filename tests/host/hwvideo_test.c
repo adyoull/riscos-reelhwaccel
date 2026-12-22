@@ -152,7 +152,7 @@ static int hv_feed(hwvideo *d, int half)
 }
 
 
-/* ---- (hwvideo 0.15) a fake RISC3D as V3DRender's on the Pi 4 (NV12 presents only) and a screen, through swi_hook ---- */
+/* ---- (hwvideo 0.14) a fake RISC3D as V3DRender's on the Pi 4 (NV12 presents only) and a screen, through swi_hook ---- */
 static struct { int opened, presents, imports, releases, live, iflags, fmt, p1, p2, pitch, pitch2, n; } v3d;
 static uint32_t v3d_screen[64 * 64];
 static int v3d_hook(int n, _kernel_swi_regs *r, _kernel_oserror **e)
@@ -193,7 +193,7 @@ static void decoding(void)
     setup_planes(0, 0);
     ngot = wrong_pics = 0;
     r = hwvideo_open(&d, &c);
-    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.15: vcdec"), "open: %d %s", r, hwvideo_open_error());
+    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.16: vcdec"), "open: %d %s", r, hwvideo_open_error());
     if (!d) return;
     r = hv_feed(d, 1);
     hwvideo_get_stats(d, &s);

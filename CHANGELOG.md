@@ -1,5 +1,13 @@
 # Changes
 
+## devkit 0.2.56: hwvideo 0.16, the ARMX6's VPU decodes while a picture is shown; HWVTest 0.1.25
+
+- **`coda_receive` starts the next decode before it gives a picture.** It used to start only at the next receive, so the VPU stood idle for as long as the program took to show each picture. No call or structure changed. With every other picture buffer held it still waits for one.
+- **ARMX6, 1080p to 1440x810, unread, 0.15 and 0.16 alternated twice (results in dist/r108/results), pictures a second:** by the GPU 12.5 -> 15.3-15.4; by IPU2 12.8-12.9 -> 14.7; by the ARM 7.1-7.2 -> 8.1. The VPU's idle time went from 280-450 cs to 0-1. Each show takes longer (the GPU's 31 -> 45 ms, IPU2's 28 -> 33, the ARM's 75 -> 93), as they share the memory with the VPU. Checked runs (shown, skipping toggled, three held, 360p): every picture exactly FFmpeg's, with its own pts.
+- **HWVTest 0.1.25:** `-P` says how much of each show was in the call and how much was waiting.
+- **A correction to devkit 0.2.52's note:** the 40 ms or so of the GPU way was called "the present's own". It is spent after the call returns (0.1-0.2 ms in it), until RISC3D's fence passes; EtnaRender 0.32 times the GC320's work at 2.9 ms. Where the rest goes isn't known yet.
+- **Test:** the next run under way as each picture is given, except with every buffer held; it fails without the change.
+
 ## devkit 0.2.55: hevcdec 0.1.23, vcdec 0.4.20, hwvideo 0.15: smaller per-picture costs from the code review
 
 From the owner's code review ("please" to the cheap fixes, and to the measured ones after timing):

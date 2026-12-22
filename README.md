@@ -6,7 +6,7 @@ hardware instead of the ARM, for Reel and for FFmpeg on RISC OS
 
 | Library | What it drives | Codecs | Machines | FFmpeg codec |
 |---|---|---|---|---|
-| `hwvideo` (0.14) | one interface over the decoders below: it uses the one this machine has (`ReelHWAccel$Backend` or the `backend` option names one) | H.264 (and HEVC where the machine has it) | Pi, ARMX6, ROL | `h264_reelhw` |
+| `hwvideo` (0.16) | one interface over the decoders below: it uses the one this machine has (`ReelHWAccel$Backend` or the `backend` option names one) | H.264 (and HEVC where the machine has it) | Pi, ARMX6, ROL | `h264_reelhw` |
 | `vcdec` (0.4.18, in libvcdec) | the VideoCore's decoder, through RISC OS's VCHIQ module and the firmware's MMAL service | H.264 (8-bit 4:2:0, up to 1080p), Motion JPEG | Pi 4 (tested); Pi 2, 3 (untested) | `h264_vchiq`, and `h264_reelhw` through hwvideo |
 | `vcenc` (0.1.10, in libvcdec) | the VideoCore's encoder, the same way | H.264 encoding (8-bit 4:2:0, up to 1080p) | Pi 4 (tested) | `h264_encvchiq` |
 | `hevcdec` (0.1.22) | the Pi 4's HEVC block ("rpivid" on Linux) directly: its registers, clock and memory from RISC OS, its commands built by `rpivid_h265.c` from the Raspberry Pi Linux kernel, unmodified. On RISC OS on Linux (ROL), Linux's own rpivid driver instead, through V4L2 | HEVC (H.265), 8-bit and 10-bit 4:2:0, up to 4096x4096 (4K) | Pi 4, 400, CM4; on ROL also Pi 5 and CM5 (untested) | `hevc_hwdec` |

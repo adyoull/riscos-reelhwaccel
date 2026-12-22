@@ -62,7 +62,7 @@
 #include "../../hwvideo/hwvideo.h"
 #include "../../hwvideo/ipu.h"
 
-#define HWVTEST_VERSION "0.1.24"
+#define HWVTEST_VERSION "0.1.25"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -211,7 +211,7 @@ static int close_to(const uint8_t *p, int w, int h, int j)
 /* (0.1.22) -P: shown by hwvideo_frame_show, as a player: the frame before given back once this one is on the screen */
 static int show_poll, show_w = -1, show_h, show_split, show_n, show_ways[4], show_refused, show_checked;
 static hwvideo_frame *show_prev;
-static uint32_t show_cs, show_polls;
+static uint32_t show_cs, show_polls, show_call_cs;   /* (show_call_cs: (0.1.25) of show_cs, in the call itself) */
 static double show_mean;
 static int show_worst;
 static char show_why[300];
@@ -261,6 +261,7 @@ static int show_one(hwvideo_frame *fr, const uint8_t *i420)
     }
     t0 = now_cs();
     r = hwvideo_frame_show(fr, rc, n, sw, sh, 0);
+    show_call_cs += now_cs() - t0;
     if (r != HWVIDEO_OK) { say("Show: picture %d not shown: %s\n", show_n, hwvideo_show_why()); show_refused = 1; return 0; }
     if (!show_why[0] && hwvideo_show_why()[0]) snprintf(show_why, sizeof show_why, "%s", hwvideo_show_why());
     show_ways[hwvideo_show_way()]++;
@@ -282,6 +283,8 @@ static void show_end(void)
         show_split ? ", two rectangles" : "", show_n, show_ways[1], show_ways[2], show_ways[3], (unsigned)(show_cs * 10 / (uint32_t)show_n),
         (unsigned)(show_cs * 100 / (uint32_t)show_n % 10), (unsigned)show_polls,
         show_poll ? "polls of hwvideo_show_done" : "waits of a second timed out (hwvideo_show_wait)");
+    say("Shown: %u.%u ms of that in the call, the rest waiting for it to be done\n", (unsigned)(show_call_cs * 10 / (uint32_t)show_n),
+        (unsigned)(show_call_cs * 100 / (uint32_t)show_n % 10));
     if (show_why[0]) say("Shown: not the GPU or not IPU2 because %s\n", show_why);
     if (show_checked && show_worst >= 0)
         say("Shown: the first picture on the screen against the ARM's nearest-pixel conversion: mean %.2f out, worst %d (the GPU and IPU2 filter: a guide)\n",
@@ -289,7 +292,7 @@ static void show_end(void)
     memset(&r, 0, sizeof r);
     r.r[0] = -1; r.r[1] = 0; r.r[2] = 0; r.r[3] = 0x10000; r.r[4] = 0x10000;
     probe_swi(0x400D1, &r);                       /* (Wimp_ForceRedraw: the desktop drawn again over what was shown) */
-    memset(show_ways, 0, sizeof show_ways); show_n = 0; show_cs = show_polls = 0; show_why[0] = 0; show_checked = 0;
+    memset(show_ways, 0, sizeof show_ways); show_n = 0; show_cs = show_polls = show_call_cs = 0; show_why[0] = 0; show_checked = 0;
 }
 
 /* (0.1.9) -g: every picture also converted to RGB by hwvideo_frame_to_rgb_start (the ARMX6's IPU2), timed,

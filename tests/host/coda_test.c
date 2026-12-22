@@ -1748,6 +1748,26 @@ int main(void)
         cleaned("a hold with the queue full");
     }
 
+    /* (hwvideo 0.16) the next run under way when a picture is given, so the VPU works while the program shows it; not
+       with every other buffer held */
+    reset_machine(); m.busy_delay = 50;
+    d = open_coda();
+    if (d) {
+        hwvideo_frame *f[32];
+        int nf = 0, kk = 0, with = 0;
+        for (int i = 0; i < 20000 && nf < 32; i++) {
+            if (kk < 40) { size_t n = make_au(kk, 10); if (hwvideo_send(d, au, n, kk, kk, kk % 10 ? 0 : HWVIDEO_KEYFRAME) == HWVIDEO_OK) kk++; }
+            if (hwvideo_receive(d, &f[nf]) != HWVIDEO_OK) continue;
+            with += m.pending == 3;
+            nf++;
+        }
+        CHECK(nf >= 3 && with == nf - 1 && m.pending != 3, "the next run started as a picture is given: %d of %d (the last with no buffer free)",
+              with, nf);
+        for (int i = 0; i < nf; i++) hwvideo_frame_release(f[i]);
+        hwvideo_close(d);
+        cleaned("the next run started early");
+    }
+
     /* a run that says -2 having read nothing, mid-stream: not a skip, nothing consumed, skipping on or off */
     for (int way = 0; way < 2; way++) {
         reset_machine(); nonref_every = 3; m.idle_at = 6;
