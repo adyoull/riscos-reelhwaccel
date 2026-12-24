@@ -1,5 +1,13 @@
 # Changes
 
+## Release 0.2.58 (2026-12-24)
+
+Covers devkits 0.2.53 to 0.2.58. Release notes: `release-notes/v0.2.58.md`. No code changed since devkit 0.2.58.
+
+- **Assets, as delivered and tested:** devkit 0.2.58 (32887f99…), HWVTest 0.1.27 (0e15ce69…), HEVCTest 0.1.22 (a9f95815…); VCDecTest 0.3.14 and VCEncTest 0.1.8, as in v0.2.52.
+- **riscos-ffmpeg's test build with it (24 Dec, ARMX6):** ReelEGL, 1280x720 at 50 a second drawn by the GPU: 49.9-50.0 shown with the interrupt, 45.9 without.
+- **Open:** Strada at 960x540 and 50 a second.
+
 ## devkit 0.2.58: hwvideo 0.18, the ARMX6's VPU starts the next picture from its own interrupt; hevcdec 0.1.24 can keep its memory between films; vcdec 0.4.21, vcenc 0.1.11; HWVideoIPU 0.03; HWVTest 0.1.27, HEVCTest 0.1.22
 
 Asked for by Strada: iPlayer's 960x540 at 50 a second fell behind on the ARMX6, and the time looked like waiting.

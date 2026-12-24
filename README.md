@@ -15,7 +15,7 @@ hardware instead of the ARM, for Reel and for FFmpeg on RISC OS
 | hwvideo's IPU2 path, and the **HWVideoIPU** module | the i.MX6's IPU2 Image Converter: a decoded frame converted to 32bpp RGB and scaled, while the ARM works; the module's interrupt starts each part and sets a poll word. (0.03) It also has the VPU's interrupt start the next picture | YUV to RGB, scaling | R-Comp ARMX6 (tested) | (`hwvideo_frame_to_rgb_start`, used by Reel) |
 | `hwvideo_frame_show` (hwvideo 0.13) | a decoded frame shown on the screen the best way the machine has: the GPU through RISC3D's YUV present (on the ARMX6 EtnaRender's GC320), else IPU2, else the ARM; the program gives the screen rectangles and hwvideo chooses | YUV to RGB, scaling, onto the screen | R-Comp ARMX6 (GPU: EtnaRender's GC320); Pi 4 (GPU: V3DRender, NV12 frames); the ARM's way anywhere | (Reel, next) |
 
-Reel and FFmpeg use them through this project's devkit (0.2.51): the
+Reel and FFmpeg use them through this project's devkit (0.2.58): the
 libraries, their headers, the HWVideoIPU module and four FFmpeg 5.1.10
 patches: three decoders and one encoder (`devkit/`, and
 `devkit/README.md` for how to use them). The decoders are `h264_vchiq`,
@@ -228,7 +228,7 @@ it took:
     tools/hevctrace/build.sh .../ffmpeg-5.1.10.tar.xz   # the host ffmpeg that writes traces (HEVC_TRACE=file)
     hwvideo/build.sh OUTDIR    # libhwvideo.a and hwvideo.h
     hwvideo/ipum/build.sh OUTDIR   # the HWVideoIPU module
-    devkit/build.sh            # dist/riscos-reelhwaccel-devkit-V.tgz (V=0.2.51)
+    devkit/build.sh            # dist/riscos-reelhwaccel-devkit-V.tgz (V=0.2.58)
     FFMPEG_TARBALL=.../ffmpeg-5.1.10.tar.xz tests/host/run.sh   # the host tests
     ffmpeg/mkpatch.sh .../ffmpeg-5.1.10.tar.xz   # patch 0001, after vchiqdec.c changes
     ffmpeg/mkpatch-hevc.sh .../ffmpeg-5.1.10.tar.xz   # patch 0002, after hevc_hwdec.c changes
