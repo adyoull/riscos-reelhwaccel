@@ -1,5 +1,11 @@
 # Changes
 
+## Release 0.2.59 (2026-12-24)
+
+Covers devkit 0.2.59. Release notes: `release-notes/v0.2.59.md`. No code changed since devkit 0.2.59.
+
+- **Assets, as delivered and tested:** devkit 0.2.59 (b703c58b…), HWVTest 0.1.28 (cc53146e…); HEVCTest 0.1.22, VCDecTest 0.3.14 and VCEncTest 0.1.8, as in v0.2.58.
+
 ## devkit 0.2.59: hwvideo 0.19, a dead program's buffers freed with the VPU it left; HWVTest 0.1.28
 
 Asked for by EtnaRender: three programs' buffers, 29 MB each, were found left on the ARMX6. All the sizes fit HWVTest's own `-X`, which ends without closing anything, and had been run there three times that day.
