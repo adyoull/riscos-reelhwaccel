@@ -7,6 +7,7 @@ Asked for by EtnaRender: three programs' buffers, 29 MB each, were found left on
 - **Taking over an abandoned VPU now frees the dead program's memory too:** its firmware, stream, frame and picture buffers. `ReelHWAccel$VPUOwner` also names that program's pool handler, a piece of the RMA that belongs to it alone, so only its own areas are freed, never by name.
 - **Left alone** if the VPU's bus or reset didn't finish (it might still write), or if IPU2 is still converting into them after a second. Nothing is freed for a program that used hwvideo 0.18 or older, as it didn't say which were its own.
 - **When:** at the next open. What the last program left stays until then, or until a restart.
+- **ARMX6 (results in dist/r113/results):** `-X` leaves 18 areas, 29,688 KB. After a second `-X` there was still one set, not two, and after a decode that closed properly none; its 400 pictures were exactly FFmpeg's.
 - **Tests:** another live program's areas and an ordinary one kept, the reset not finishing, an area that won't go, an 0.18 program, the owner still there. Mutation checks.
 
 ## Release 0.2.58 (2026-12-24)
