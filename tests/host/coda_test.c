@@ -1086,6 +1086,10 @@ static void irq_tests(void)
             for (int i = 0; i < 40 && k < 40; i++) { if (hwvideo_send(d, au, make_au(k, 40), (int64_t)k * 1000, k, k == 0) == HWVIDEO_OK) k++; }
             while (hwvideo_receive(d, &f) == HWVIDEO_AGAIN && now < 2000000) {}
             runs0 = (int)(vws.outq_w - vws.outq_r);        /* (buffers it has) */
+            hwvideo_skip(d, HWVIDEO_SKIP_NONREF);          /* (the runs it starts are to skip too, from now) */
+            CHECK(vws.skip_bits == 2, "skipping, not told to the module: %u", (unsigned)vws.skip_bits);
+            hwvideo_skip(d, HWVIDEO_SKIP_NONE);
+            CHECK(!vws.skip_bits, "skipping off, not told to the module: %u", (unsigned)vws.skip_bits);
             n = m.pic_runs;
             for (int i = 0; i < 400; i++) vpu_step();      /* (no call to hwvideo) */
             n = m.pic_runs - n;
