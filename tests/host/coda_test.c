@@ -72,10 +72,13 @@ static int use_irq, irq_pend, in_irq, irq_lost, irqs_given;
 static int busy_tail, busy_after, ticks_too;   /* (as the ARMX6) BUSY still reads 1 for this many looks after the interrupt */
 static uint32_t task_me = 0x1230u, tasks_there[8] = { 0x1230u };
 static int stub_live, pools_made;
+#define DEAD_STUB 0x7770u                      /* (0.19) the pool handler of a program that has gone; and another's */
+#define LIVE_STUB 0x8880u
+static int dead_stub, src_stuck, area_stuck = -1;
 static int mwc_worker, mwc_asks;   /* (hwvideo 0.10) MWC_CurrentCore says a worker core; times asked */
 #define MWC_CURRENTCORE 0x5B159     /* (MWC's chunk &5B140, SWI 25) */
 #define ON_CORE0(what) CHECK(!mwc_worker, "%s on an MWC worker (OS_EnterOS isn't entered there: faults)", what)
-typedef struct { uint8_t *p, *dev; uint32_t size, phys; int live, cached; } blk_t;   /* (dev: memory behind the cache) */
+typedef struct { uint8_t *p, *dev; uint32_t size, phys; int live, cached; uint32_t handler; } blk_t;   /* (dev: memory behind the cache) */
 static blk_t blks[64];
 static int nblk;
 
@@ -547,7 +550,7 @@ uint32_t hwv_coda_read(uint32_t a)
     if (p == 0x020C4000u + 0x80) return m.ccgr6;
     if (p == 0x020C8000u + 0x140) return m.pmu_core;
     if (p == 0x020C8000u + 0x260) { m.ixs_looked++; return m.digprog; }
-    if (p == 0x020D8000u) { uint32_t v = m.src_scr; m.src_scr &= ~(4u | (1u << 12)); return v; }
+    if (p == 0x020D8000u) { uint32_t v = m.src_scr; m.src_scr &= ~((src_stuck ? 0 : 4u) | (1u << 12)); return v; }
     if (p == 0x020C4000u + 0x74) return ip.ccgr3;
     if (p >= IPU2 && p < IPU2 + 0x400000u) return ip_read(p);
     CHECK(0, "a read of &%08X", (unsigned)a);
@@ -711,7 +714,8 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
             return (m.pi && !strcmp(nm, "VCHIQ")) || (m.rol && !strcmp(nm, "NativeSupport")) ? NULL : &err;
         }
         if (r->r[0] == 6) { CHECK(!stub_live, "a second handler"); stub_live = 1; r->r[2] = (long)STUB; return NULL; }
-        if (r->r[0] == 7) { CHECK(stub_live, "handler freed twice"); stub_live = 0; return NULL; }
+        if (r->r[0] == 7 && (uint32_t)r->r[2] == DEAD_STUB) { CHECK(dead_stub, "the dead one's handler freed twice"); dead_stub = 0; return NULL; }
+        if (r->r[0] == 7) { CHECK((uint32_t)r->r[2] == STUB, "another's handler freed"); CHECK(stub_live, "handler freed twice"); stub_live = 0; return NULL; }
         break;
     case 0x6E: return NULL;
     case 0x29: {                              /* OS_FSControl 37: Choices: read through, the rest as given */
@@ -754,13 +758,22 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
             blks[nblk].size = (uint32_t)r->r[9] << 12;
             blks[nblk].p = aligned_alloc(4096, blks[nblk].size);
             memset(blks[nblk].p, 0, blks[nblk].size);
-            blks[nblk].phys = 0;
+            blks[nblk].phys = 0; blks[nblk].handler = STUB;
             blks[nblk].live = 1; blks[nblk].cached = 0; blks[nblk].dev = NULL;
             r->r[1] = 100 + nblk; r->r[3] = (long)(uintptr_t)blks[nblk].p;
             nblk++; pools_made++;
             return NULL;
         }
+        if (r->r[0] == 3) {                     /* the next area */
+            int i = (int)r->r[1] == -1 ? 0 : k + 1;
+            CHECK((int)r->r[1] == -1 || (k >= 0 && k < nblk && blks[k].live), "enumerating from an area that's gone");
+            while (i < nblk && !blks[i].live) i++;
+            r->r[1] = i < nblk ? 100 + i : -1;
+            return NULL;
+        }
         if (k < 0 || k >= nblk || !blks[k].live) { CHECK(0, "OS_DynamicArea %d, area %d", (int)r->r[0], (int)r->r[1]); return &err; }
+        if (r->r[0] == 2) { r->r[2] = (long)blks[k].size; r->r[4] = (long)(blks[k].handler ? 1u << 20 | 1u << 8 : 0); r->r[6] = (long)blks[k].handler; return NULL; }
+        if (r->r[0] == 1 && k == area_stuck) return &err;
         if (r->r[0] == 21) { if (l[1] != 0xFFFFFFFFu) blks[k].phys = l[1] << 12; return NULL; }
         if (r->r[0] == 22) {
             if (l[1] != 0xFFFFFFFFu) {
@@ -1150,7 +1163,7 @@ static void irq_tests(void)
         r = hwvideo_open(&d, &c);
         if (way == 0 || way == 4) {
             CHECK(!vws.active && !vws.running, "taken over: the module still has the dead program's run (%d)", way);
-            CHECK(r == HWVIDEO_OK && m.gdi_stops == 1 && getenv("ReelHWAccel$VPUOwner") && !strcmp(getenv("ReelHWAccel$VPUOwner"), "00001230"),
+            CHECK(r == HWVIDEO_OK && m.gdi_stops == 1 && getenv("ReelHWAccel$VPUOwner") && !strncmp(getenv("ReelHWAccel$VPUOwner"), "00001230 ", 9),
                   "the owner gone: %d %s, owner %s", r, hwvideo_open_error(), getenv("ReelHWAccel$VPUOwner"));
             ngot = wrong = 0;
             if (r == HWVIDEO_OK) {
@@ -1170,6 +1183,48 @@ static void irq_tests(void)
     }
     for (int i = 0; i < 8; i++) tasks_there[i] = 0;
     tasks_there[0] = task_me;
+    /* (0.19) and its memory freed, only its own, only when the VPU has stopped: 0 so; 1 the VPU's reset doesn't finish;
+       2 an area that won't go (its handler stays); 3 an 0.18 program's (it didn't say); 4 the owner still there */
+    for (int way = 0; way < 5; way++) {
+        hwvideo_config c;
+        int mine = 0, others = 0, first;
+        reset_machine();
+        setenv("ReelHWAccel$VPUOwner", way == 3 ? "00004560" : "00004560 00007770", 1);
+        for (int i = 0; i < 8; i++) tasks_there[i] = 0;
+        tasks_there[0] = task_me;
+        if (way == 4) tasks_there[1] = 0x4560u;
+        first = nblk;
+        for (int i = 0; i < 9; i++) {             /* (another live program's among them, and an ordinary area) */
+            blks[nblk].size = 8192; blks[nblk].p = aligned_alloc(4096, 8192); blks[nblk].phys = 0x70000000u + (uint32_t)i * 8192;
+            blks[nblk].live = 1; blks[nblk].cached = 0; blks[nblk].dev = NULL;
+            blks[nblk++].handler = i == 2 || i == 8 ? LIVE_STUB : i == 5 ? 0 : DEAD_STUB;
+        }
+        dead_stub = 1;
+        src_stuck = way == 1;
+        area_stuck = way == 2 ? first + 3 : -1;
+        m.running = 1; m.starts = 1; R(0x018) = 0x2a4;
+        hwvideo_config_init(&c);
+        c.codec = HWVIDEO_H264; c.width = (int)m.w; c.height = (int)m.h;
+        c.log = log_check; c.log_handle = &log_gone; log_gone = nlastlog = 0; memset(lastlog, 0, sizeof lastlog);
+        r = hwvideo_open(&d, &c);
+        for (int i = first; i < first + 9; i++) if (blks[i].live) { if (blks[i].handler == DEAD_STUB) mine++; else others++; }
+        CHECK(others == 3, "%d: others' memory freed (%d of 3 left)", way, others);
+        CHECK(mine == (way == 0 ? 0 : way == 2 ? 1 : 6) && dead_stub == (way != 0), "%d: %d of the dead program's 6 areas left, its handler %s (open %d)", way, mine,
+              dead_stub ? "there" : "freed", r);
+        CHECK(way == 4 ? r == HWVIDEO_UNSUPPORTED : way == 1 || r == HWVIDEO_OK, "%d: the open %d %s", way, r, hwvideo_open_error());
+        CHECK(way || logged("6 of its buffers freed (48 KB)"), "freed, not said");
+        src_stuck = 0; area_stuck = -1; dead_stub = 0;
+        if (r == HWVIDEO_OK) {
+            const char *v = getenv("ReelHWAccel$VPUOwner");
+            CHECK(way || (v && strtoul(v + 8, NULL, 16) == STUB), "this program's own handler not named: %s", v ? v : "(unset)");
+            hwvideo_close(d);
+        }
+        hwvideo_close_all();
+        for (int i = first; i < first + 9; i++) if (blks[i].live) { free(blks[i].p); blks[i].live = 0; }
+        CHECK(!live() && !stub_live, "%d: %d areas of our own left", way, live());
+        m.running = 0; R(0x018) = 0;
+        unsetenv("ReelHWAccel$VPUOwner");
+    }
     /* closed on a worker, and the program's log handle freed: nothing logged through it when core 0 closes it; the same
        for one closed with a picture held, released later; and for one still open at exit (close_all) */
     for (int way = 0; way < 3; way++) {

@@ -69,7 +69,7 @@
 #include "../../hwvideo/hwvideo.h"
 #include "../../hwvideo/ipu.h"
 
-#define HWVTEST_VERSION "0.1.27"
+#define HWVTEST_VERSION "0.1.28"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);

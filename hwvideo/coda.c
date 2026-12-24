@@ -304,26 +304,32 @@ static void stub_check(void)
     pool_stub = 0;
 }
 
-void (*coda_pool_freeing)(void *p);       /* (hwvideo 0.13) told before a pool goes: the GPU's import of it let go first */
-
-static void pool_free(buf_t *b)
+/* an area's pages unmapped and given back, and it removed: 0 done */
+static int area_free(uint32_t area, uint32_t pages)
 {
     _kernel_swi_regs r;
-    uint32_t *l;
-    if (!b->p) return;
-    if (coda_pool_freeing) coda_pool_freeing(b->p);
-    if ((l = b->pages ? malloc(b->pages * 12) : NULL) != NULL) {
-        for (uint32_t j = 0; j < b->pages; j++) { l[3 * j] = j; l[3 * j + 1] = 0xFFFFFFFFu; l[3 * j + 2] = 0; }
+    uint32_t *l = pages ? malloc(pages * 12) : NULL;
+    if (l) {
+        for (uint32_t j = 0; j < pages; j++) { l[3 * j] = j; l[3 * j + 1] = 0xFFFFFFFFu; l[3 * j + 2] = 0; }
         memset(&r, 0, sizeof r);
-        r.r[0] = 22; r.r[1] = (long)b->area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)b->pages;
+        r.r[0] = 22; r.r[1] = (long)area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)pages;
         cswi(OS_DynamicArea, &r);
-        r.r[0] = 21; r.r[1] = (long)b->area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)b->pages;
+        r.r[0] = 21; r.r[1] = (long)area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)pages;
         cswi(OS_DynamicArea, &r);
         free(l);
     }
     memset(&r, 0, sizeof r);
-    r.r[0] = 1; r.r[1] = (long)b->area;
-    cswi(OS_DynamicArea, &r);
+    r.r[0] = 1; r.r[1] = (long)area;
+    return cswi(OS_DynamicArea, &r) ? -1 : 0;
+}
+
+void (*coda_pool_freeing)(void *p);       /* (hwvideo 0.13) told before a pool goes: the GPU's import of it let go first */
+
+static void pool_free(buf_t *b)
+{
+    if (!b->p) return;
+    if (coda_pool_freeing) coda_pool_freeing(b->p);
+    area_free(b->area, b->pages);
     memset(b, 0, sizeof *b);
     pools_live--;
     stub_check();
@@ -503,7 +509,9 @@ static int wait_not_busy(coda *c)
 
 /* (0.18) Whose the running firmware is: a program that dies without its exit handlers leaves the VPU running, and
    every open after that refused, until a restart. So ReelHWAccel$VPUOwner holds the task handle of the program that
-   started it (0: not a Wimp task, so there's no telling), unset when it's stopped. */
+   started it (0: not a Wimp task, so there's no telling), unset when it's stopped. (0.19) After it, the address of that
+   program's pool handler: a piece of RMA of its own, never given back while it has a pool, so the areas with that
+   handler are its own and nobody else's, and can be freed with it gone. */
 #define OWNER_VAR "ReelHWAccel$VPUOwner"
 static uint32_t my_task(void)
 {
@@ -515,10 +523,10 @@ static uint32_t my_task(void)
 
 static void owner_set(int mine)
 {
-    char t[16];
+    char t[24];
     _kernel_swi_regs r;
     memset(&r, 0, sizeof r);
-    snprintf(t, sizeof t, "%08X", (unsigned)(mine ? my_task() : 0));
+    snprintf(t, sizeof t, "%08X %08X", (unsigned)(mine ? my_task() : 0), (unsigned)pool_stub);
     r.r[0] = (long)(uintptr_t)OWNER_VAR; r.r[1] = (long)(uintptr_t)t; r.r[2] = mine ? (long)strlen(t) : -1;
     cswi(OS_SetVarVal, &r);
 }
@@ -540,6 +548,55 @@ static int owner_gone(void)
     return 0;
 }
 
+/* (0.19) its pool handler's address; 0: hwvideo 0.18's, which didn't say */
+static uint32_t owner_stub(void)
+{
+    const char *v = getenv(OWNER_VAR);
+    v = v ? strchr(v, ' ') : NULL;
+    return v ? (uint32_t)strtoul(v, NULL, 16) : 0;
+}
+
+/* (0.19) the pools of a program that has gone (29 MB each time, for 960x540 or so), found by their handler:
+   once the VPU is stopped nothing writes to them. IPU2 may be converting into one still, if the module had tiles left:
+   then it's waited for, and with no end in a second they're all left */
+static void owner_pools_free(coda *c, uint32_t stub)
+{
+    _kernel_swi_regs r;
+    uint32_t w = 0, t0 = now_cs(), kb = 0;
+    int n = 0, left = 0;
+    int32_t a = -1, next;
+    if (!stub || stub == pool_stub) return;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 18; r.r[1] = (long)(uintptr_t)IPUM_NAME;
+    if (!cswi(OS_Module, &r)) w = (uint32_t)r.r[4];
+    if (w && rd(w, offsetof(ipum_ws, magic)) == IPUM_MAGIC)
+        while (rd(w, offsetof(ipum_ws, state)) != IPUM_IDLE)
+            if (now_cs() - t0 > 100) { coda_log(c, "coda: its memory left: IPU2 hasn't finished with it"); return; }
+    for (int i = 0; i < 100000; i++) {          /* (the next one asked for before this one goes) */
+        memset(&r, 0, sizeof r);
+        r.r[0] = 3; r.r[1] = a;
+        if (cswi(OS_DynamicArea, &r)) break;
+        next = (int32_t)r.r[1];
+        if (a != -1) {
+            memset(&r, 0, sizeof r);
+            r.r[0] = 2; r.r[1] = a;
+            if (!cswi(OS_DynamicArea, &r) && (uint32_t)r.r[6] == stub && ((uint32_t)r.r[4] & DA_PMP)) {
+                uint32_t size = (uint32_t)r.r[2];
+                if (area_free((uint32_t)a, size >> 12)) left++;
+                else { n++; kb += size >> 10; }
+            }
+        }
+        if (next == -1) break;
+        a = next;
+    }
+    if (n && !left) {                           /* and the handler */
+        memset(&r, 0, sizeof r);
+        r.r[0] = 7; r.r[2] = (long)stub;
+        cswi(OS_Module, &r);
+    }
+    if (n || left) coda_log(c, "coda: %d of its buffers freed (%u KB)%s", n, (unsigned)kb, left ? ", some couldn't be" : "");
+}
+
 static int src_reset(coda *c)
 {
     uint32_t t0;
@@ -551,22 +608,24 @@ static int src_reset(coda *c)
 
 /* as coda_hw_reset: the memory interface stopped first; then the BIT
    processor and the VPU reset */
-static void vpu_stop(coda *c)
+static int vpu_stop(coda *c)                   /* 0; -1: it may not have stopped (its memory best left alone) */
 {
     uint32_t v, t0;
+    int bad = 0;
     vm_stop(c);
-    if (!c->running) return;
+    if (!c->running) return 0;
     wr(c->vpu, GDI_BUS_CTRL, 0x11);
     t0 = now_cs();
-    while (rd(c->vpu, GDI_BUS_STATUS) != 0x77) if (now_cs() - t0 > 10) { coda_log(c, "coda: the VPU's memory interface didn't stop"); break; }
+    while (rd(c->vpu, GDI_BUS_STATUS) != 0x77) if (now_cs() - t0 > 10) { coda_log(c, "coda: the VPU's memory interface didn't stop"); bad = -1; break; }
     wr(c->vpu, BIT_CODE_RUN, 0);
     v = rd(c->vpu, BIT_CODE_RESET);
     wr(c->vpu, BIT_CODE_RESET, v | 1);
     wr(c->vpu, BIT_CODE_RESET, v & ~1u);
-    if (src_reset(c)) coda_log(c, "coda: the VPU's reset (SRC) didn't finish");
+    if (src_reset(c)) { coda_log(c, "coda: the VPU's reset (SRC) didn't finish"); bad = -1; }
     wr(c->vpu, GDI_BUS_CTRL, 0);
     c->running = 0;
     owner_set(0);
+    return bad;
 }
 
 static void command_start(coda *c, uint32_t param, uint32_t cmd)
@@ -902,12 +961,12 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
         coda_log(c, "coda: the program that left the VPU running has gone: the VPU taken over");
         /* the module forgets it first, whether this decoder will use the module or not: else its tick takes the dead
            program's run as ended, and starts the next one it had queued on the new firmware */
-        uint32_t w = vm_there();
+        uint32_t w = vm_there(), stub = owner_stub();   /* (vpu_stop unsets the variable) */
         wr(c->vpu, BIT_INT_ENABLE, 0);
         if (w) { wr(w, VO(active), 0); wr(w, VO(running), 0); }
         wr(c->vpu, BIT_INT_CLEAR, 1);
         c->running = 1;
-        vpu_stop(c);
+        if (!vpu_stop(c) && !rd(c->vpu, BIT_CUR_PC)) owner_pools_free(c, stub);
     }
     if (!c->warm && rd(c->vpu, BIT_CUR_PC)) {
         snprintf(why, whylen, "firmware is already running in the VPU (another program's, perhaps one keeping it: ReelHWAccel$CODAKeep)");

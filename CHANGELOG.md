@@ -1,5 +1,14 @@
 # Changes
 
+## devkit 0.2.59: hwvideo 0.19, a dead program's buffers freed with the VPU it left; HWVTest 0.1.28
+
+Asked for by EtnaRender: three programs' buffers, 29 MB each, were found left on the ARMX6. All the sizes fit HWVTest's own `-X`, which ends without closing anything, and had been run there three times that day.
+
+- **Taking over an abandoned VPU now frees the dead program's memory too:** its firmware, stream, frame and picture buffers. `ReelHWAccel$VPUOwner` also names that program's pool handler, a piece of the RMA that belongs to it alone, so only its own areas are freed, never by name.
+- **Left alone** if the VPU's bus or reset didn't finish (it might still write), or if IPU2 is still converting into them after a second. Nothing is freed for a program that used hwvideo 0.18 or older, as it didn't say which were its own.
+- **When:** at the next open. What the last program left stays until then, or until a restart.
+- **Tests:** another live program's areas and an ordinary one kept, the reset not finishing, an area that won't go, an 0.18 program, the owner still there. Mutation checks.
+
 ## Release 0.2.58 (2026-12-24)
 
 Covers devkits 0.2.53 to 0.2.58. Release notes: `release-notes/v0.2.58.md`. No code changed since devkit 0.2.58.
