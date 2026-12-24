@@ -1130,10 +1130,11 @@ static void irq_tests(void)
         unsetenv("ReelHWAccel$CODAInterrupt");
     }
     /* a program that died with the VPU running: taken over if its task has gone, and only then */
-    for (int way = 0; way < 4; way++) {
+    for (int way = 0; way < 5; way++) {        /* (4: gone, and the new one told not to use the interrupt) */
         hwvideo_config c;
         reset_machine();
-        if (way != 3) setenv("ReelHWAccel$VPUOwner", way == 0 ? "00004560" : way == 1 ? "00004560" : "00000000", 1);
+        if (way == 4) setenv("ReelHWAccel$CODAInterrupt", "0", 1);
+        if (way != 3) setenv("ReelHWAccel$VPUOwner", way == 0 || way == 4 ? "00004560" : way == 1 ? "00004560" : "00000000", 1);
         else unsetenv("ReelHWAccel$VPUOwner");
         for (int i = 0; i < 8; i++) tasks_there[i] = 0;
         for (int i = 0; i < 6; i++) tasks_there[i] = i == 1 ? task_me : 0x7000u + (uint32_t)i;
@@ -1143,7 +1144,8 @@ static void irq_tests(void)
         hwvideo_config_init(&c);
         c.codec = HWVIDEO_H264; c.width = (int)m.w; c.height = (int)m.h;
         r = hwvideo_open(&d, &c);
-        if (way == 0) {
+        if (way == 0 || way == 4) {
+            CHECK(!vws.active && !vws.running, "taken over: the module still has the dead program's run (%d)", way);
             CHECK(r == HWVIDEO_OK && m.gdi_stops == 1 && getenv("ReelHWAccel$VPUOwner") && !strcmp(getenv("ReelHWAccel$VPUOwner"), "00001230"),
                   "the owner gone: %d %s, owner %s", r, hwvideo_open_error(), getenv("ReelHWAccel$VPUOwner"));
             ngot = wrong = 0;
@@ -1160,6 +1162,7 @@ static void irq_tests(void)
             m.running = 0; R(0x018) = 0;
         }
         unsetenv("ReelHWAccel$VPUOwner");
+        unsetenv("ReelHWAccel$CODAInterrupt");
     }
     for (int i = 0; i < 8; i++) tasks_there[i] = 0;
     tasks_there[0] = task_me;

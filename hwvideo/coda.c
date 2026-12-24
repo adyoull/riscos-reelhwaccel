@@ -437,13 +437,11 @@ static uint32_t skip_bits(const coda *c);
 static void vw(coda *c, uint32_t off, uint32_t v) { hwv_coda_write(c->vm + off, v); }
 static uint32_t vr(coda *c, uint32_t off) { return hwv_coda_read(c->vm + off); }
 
-/* the module's workspace for the VPU, or 0: no module, an old one, no interrupt, or ReelHWAccel$CODAInterrupt 0 */
-static uint32_t vm_find(void)
+/* the module's workspace for the VPU, or 0: no module, an old one, or no interrupt */
+static uint32_t vm_there(void)
 {
-    const char *v = getenv("ReelHWAccel$CODAInterrupt");
     _kernel_swi_regs r;
     uint32_t w;
-    if (v && v[0] == '0') return 0;
     memset(&r, 0, sizeof r);
     r.r[0] = 18; r.r[1] = (long)(uintptr_t)IPUM_NAME;
     if (cswi(OS_Module, &r) || !r.r[4]) return 0;
@@ -454,11 +452,18 @@ static uint32_t vm_find(void)
     return w;
 }
 
+/* ... to use: 0 too with ReelHWAccel$CODAInterrupt 0 */
+static uint32_t vm_find(void)
+{
+    const char *v = getenv("ReelHWAccel$CODAInterrupt");
+    return v && v[0] == '0' ? 0 : vm_there();
+}
+
 /* a sequence's frames are made: its runs are to end in the module */
 static void vm_start(coda *c)
 {
     if (!c->vm) return;
-    vw(c, VO(active), 0);                      /* (left set by a program that died with the VPU) */
+    vw(c, VO(active), 0);
     vw(c, VO(vpu), c->vpu);
     vw(c, VO(bb_phys), c->bb.phys); vw(c, VO(bb_mask), c->bb.size - 1); vw(c, VO(work_phys), c->work.phys);
     vw(c, VO(w16), (uint32_t)c->w16); vw(c, VO(ysize), (uint32_t)(c->w16 * c->h16)); vw(c, VO(nframes), (uint32_t)c->nframes);
@@ -895,6 +900,12 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
     if (!c->warm && rd(c->vpu, BIT_CUR_PC) && owner_gone()) {
         /* (its buffers are still claimed, so whatever the VPU writes until it stops goes where it always did) */
         coda_log(c, "coda: the program that left the VPU running has gone: the VPU taken over");
+        /* the module forgets it first, whether this decoder will use the module or not: else its tick takes the dead
+           program's run as ended, and starts the next one it had queued on the new firmware */
+        uint32_t w = vm_there();
+        wr(c->vpu, BIT_INT_ENABLE, 0);
+        if (w) { wr(w, VO(active), 0); wr(w, VO(running), 0); }
+        wr(c->vpu, BIT_INT_CLEAR, 1);
         c->running = 1;
         vpu_stop(c);
     }
