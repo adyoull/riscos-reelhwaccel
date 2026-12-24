@@ -433,6 +433,16 @@ static void trace_tests(const char *trace, const char *rawname, const char *size
     cleaned("PU exhausted");
 
     fake_hevc_reset();                          /* phase 2 never finishes: said, not hung */
+    o = run_app(&ret, trace, "-k 512");         /* (0.1.24) decoded twice, the second time in the buffers kept */
+    CHECK(ret == 0 && fake_hevc.takes > 0 && fake_hevc.takes == fake_hevc.keeps / 2 && fake_hevc.opens == 2 && !hevcdec_kept_bytes(),
+          "hevctest -k 512 (%d, %d kept, %d used again):\n%s", ret, fake_hevc.keeps, fake_hevc.takes, o);
+    cleaned("hevctest -k");
+    fake_hevc_reset();
+    fake_hevc.p2_hang = 1;                      /* (0.1.24) a dead decoder's: left, never kept */
+    o = run_app(&ret, trace, "-k 512 -c 3 -n");
+    CHECK(ret == 1 && fake_hevc.left && fake_hevc_live() > 0 && !fake_hevc.keeps && !hevcdec_kept_bytes(),
+          "hevctest -k, phase 2 hangs (%d, %d kept):\n%s", ret, fake_hevc.keeps, o);
+    fake_hevc_reset();
     fake_hevc.p2_hang = 1;                      /* (then nothing more given to the block, its memory left) */
     o = run_app(&ret, trace, "-c 3 -n");
     CHECK(ret == 1 && strstr(o, "Phase 2 didn't finish") && strstr(o, "restart the machine before decoding again\n") &&
@@ -749,7 +759,7 @@ static void exit_check(void)
     if (fails) _exit(1);
 }
 
-static int exit_test(int linux_)
+static int exit_test(int linux_, int keep)
 {
     hevcdec *d = NULL;
     hevcdec_config c;
@@ -765,9 +775,126 @@ static int exit_test(int linux_)
         hevcdec_frame *f = hevcdec_frame_new(d);
         CHECK(f && hevcdec_frame_export(d, f, &e) == HEVCDEC_OK, "--exit-linux: a frame exported");
     }
+    if (keep) {                                 /* (0.1.24) some kept, and more to be as it closes: all given back */
+        hevcdec_keep_buffers(1u << 30);
+        CHECK(hevcdec_frame_new(d) != NULL, "--exit-keep: a frame");
+        hevcdec_close(d);
+        d = NULL;
+        CHECK(hevcdec_kept_bytes() > 0 && hevcdec_open(&d, &c) == HEVCDEC_OK && hevcdec_kept_bytes() > 0, "--exit-keep: opened again");
+    }
     printf("hevcdec_test --exit: exiting with the decoder open (%d %s)\n", linux_ ? fake_rpivid_live() : fake_hevc_live(),
            linux_ ? "of Linux's files and mappings" : "buffers");
     exit(0);
+}
+
+/* (0.1.24) buffers kept for the next decoder: off unless asked for; the next
+   film of the same size makes none; what isn't wanted goes; never past the
+   limit; given back when asked, when memory's short and by close_all */
+static void fill_frame(hevcdec_frame *f, int v)
+{
+    hevcdec_buffer b;
+    if (f && hevcdec_frame_buffer(f, &b) == HEVCDEC_OK) memset(b.base, v, b.size);
+}
+static int frame_is(hevcdec_frame *f, int v)
+{
+    hevcdec_buffer b;
+    if (!f || hevcdec_frame_buffer(f, &b) != HEVCDEC_OK) return 0;
+    for (uint32_t i = 0; i < 3 * b.col_stride; i++) if (((uint8_t *)b.base)[i] != v) return 0;
+    return 1;
+}
+
+static void keep_tests(void)
+{
+    hevcdec *d = NULL;
+    hevcdec_config c;
+    hevcdec_frame *f[3];
+    int n, i;
+    size_t was;
+    fake_hevc_reset();
+    hevcdec_config_init(&c);
+    c.width = 352; c.height = 288; c.bit_depth = 8;
+    CHECK(hevcdec_open(&d, &c) == HEVCDEC_OK && hevcdec_frame_new(d), "keep: open");      /* off: as before */
+    hevcdec_close(d);
+    CHECK(hevcdec_kept_bytes() == 0 && !fake_hevc.keeps, "nothing kept unless asked for");
+    cleaned("keep: off");
+
+    fake_hevc_reset();
+    CHECK(hevcdec_keep_buffers(1u << 30) == HEVCDEC_OK && hevcdec_open(&d, &c) == HEVCDEC_OK, "keep: open 1");
+    for (i = 0; i < 3; i++) { f[i] = hevcdec_frame_new(d); fill_frame(f[i], 0x5A); }
+    n = fake_hevc.allocs;
+    hevcdec_close(d);
+    CHECK(fake_hevc_live() == n && fake_hevc.keeps == n && hevcdec_kept_bytes() == fake_hevc.live_bytes && !fake_hevc.frees,
+          "keep: %d of %d kept, %u bytes of %llu", fake_hevc.keeps, n, (unsigned)hevcdec_kept_bytes(), fake_hevc.live_bytes);
+    CHECK(hevcdec_open(&d, &c) == HEVCDEC_OK, "keep: open 2");
+    for (i = 0; i < 3; i++) {
+        f[i] = hevcdec_frame_new(d);
+        CHECK(frame_is(f[i], 0), "keep: frame %d cleared", i);
+    }
+    CHECK(fake_hevc.allocs == n && fake_hevc.takes == n && hevcdec_kept_bytes() == 0, "keep: the second film made %d buffers, took %d of %d",
+          fake_hevc.allocs - n, fake_hevc.takes, n);
+    CHECK(hevcdec_frame_new(d) && fake_hevc.allocs == n + 1, "keep: a fourth frame is a new one");
+    fill_frame(f[0], 0x5A);
+    CHECK(hevcdec_frame_free(d, f[0]) == HEVCDEC_OK && hevcdec_kept_bytes() > 0, "keep: a frame freed is kept");
+    f[0] = hevcdec_frame_new(d);
+    CHECK(fake_hevc.allocs == n + 1 && frame_is(f[0], 0) && !hevcdec_kept_bytes(), "keep: and is the next one made");
+    hevcdec_close(d);
+
+    c.no_clear_frames = 1;                      /* not cleared when that's asked for; the others still are */
+    CHECK(hevcdec_open(&d, &c) == HEVCDEC_OK, "keep: open 3");
+    f[0] = hevcdec_frame_new(d);
+    fill_frame(f[0], 0x5A);
+    hevcdec_frame_free(d, f[0]);
+    was = hevcdec_kept_bytes();
+    for (n = 0, i = 0; i < 4; i++) n += frame_is(hevcdec_frame_new(d), 0x5A);
+    CHECK(n == 1 && hevcdec_kept_bytes() < was, "keep: %d frames as they were left with no_clear_frames", n);
+    hevcdec_close(d);
+    c.no_clear_frames = 0;
+
+    c.width = 640; c.height = 480;              /* another size: the frames go as it opens, the rest as it closes */
+    n = fake_hevc.frees;
+    CHECK(hevcdec_open(&d, &c) == HEVCDEC_OK && fake_hevc.frees >= n + 4, "keep: another size: %d given back", fake_hevc.frees - n);
+    CHECK(hevcdec_frame_new(d) != NULL, "keep: its frame");
+    hevcdec_close(d);
+    CHECK(hevcdec_kept_bytes() == fake_hevc.live_bytes, "keep: only what's kept is left");
+    was = hevcdec_kept_bytes();
+    c.cached_frames = 0;                        /* the same size, but not cacheable: not that frame */
+    n = fake_hevc.allocs;
+    CHECK(hevcdec_open(&d, &c) == HEVCDEC_OK && hevcdec_frame_new(d) && fake_hevc.allocs == n + 1, "keep: uncached: %d made", fake_hevc.allocs - n);
+    hevcdec_close(d);
+    CHECK(hevcdec_kept_bytes() == was, "keep: the cacheable one, not used, given back: %u bytes, %u before", (unsigned)hevcdec_kept_bytes(), (unsigned)was);
+    c.cached_frames = 1;
+
+    CHECK(hevcdec_keep_buffers(was / 2) == HEVCDEC_OK && hevcdec_kept_bytes() <= was / 2, "keep: a smaller limit, at once");
+    CHECK(hevcdec_open(&d, &c) == HEVCDEC_OK && hevcdec_frame_new(d) && hevcdec_frame_new(d), "keep: with a limit");
+    hevcdec_close(d);
+    CHECK(hevcdec_kept_bytes() && hevcdec_kept_bytes() <= was / 2, "keep: %u bytes kept of at most %u", (unsigned)hevcdec_kept_bytes(), (unsigned)(was / 2));
+    fake_hevc.worker = 1;
+    CHECK(hevcdec_keep_buffers(0) == HEVCDEC_ERROR && hevcdec_kept_bytes(), "keep: refused on a worker");
+    fake_hevc.worker = 0;
+    CHECK(hevcdec_keep_buffers(0) == HEVCDEC_OK && !hevcdec_kept_bytes(), "keep: given back with none open");
+    cleaned("keep: off again");
+    CHECK(hevcdec_open(&d, &c) == HEVCDEC_OK && hevcdec_frame_new(d), "keep: off again");
+    hevcdec_close(d);
+    cleaned("keep: off again, a film");
+
+    fake_hevc_reset();                          /* memory short: what's kept makes room */
+    hevcdec_keep_buffers(1u << 30);
+    CHECK(hevcdec_open(&d, &c) == HEVCDEC_OK, "keep: memory short, open 1");
+    f[0] = hevcdec_frame_new(d); f[1] = hevcdec_frame_new(d);
+    hevcdec_close(d);
+    fake_hevc.memory_max = fake_hevc.live_bytes;
+    c.cached_frames = 0;                        /* (the same size, so those kept are still there, but no use) */
+    CHECK(hevcdec_open(&d, &c) == HEVCDEC_OK && hevcdec_frame_new(d), "keep: memory short, open 2: %s", hevcdec_error(d));
+    hevcdec_close(d);
+    hevcdec_close_all();                        /* given back; still on for the next */
+    CHECK(!hevcdec_kept_bytes(), "keep: close_all gives back what's kept");
+    cleaned("keep: close_all");
+    CHECK(hevcdec_open(&d, &c) == HEVCDEC_OK, "keep: after close_all");
+    hevcdec_close(d);
+    CHECK(hevcdec_kept_bytes() > 0, "keep: still on after close_all");
+    hevcdec_keep_buffers(0);
+    cleaned("keep: the end");
+    fake_hevc_reset();
 }
 
 int main(int argc, char **argv)
@@ -776,8 +903,9 @@ int main(int argc, char **argv)
     hevcdec_config c;
     int r, ret;
 
-    if (argc > 1 && !strcmp(argv[1], "--exit")) return exit_test(0);
-    if (argc > 1 && !strcmp(argv[1], "--exit-linux")) return exit_test(1);
+    if (argc > 1 && !strcmp(argv[1], "--exit")) return exit_test(0, 0);
+    if (argc > 1 && !strcmp(argv[1], "--exit-keep")) return exit_test(0, 1);
+    if (argc > 1 && !strcmp(argv[1], "--exit-linux")) return exit_test(1, 0);
     /* refusals: not a Pi 4, sizes, depth, no memory */
     fake_hevc_reset();
     fake_hevc.no_block = 1;
@@ -805,6 +933,7 @@ int main(int argc, char **argv)
         d = NULL;
     }
     cleaned("10-bit open");
+    keep_tests();
     fake_hevc_reset();                          /* (0.1.21) on an MWC worker: refused, the block not touched (the fake */
     c.bit_depth = 8;                            /* complains); a frame freed and the decoder closed there done on core 0 */
     r = hevcdec_open(&d, &c);

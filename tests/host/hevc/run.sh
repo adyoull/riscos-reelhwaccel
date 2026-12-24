@@ -63,6 +63,9 @@ grep -q "hevcdec_test: all passed" "$O/hevcdec_test.out" || bad=1
 "$TOP/tests/qemu/aligntrap.sh" "$O/hevcdec_test" --exit > "$O/hevcdec_exit.out" 2>&1 || bad=1
 grep "FAIL\|hevcdec_test --exit:" "$O/hevcdec_exit.out"
 grep -q "hevcdec_test --exit: all passed" "$O/hevcdec_exit.out" || bad=1
+"$TOP/tests/qemu/aligntrap.sh" "$O/hevcdec_test" --exit-keep > "$O/hevcdec_exit_keep.out" 2>&1 || bad=1
+grep "FAIL\|hevcdec_test --exit:" "$O/hevcdec_exit_keep.out"
+grep -q "hevcdec_test --exit: all passed" "$O/hevcdec_exit_keep.out" || bad=1
 "$TOP/tests/qemu/aligntrap.sh" "$O/hevcdec_test" --exit-linux > "$O/hevcdec_exit_linux.out" 2>&1 || bad=1
 grep "FAIL\|hevcdec_test --exit:" "$O/hevcdec_exit_linux.out"
 grep -q "hevcdec_test --exit: all passed" "$O/hevcdec_exit_linux.out" || bad=1

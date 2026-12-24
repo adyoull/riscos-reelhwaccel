@@ -28,6 +28,12 @@ The clips (in clips; each has its MP4 file, mp4, and its trace):
   and 4K (new in 0.1.8): uhd and uhd10, 3840x2160, 30 pictures, 8-bit and
   10-bit
 
+New in 0.1.22: -k MB decodes the trace twice, the second time in the
+memory the first left (hevcdec_keep_buffers, up to MB megabytes kept),
+then gives it back: what a player saves when it opens a second film of
+the same size. The second hevcdec_open and "frames made" are the ones to
+compare. For 4K, 512 is enough (768 for 10-bit).
+
 New in 0.1.20: -C makes the block's frames without clearing them first
 (hevcdec's no_clear_frames). The block writes every sample of a picture it
 decodes, so the pictures are the same; only making the frames is quicker.

@@ -14,6 +14,7 @@ typedef struct {
     int factors_wrong;                /* pictures decoded with stale factors (no scaling lists, factors not flat) */
     /* switches */
     int p1_exhaust, p1_hang, p2_hang, no_block, no_memory;
+    unsigned long long memory_max;    /* (0.1.24) live_bytes at most (0: no limit): freeing makes room again */
     size_t memory_left;               /* (0: no limit) */
     int quiet;                        /* failures expected: counted, not printed */
     int overrun;                      /* bytes phase 2 writes past the end of each frame */
@@ -22,6 +23,7 @@ typedef struct {
     int cached_allocs, cache_ops, evictions;
     int not_cleared;                   /* (hevcdec 0.1.20) allocations asked for without the clear (filled with &A5 here) */
     int cache_ops_mva;                 /* (0.1.18) of those, by address for every core (hevcdec_frame_prepare) */
+    int keeps, takes;                 /* (0.1.24) hevcdec_hw_keep: 1s and 0s */
     int frees;                       /* buffers freed (hevcdec_hw_free) */
     unsigned long long live_bytes, peak_bytes;   /* the block's memory now, and at most (logical address space) */
     int p1_ticks, p2_ticks;           /* reads of the interrupt control register each phase takes (1) */

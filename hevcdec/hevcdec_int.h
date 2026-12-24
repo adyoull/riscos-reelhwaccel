@@ -59,7 +59,7 @@ struct hevcdec {
        came out with whatever factors were left (HEVCTest 0.1 on a Pi 4);
        given flat lists (all 16, what "no scaling lists" means) with the
        SPS copied to enable them, every picture was right (0.1.1). */
-    struct { void *p; size_t size; const char *what; int reported, cached; } guarded[MAX_GUARDED];
+    struct { void *p; size_t size; const char *what; uint64_t bus; int reported, cached; } guarded[MAX_GUARDED];
     int cached_frames;                   /* frames cacheable (config, and the machine can) */
     unsigned overruns, overrun_max;     /* buffers the block wrote past, and by how much at most */
     const char *overrun_what;

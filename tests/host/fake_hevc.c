@@ -42,7 +42,7 @@ static int npend, opened;
    changed (p differing from synced) and then reloads p from ram; and when
    phase 2 ends, anything the program changed and didn't clean is written
    back anyway (lines evicted), over what the block wrote. */
-static struct { void *p, *ram, *synced; size_t n; int cached; } allocs[NALLOC];
+static struct { void *p, *ram, *synced; size_t n; int cached, kept; } allocs[NALLOC];
 static struct { uint64_t addr; uint32_t poc; } framepoc[NFRAMEPOC];
 static int nframepoc;
 /* phase 1's findings for the picture in hand (pic_hash ... factors_wrong),
@@ -108,8 +108,10 @@ static void *mem(uint64_t bus, size_t n, const char *what)
 {
     for (int i = 0; i < NALLOC; i++)
         if (allocs[i].p && bus >= (uint64_t)(uintptr_t)allocs[i].ram &&
-            bus + n <= (uint64_t)(uintptr_t)allocs[i].ram + allocs[i].n)
+            bus + n <= (uint64_t)(uintptr_t)allocs[i].ram + allocs[i].n) {
+            CHECK(!allocs[i].kept, "%s: in a buffer kept for the next decoder", what);
             return (void *)(uintptr_t)bus;
+        }
     CHECK(0, "%s: %u bytes at &%llx: not the block's memory", what, (unsigned)n, (unsigned long long)bus);
     return NULL;
 }
@@ -378,6 +380,8 @@ void hevcdec_hw_close(hevcdec_hw *hw, int leave)
     fake_hevc.left = leave;
     CHECK(hw == &the_hw && opened, "closed without being opened");
     CHECK(npend == 0, "closed with %d register writes not sent", npend);
+    for (int i = 0; i < NALLOC && !leave; i++)
+        CHECK(!allocs[i].p || allocs[i].kept, "closed with a buffer of %u bytes neither freed nor kept", (unsigned)allocs[i].n);
     opened = 0;
     fake_hevc.closes++;
 }
@@ -442,10 +446,12 @@ void *hevcdec_hw_alloc(void *hw, size_t size, uint64_t *bus, int cached)
     for (int i = 0; i < NALLOC; i++)
         if (!allocs[i].p) {
             size_t n = (size + 4095) & ~(size_t)4095;
+            if (fake_hevc.memory_max && fake_hevc.live_bytes + n > fake_hevc.memory_max) return NULL;
             if (!(allocs[i].p = aligned_alloc(4096, n))) return NULL;
             memset(allocs[i].p, fill, n);                /* (zeroed, and for cacheable memory cleaned: as hevcdec_hw.c) */
             allocs[i].n = n;
             allocs[i].cached = cached;
+            allocs[i].kept = 0;
             allocs[i].ram = allocs[i].p;
             if (cached) {
                 allocs[i].ram = aligned_alloc(4096, n);
@@ -511,9 +517,29 @@ const char *hevcdec_hw_why(void *hw) { (void)hw; return "the fake's memory is us
 unsigned hevcdec_hw_app_page_moves(void *hw) { (void)hw; return 0; }
 void hevcdec_hw_phys_range(void *hw, uint32_t *low, uint32_t *high) { (void)hw; *low = 0x40000000u; *high = 0x50000000u; }
 
+/* (hevcdec 0.1.24) */
+void hevcdec_hw_keep(void *hw, void *p, int keep)
+{
+    CHECK(!fake_hevc.worker, "hevcdec_hw_keep on an MWC worker");
+    CHECK(hw == &the_hw && opened, "hevcdec_hw_keep while closed");
+    for (int i = 0; i < NALLOC; i++)
+        if (p && allocs[i].p == p) {
+            CHECK(allocs[i].kept != keep, "hevcdec_hw_keep(%d) twice", keep);
+            allocs[i].kept = keep;
+            if (keep) fake_hevc.keeps++; else fake_hevc.takes++;
+            for (int k = 0; k < nframepoc && keep; k++)      /* (no picture's any more) */
+                if (framepoc[k].addr >= (uint64_t)(uintptr_t)allocs[i].ram &&
+                    framepoc[k].addr < (uint64_t)(uintptr_t)allocs[i].ram + allocs[i].n)
+                    framepoc[k] = framepoc[--nframepoc], k--;
+            return;
+        }
+    CHECK(0, "keeping memory that isn't the block's");
+}
+
 void hevcdec_hw_free(void *hw, void *p)
 {
     CHECK(!fake_hevc.worker, "hevcdec_hw_free on an MWC worker (faults on the hardware)");
+    CHECK(opened ? hw == &the_hw : hw == NULL, "hevcdec_hw_free with a closed decoder's handle");
     (void)hw;
     for (int i = 0; i < NALLOC; i++)
         if (allocs[i].p == p) {

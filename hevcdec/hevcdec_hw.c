@@ -57,15 +57,19 @@ uint32_t hevcdec_svc_read(uint32_t addr);
 void hevcdec_svc_call(uint32_t fn, uint32_t r0, uint32_t r1);
 void hevcdec_svc_cci_mva(uint32_t start, uint32_t end);
 
-typedef struct { void *base; uint32_t area, pages; } pool_t;
+typedef struct { void *base; uint32_t area, pages, phys; int kept; } pool_t;
+
+/* (0.1.24) the program's, not one decoder's: a kept buffer (hevcdec_hw_keep)
+   outlives the decoder it was made for. Core 0 only, as all of this */
+static pool_t pools[MAX_POOLS];
+static uint32_t stub;                 /* RMA: the pools' dynamic area handler (MOV PC, R14); 0: none */
+static int stuck;                     /* a pool wouldn't go: the handler stays */
+static int opened;                    /* a hevcdec_hw is open */
 
 struct hevcdec_hw {
     uint32_t hevc, intc;              /* the mappings */
-    uint32_t stub;                    /* RMA: the pools' dynamic area handler (MOV PC, R14) */
     uint32_t w[2 * MAX_WRITES];
     int nw;
-    pool_t pools[MAX_POOLS];
-    int stuck;                        /* a pool wouldn't go: the handler stays */
     uint32_t armop_cci;               /* Cache_CleanInvalidateRange (0: none) */
     unsigned app_page_moves;          /* claims that moved the page at &8000 (should be none) */
     uint32_t phys_low, phys_high;     /* (0.1.19) the lowest and highest physical address of any buffer made */
@@ -130,24 +134,26 @@ int hevcdec_hw_open(hevcdec_hw **out, char *err, size_t errlen)
     fw_tag(0x00038001, v, 2, 2);                       /* (on) */
     v[0] = HEVC_CLOCK; v[1] = max[1]; v[2] = 0;
     fw_tag(0x00038002, v, 3, 2);                       /* (at the maximum) */
-    /* the pools' handler */
-    memset(&r, 0, sizeof r);
-    r.r[0] = 6; r.r[3] = 8;
-    if (swi(OS_Module, &r)) { snprintf(err, errlen, "No RMA"); free(hw); return -1; }
-    hw->stub = (uint32_t)r.r[2];
-    {
+    /* the pools' handler (there already, if buffers were kept) */
+    if (!stub) {
         static const uint32_t code[2] = { 0xe1a0f00eu, 0xe1a0f00eu };   /* MOV PC, R14 */
         uint32_t pairs[4];
+        memset(&r, 0, sizeof r);
+        r.r[0] = 6; r.r[3] = 8;
+        if (swi(OS_Module, &r)) { snprintf(err, errlen, "No RMA"); free(hw); return -1; }
+        stub = (uint32_t)r.r[2];
+        stuck = 0;
         /* (written in SVC mode: the RMA isn't user writable on every version) */
         pairs[0] = 0; pairs[1] = code[0]; pairs[2] = 4; pairs[3] = code[1];
-        hevcdec_svc_writes(hw->stub, pairs, 2);
+        hevcdec_svc_writes(stub, pairs, 2);
         memset(&r, 0, sizeof r);
-        r.r[0] = 1; r.r[1] = (int)hw->stub; r.r[2] = (int)(hw->stub + 4);
+        r.r[0] = 1; r.r[1] = (int)stub; r.r[2] = (int)(stub + 4);
         swi(OS_SynchroniseCodeAreas, &r);
     }
     memset(&r, 0, sizeof r);                           /* the cache maintenance for cached frames */
     r.r[0] = 2 | ARMOP_CACHE_CLEAN_INVALIDATE_RANGE << 8;
     if (!swi(OS_MMUControl, &r)) hw->armop_cci = (uint32_t)r.r[0];
+    opened = 1;
     *out = hw;
     return 0;
 }
@@ -201,7 +207,7 @@ void hevcdec_hw_ictrl_write(void *h, uint32_t value)
 
 /* ---- memory: a pool per buffer ---- */
 
-static void pool_free(hevcdec_hw *hw, pool_t *p)
+static void pool_free(pool_t *p)
 {
     _kernel_swi_regs r;
     uint32_t *l = malloc(p->pages * 12);
@@ -216,8 +222,35 @@ static void pool_free(hevcdec_hw *hw, pool_t *p)
     }
     memset(&r, 0, sizeof r);
     r.r[0] = 1; r.r[1] = (int)p->area;
-    if (swi(OS_DynamicArea, &r)) hw->stuck = 1;        /* removed */
+    if (swi(OS_DynamicArea, &r)) stuck = 1;            /* removed */
     p->base = NULL;
+    p->kept = 0;
+}
+
+/* the handler, once nothing can call it */
+static void stub_free(void)
+{
+    _kernel_swi_regs r;
+    if (opened || !stub || stuck) return;
+    for (int i = 0; i < MAX_POOLS; i++) if (pools[i].base) return;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 7; r.r[2] = (int)stub;
+    swi(OS_Module, &r);
+    stub = 0;
+}
+
+static pool_t *pool_of(const void *ptr)
+{
+    for (int i = 0; ptr && i < MAX_POOLS; i++) if (pools[i].base == ptr) return &pools[i];
+    return NULL;
+}
+
+/* (0.1.19) the range hevcdec_hw_phys_range gives */
+static void phys_note(hevcdec_hw *hw, const pool_t *p)
+{
+    uint32_t end = p->phys + (p->pages << 12) - 1;
+    if (!hw->phys_high || p->phys < hw->phys_low) hw->phys_low = p->phys;
+    if (end > hw->phys_high) hw->phys_high = end;
 }
 
 void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
@@ -231,13 +264,13 @@ void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
     const char *no;
     contig_app_page app = contig_read_app_page(swi);
     snprintf(hw->why, sizeof hw->why, "a pool, or its pages, couldn't be made");
-    for (int i = 0; i < MAX_POOLS && !p; i++) if (!hw->pools[i].base) p = &hw->pools[i];
+    for (int i = 0; i < MAX_POOLS && !p; i++) if (!pools[i].base) p = &pools[i];
     if (!p) { snprintf(hw->why, sizeof hw->why, "all %d pools in use", MAX_POOLS); return NULL; }
     if (!pages || !(l = malloc(pages * 12))) { snprintf(hw->why, sizeof hw->why, "out of memory"); return NULL; }
     memset(&r, 0, sizeof r);                           /* the pool (no pages yet) */
     r.r[0] = 0; r.r[1] = -1; r.r[2] = 0; r.r[3] = -1;
     r.r[4] = (int)(DA_SPECIFIC_PAGES | DA_PMP | DA_NOT_DRAGGABLE);
-    r.r[5] = (int)(pages << 12); r.r[6] = (int)hw->stub; r.r[7] = 0;
+    r.r[5] = (int)(pages << 12); r.r[6] = (int)stub; r.r[7] = 0;
     r.r[8] = (int)(uintptr_t)"hevcdec buffer"; r.r[9] = (int)pages;
     if (swi(OS_DynamicArea, &r)) { free(l); return NULL; }
     p->area = (uint32_t)r.r[1];
@@ -246,12 +279,12 @@ void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
     /* contiguous pages below PHYS_TOP (claimed straight after: PRM), not the program's page at &8000 */
     if ((no = contig_recommend(swi, pages, PHYS_TOP - 1, &app, &first)) != NULL) {
         snprintf(hw->why, sizeof hw->why, "%s", no);
-        free(l); pool_free(hw, p); return NULL;
+        free(l); pool_free(p); return NULL;
     }
     for (uint32_t j = 0; j < pages; j++) { l[3 * j] = j; l[3 * j + 1] = first + j; l[3 * j + 2] = PAGE_LOCK; }
     memset(&r, 0, sizeof r);
     r.r[0] = 21; r.r[1] = (int)p->area; r.r[2] = (int)(uintptr_t)l; r.r[3] = (int)pages;
-    if (swi(OS_DynamicArea, &r)) { free(l); pool_free(hw, p); return NULL; }
+    if (swi(OS_DynamicArea, &r)) { free(l); pool_free(p); return NULL; }
     p->pages = pages;
     if (cached && !hw->armop_cci) cached = 0;
     for (uint32_t j = 0; j < pages; j++) {
@@ -259,7 +292,7 @@ void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
     }
     memset(&r, 0, sizeof r);
     r.r[0] = 22; r.r[1] = (int)p->area; r.r[2] = (int)(uintptr_t)l; r.r[3] = (int)pages;
-    if (swi(OS_DynamicArea, &r)) { free(l); pool_free(hw, p); return NULL; }
+    if (swi(OS_DynamicArea, &r)) { free(l); pool_free(p); return NULL; }
     free(l);
     if (contig_app_page_moved(swi, &app)) hw->app_page_moves++;
     snprintf(hw->why, sizeof hw->why, "the pages weren't as asked for");
@@ -267,16 +300,16 @@ void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
         uint32_t blk[3] = { 0, (uint32_t)(uintptr_t)p->base + (k ? (pages - 1) << 12 : 0), 0 };
         memset(&r, 0, sizeof r);
         r.r[0] = 0x2200; r.r[1] = (int)(uintptr_t)blk; r.r[2] = 1;
-        if (swi(OS_Memory, &r)) { pool_free(hw, p); return NULL; }
+        if (swi(OS_Memory, &r)) { pool_free(p); return NULL; }
         phys[k] = blk[2];
     }
-    if (phys[1] != phys[0] + ((pages - 1) << 12) || phys[1] > PHYS_TOP - 4096) { pool_free(hw, p); return NULL; }
-    if (!hw->phys_high || phys[0] < hw->phys_low) hw->phys_low = phys[0];
-    if (phys[1] + 4095 > hw->phys_high) hw->phys_high = phys[1] + 4095;
+    if (phys[1] != phys[0] + ((pages - 1) << 12) || phys[1] > PHYS_TOP - 4096) { pool_free(p); return NULL; }
+    p->phys = phys[0];
+    phys_note(hw, p);
     {                                                  /* readable in USR mode? (OS_Memory 24: flags in R1) */
         memset(&r, 0, sizeof r);
         r.r[0] = 24; r.r[1] = (int)(uintptr_t)p->base; r.r[2] = (int)((uintptr_t)p->base + (pages << 12));
-        if (swi(OS_Memory, &r) || !(r.r[1] & 1)) { pool_free(hw, p); return NULL; }
+        if (swi(OS_Memory, &r) || !(r.r[1] & 1)) { pool_free(p); return NULL; }
     }
     if (clear) {
         memset(p->base, 0, (size_t)pages << 12);
@@ -298,21 +331,28 @@ void hevcdec_hw_phys_range(void *h, uint32_t *low, uint32_t *high)
 
 void hevcdec_hw_free(void *h, void *ptr)
 {
-    hevcdec_hw *hw = h;
-    for (int i = 0; ptr && i < MAX_POOLS; i++)
-        if (hw->pools[i].base == ptr) { pool_free(hw, &hw->pools[i]); return; }
+    pool_t *p = pool_of(ptr);
+    (void)h;
+    if (p) { pool_free(p); stub_free(); }
+}
+
+void hevcdec_hw_keep(void *h, void *ptr, int keep)
+{
+    pool_t *p = pool_of(ptr);
+    if (!p) return;
+    p->kept = keep;
+    if (!keep) phys_note(h, p);
 }
 
 void hevcdec_hw_close(hevcdec_hw *hw, int leave)
 {
-    _kernel_swi_regs r;
     if (!hw) return;
-    if (leave) { free(hw); return; }         /* (the pools and their handler stay) */
-    for (int i = 0; i < MAX_POOLS; i++) if (hw->pools[i].base) pool_free(hw, &hw->pools[i]);
-    if (!hw->stuck) {
-        memset(&r, 0, sizeof r);
-        r.r[0] = 7; r.r[2] = (int)hw->stub;
-        swi(OS_Module, &r);
+    for (int i = 0; i < MAX_POOLS; i++) {
+        if (!pools[i].base || pools[i].kept) continue;
+        if (leave) { pools[i].base = NULL; stuck = 1; }   /* (it stays, and so its handler) */
+        else pool_free(&pools[i]);
     }
+    opened = 0;
+    stub_free();
     free(hw);
 }

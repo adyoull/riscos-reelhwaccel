@@ -101,6 +101,8 @@ int hevcdec_fail(hevcdec *d, const char *fmt, ...)
 
 /* ---- kshim's DMA memory ---- */
 
+static const char frame_what[] = "an output frame";
+
 /* Every buffer the block uses has GUARD bytes of a pattern after it: the
    block writing past a buffer's end (into whatever memory follows) shows,
    and does no harm. Checked as each buffer goes and by hevcdec_get_stats. */
@@ -119,6 +121,68 @@ static void guard_check(hevcdec *d, int k)
     }
 }
 
+/* ---- (0.1.24) buffers kept for the next decoder ---- */
+
+/* Claiming memory page by page is most of what opening a decoder costs
+   (4K: 6 s with its frames), so a program can have the buffers a decoder
+   is done with kept (hevcdec_keep_buffers) and used again. Only buffers
+   the block has finished with come here (dma_put; never a dead decoder's),
+   and only on core 0. */
+#define MAX_KEPT 128
+static struct { void *p; uint64_t bus; size_t bytes; int cached, frame; unsigned opens; } kept[MAX_KEPT];
+static size_t keep_max, kept_total;
+static unsigned opens;                       /* decoders opened: which one a kept buffer was last used by */
+
+static size_t whole_pages(size_t n) { return (n + 4095) & ~(size_t)4095; }
+
+static void kept_drop(int k)
+{
+    hevcdec_hw_free(cur ? cur->hw : NULL, kept[k].p);
+    kept_total -= kept[k].bytes;
+    kept[k].p = NULL;
+}
+
+/* given back until at most max bytes are kept: 1 if any were */
+static int kept_trim(size_t max)
+{
+    int any = 0;
+    for (int k = 0; k < MAX_KEPT && kept_total > max; k++) if (kept[k].p) { kept_drop(k); any = 1; }
+    return any;
+}
+
+/* one of exactly these pages, cleared unless asked not to be: NULL if there's none */
+static void *kept_take(hevcdec *d, size_t size, uint64_t *bus, int flags)
+{
+    size_t bytes = whole_pages(size);
+    for (int k = 0; k < MAX_KEPT; k++) {
+        void *p = kept[k].p;
+        if (!p || kept[k].bytes != bytes || kept[k].cached != (flags & HEVCDEC_HW_CACHED)) continue;
+        kept[k].p = NULL;
+        kept_total -= bytes;
+        hevcdec_hw_keep(d->hw, p, 0);
+        if (!(flags & HEVCDEC_HW_NO_CLEAR)) memset(p, 0, bytes);
+        if (flags & HEVCDEC_HW_CACHED) hevcdec_hw_cache_clean_inv(d->hw, p, bytes);   /* (as hevcdec_hw_alloc) */
+        *bus = kept[k].bus;
+        return p;
+    }
+    return NULL;
+}
+
+/* 1 if it's kept */
+static int kept_put(hevcdec *d, void *p, uint64_t bus, size_t size, int cached, int frame)
+{
+    size_t bytes = whole_pages(size);
+    int k;
+    if (d->dead || bytes > keep_max || kept_total > keep_max - bytes) return 0;
+    for (k = 0; k < MAX_KEPT && kept[k].p; k++) {}
+    if (k == MAX_KEPT) return 0;
+    hevcdec_hw_keep(d->hw, p, 1);
+    kept[k].p = p; kept[k].bus = bus; kept[k].bytes = bytes; kept[k].cached = cached; kept[k].frame = frame;
+    kept[k].opens = opens;
+    kept_total += bytes;
+    return 1;
+}
+
 static void *dma_get(hevcdec *d, size_t size, uint64_t *bus, const char *what, int cached)
 {
     int k;
@@ -126,7 +190,10 @@ static void *dma_get(hevcdec *d, size_t size, uint64_t *bus, const char *what, i
     for (k = 0; k < MAX_GUARDED && d->guarded[k].p; k++) {}
     if (k == MAX_GUARDED) return NULL;
     size = (size + 63) & ~(size_t)63;
-    if (!(p = hevcdec_hw_alloc(d->hw, size + GUARD, bus, cached))) {   /* (0.1.20: cached may carry HEVCDEC_HW_NO_CLEAR) */
+    if (!(p = kept_take(d, size + GUARD, bus, cached)))
+        p = hevcdec_hw_alloc(d->hw, size + GUARD, bus, cached);   /* (0.1.20: cached may carry HEVCDEC_HW_NO_CLEAR) */
+    if (!p && kept_trim(0)) p = hevcdec_hw_alloc(d->hw, size + GUARD, bus, cached);   /* (what's kept may be what's missing) */
+    if (!p) {
         logf_(d, "No contiguous memory for %s (%u bytes): %s", what, (unsigned)size, hevcdec_hw_why(d->hw));
         return NULL;
     }
@@ -134,6 +201,7 @@ static void *dma_get(hevcdec *d, size_t size, uint64_t *bus, const char *what, i
     if (cached & HEVCDEC_HW_CACHED) hevcdec_hw_cache_clean_inv(d->hw, (uint8_t *)p + size, GUARD);   /* (out to memory) */
     d->guarded[k].p = p; d->guarded[k].size = size; d->guarded[k].what = what; d->guarded[k].reported = 0;
     d->guarded[k].cached = cached & HEVCDEC_HW_CACHED;
+    d->guarded[k].bus = *bus;
     return p;
 }
 
@@ -141,7 +209,13 @@ static void dma_put(hevcdec *d, void *p)
 {
     if (!p) return;
     for (int k = 0; k < MAX_GUARDED; k++)
-        if (d->guarded[k].p == p) { guard_check(d, k); d->guarded[k].p = NULL; break; }
+        if (d->guarded[k].p == p) {
+            guard_check(d, k);
+            d->guarded[k].p = NULL;
+            if (kept_put(d, p, d->guarded[k].bus, d->guarded[k].size + GUARD, d->guarded[k].cached,
+                         d->guarded[k].what == frame_what)) return;
+            break;
+        }
     hevcdec_hw_free(d->hw, p);
 }
 
@@ -309,6 +383,9 @@ int hevcdec_open(hevcdec **out, const hevcdec_config *c)
         f->plane_fmt[0].sizeimage = f->plane_fmt[0].bytesperline * f->width;
     }
     d->ctx.dst_fmt_set = 1;
+    opens++;                                 /* (0.1.24) frames kept that aren't this film's size: given back now */
+    for (int k = 0; k < MAX_KEPT; k++)
+        if (kept[k].p && kept[k].frame && kept[k].bytes != whole_pages(((f->plane_fmt[0].sizeimage + 63) & ~63u) + GUARD)) kept_drop(k);
     /* (the block's interrupts: both phases' bits latched, any pending cleared) */
     hevcdec_hw_ictrl_write(d->hw, ARG_IC_ICTRL_ACTIVE1_EN_SET | ARG_IC_ICTRL_ACTIVE2_EN_SET);
     hevcdec_hw_ictrl_write(d->hw, hevcdec_hw_ictrl(d->hw) & ~ARG_IC_ICTRL_SET_ZERO_MASK);
@@ -347,7 +424,7 @@ hevcdec_frame *hevcdec_frame_new(hevcdec *d)
         d->frames[i] = fr;
         return fr;
     }
-    if (!(fr->vb.vaddr = dma_get(d, fr->vb.planes[0].length, &fr->vb.addr, "an output frame",
+    if (!(fr->vb.vaddr = dma_get(d, fr->vb.planes[0].length, &fr->vb.addr, frame_what,
                                  (fr->cached ? HEVCDEC_HW_CACHED : 0) | (d->cfg.no_clear_frames ? HEVCDEC_HW_NO_CLEAR : 0)))) {
         free(fr);
         fail(d, "No contiguous memory for a %u byte frame", (unsigned)d->ctx.dst_fmt.plane_fmt[0].sizeimage);
@@ -913,11 +990,26 @@ int hevcdec_convert_benchmark(hevcdec *d, const hevcdec_frame *f, void *const pl
 static void close_all_deferred(void *x) { (void)x; hevcdec_close_all(); }
 void hevcdec_close_all(void)
 {
+    size_t max = keep_max;
     if (ON_WORKER(open_err)) { core0_defer(&deferred, close_all_deferred, NULL); return; }
-    if (!cur) return;
-    cur->cfg.log = NULL;                     /* (its handle may be gone) */
-    hevcdec_close(cur);
+    keep_max = 0;                            /* (0.1.24) what's kept goes too: nothing else would free it */
+    if (cur) {
+        cur->cfg.log = NULL;                 /* (its handle may be gone) */
+        hevcdec_close(cur);
+    }
+    kept_trim(0);
+    keep_max = max;
 }
+
+int hevcdec_keep_buffers(size_t max_bytes)
+{
+    if (ON_WORKER(open_err)) return HEVCDEC_ERROR;
+    keep_max = max_bytes;
+    kept_trim(max_bytes);
+    return HEVCDEC_OK;
+}
+
+size_t hevcdec_kept_bytes(void) { return kept_total; }
 
 static void close_deferred(void *d) { hevcdec_close(d); }
 void hevcdec_no_log(hevcdec *d) { if (d) __atomic_store_n(&d->cfg.log, NULL, __ATOMIC_RELAXED); }
@@ -937,6 +1029,7 @@ void hevcdec_close(hevcdec *d)
     if (!d->dead && !idle(d)) hevcdec_finish(d);   /* (pictures still being decoded: finished first) */
     if (d->dead) {                           /* (the block may still write to its buffers: they stay) */
         logf_(d, "Closed after a phase didn't finish: the block's memory is left (restart the machine)");
+        kept_trim(0);                        /* (0.1.24) kept before it died: finished with, and no use now */
         hevcdec_hw_close(d->hw, 1);
         if (cur == d) cur = NULL;
         free(d);
@@ -955,6 +1048,8 @@ void hevcdec_close(hevcdec *d)
         }
     for (int i = 0; i < RPIVID_P1BUF_COUNT; i++) if (d->srcs[i].vaddr) dma_put(d, d->srcs[i].vaddr);
     for (int k = 0; k < RPIVID_DEC_ENV_COUNT; k++) if (d->cmds[k].p) dma_put(d, d->cmds[k].p);
+    for (int k = 0; k < MAX_KEPT; k++)       /* (0.1.24) kept from before it, and no use to it: given back */
+        if (kept[k].p && kept[k].opens != opens) kept_drop(k);
     hevcdec_hw_close(d->hw, 0);
     if (cur == d) cur = NULL;
     free(d);

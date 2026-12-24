@@ -35,6 +35,11 @@ void hevcdec_hw_ictrl_write(void *hw, uint32_t value);
 #define HEVCDEC_HW_NO_CLEAR 2   /* (0.1.20) not cleared: what the memory held stays */
 void *hevcdec_hw_alloc(void *hw, size_t size, uint64_t *bus, int cached);
 void hevcdec_hw_free(void *hw, void *p);
+/* (0.1.24) keep 1: p is no decoder's now, and stays when hw is closed, until
+   hevcdec_hw_free (hw may be NULL then: none open) or until keep 0 gives it
+   to hw, as if just made (what it holds is as it was left). Not for memory
+   the block may still use. */
+void hevcdec_hw_keep(void *hw, void *p, int keep);
 /* why the last hevcdec_hw_alloc gave NULL */
 const char *hevcdec_hw_why(void *hw);
 /* allocations whose claim moved the program's page at &8000 to another

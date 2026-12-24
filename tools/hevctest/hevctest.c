@@ -579,7 +579,7 @@ static int mem_bench(hevcdec *d, hevcdec_frame *f, const pic_t *p)
     return bad;
 }
 
-int probe_main(int argc, char **argv)
+static int run_trace(int argc, char **argv)
 {
     const char *name = NULL;
     int give_back = 0;                     /* -G: frames no picture can refer to again given back (hevcdec_frame_free) */
@@ -660,7 +660,7 @@ int probe_main(int argc, char **argv)
         return 0;
     }
     if (!name || nframes < 2 || nframes > MAX_FRAMES || count < 0 || lag < 1 || lag >= nframes) {
-        printf("Usage: hevctest [-o file] [-v] [-n] [-t] [-s] [-u] [-p | -P n] [-q] [-d file] [-c count] [-f frames] trace\n");
+        printf("Usage: hevctest [-o file] [-v] [-n] [-t] [-s] [-u] [-p | -P n] [-q] [-d file] [-c count] [-f frames] [-k MB] trace\n");
         if (dump) fclose(dump);
         return 1;
     }
@@ -889,7 +889,11 @@ int probe_main(int argc, char **argv)
         page_moved = 1;
     }
 out:
-    if (d) hevcdec_close(d);
+    if (d) {
+        t0 = now_cs();
+        hevcdec_close(d);
+        say("hevcdec_close: %u cs; %u KB kept for the next decoder\n", (unsigned)(now_cs() - t0), (unsigned)(hevcdec_kept_bytes() >> 10));
+    }
 #ifndef PROBE_TEST
     if (page0.have_pn || page0.have_pa) {
         contig_app_page p1 = contig_read_app_page(ht_swi);
@@ -917,6 +921,52 @@ out:
         if (dump) fclose(dump);
         return ok ? 0 : 1;
     }
+}
+
+/* the machine's free memory, KB (0 in the host tests) */
+static unsigned free_kb(void)
+{
+#ifndef PROBE_TEST
+    _kernel_swi_regs r;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 6;                            /* (0x5C, OS_ReadDynamicArea: the free pool) */
+    if (!ht_swi(0x5C, &r)) return (unsigned)r.r[1] >> 10;
+#endif
+    return 0;
+}
+
+/* -k MB (0.1.22): the trace decoded twice, the second time with the buffers
+   the first left (hevcdec_keep_buffers, up to MB megabytes), then what's
+   kept given back */
+int probe_main(int argc, char **argv)
+{
+    int mb = 0, n = 0, r;
+    char *a[64];
+    const char *o = NULL;
+    uint32_t t0;
+    unsigned free0;
+    for (int i = 0; i < argc && n < 63; i++) {
+        if (i && !strcmp(argv[i], "-k") && i + 1 < argc) { mb = atoi(argv[++i]); continue; }
+        if (i && !strcmp(argv[i], "-o") && i + 1 < argc) o = argv[i + 1];
+        a[n++] = argv[i];
+    }
+    a[n] = NULL;
+    if (mb <= 0) return run_trace(n, a);
+    free0 = free_kb();
+    hevcdec_keep_buffers((size_t)mb << 20);
+    r = run_trace(n, a);
+    if (!r) {
+        printf("\n-- again, with the buffers kept (-k)\n");
+        r = run_trace(n, a);
+    }
+    out2 = o ? fopen(o, "a") : NULL;
+    t0 = now_cs();
+    hevcdec_keep_buffers(0);
+    t0 = now_cs() - t0;
+    say("Kept buffers given back: %u cs (%u KB kept now); the machine's free memory %u KB at the start, %u KB now\n", (unsigned)t0,
+        (unsigned)(hevcdec_kept_bytes() >> 10), free0, free_kb());
+    if (out2) fclose(out2);
+    return r;
 }
 
 #ifndef PROBE_TEST
