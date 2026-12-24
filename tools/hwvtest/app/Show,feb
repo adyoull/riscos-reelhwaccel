@@ -13,7 +13,7 @@ RMEnsure ARMEABISupport 0 IfThere System:Modules.ARMEABISupport Then RMLoad Syst
 RMEnsure ARMEABISupport 0 Error This needs the ARMEABISupport module. Install it with PackMan.
 Set HWVTest$Dir <Obey$Dir>
 IfThere <HWVTest$Dir>.vpu_fw_imx6q Then Set ReelHWAccel$CODAFirmware <HWVTest$Dir>.vpu_fw_imx6q
-RMEnsure HWVideoIPU 0.02 IfThere <HWVTest$Dir>.HWVideoIPU Then RMLoad <HWVTest$Dir>.HWVideoIPU
+RMEnsure HWVideoIPU 0.03 IfThere <HWVTest$Dir>.HWVideoIPU Then RMLoad <HWVTest$Dir>.HWVideoIPU
 WimpSlot -min 32768K -max 32768K
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.ResultShow -P 1440x810 <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig
 Run <HWVTest$Dir>.hwvtest -o <HWVTest$Dir>.ResultShow -P 1440x810 -U <HWVTest$Dir>.clips.hd.h264 <HWVTest$Dir>.clips.hd.crc <HWVTest$Dir>.clips.hd.sig

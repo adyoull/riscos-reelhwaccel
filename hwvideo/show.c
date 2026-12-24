@@ -435,7 +435,7 @@ int hwvideo_show_done(hwvideo_frame *f)
     st = hwv_frame_show_state(f);
     if (st->fence) {
         int r = r3d(RISC3D_Wait, gpu.ctx, st->fence, 0, 0, NULL, NULL);
-        if (r == -R3D_ETIMEDOUT) return 0;
+        if (r == -R3D_ETIMEDOUT) { hwv_tick(); return 0; }
         st->fence = 0;                      /* (done, or lost in a GPU reset: either way the frame is free) */
     }
     if (ipu_job == f) {

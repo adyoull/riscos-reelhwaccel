@@ -36,9 +36,10 @@ static hevcdec *cur;                     /* (one block, one decoder: for kshim's
 static void vlogf_(hevcdec *d, const char *fmt, va_list ap)
 {
     char b[256];
-    if (!d || !d->cfg.log) return;
+    void (*log)(void *, const char *);
+    if (!d || !(log = __atomic_load_n(&d->cfg.log, __ATOMIC_RELAXED))) return;   /* (a close put off by a worker clears it) */
     vsnprintf(b, sizeof b, fmt, ap);
-    d->cfg.log(d->cfg.log_handle, b);
+    log(d->cfg.log_handle, b);
 }
 
 static void logf_(hevcdec *d, const char *fmt, ...)
@@ -919,10 +920,13 @@ void hevcdec_close_all(void)
 }
 
 static void close_deferred(void *d) { hevcdec_close(d); }
+void hevcdec_no_log(hevcdec *d) { if (d) __atomic_store_n(&d->cfg.log, NULL, __ATOMIC_RELAXED); }
+
 void hevcdec_close(hevcdec *d)
 {
     if (!d) return;
-    if (hevcdec_hw_on_worker()) { core0_defer(&deferred, close_deferred, d); return; }   /* (0.1.21) closed on core 0 */
+    if (hevcdec_hw_on_worker()) { hevcdec_no_log(d); core0_defer(&deferred, close_deferred, d); return; }   /* (0.1.21) closed on core 0;
+                                                 (0.1.24) no log: its handle may be gone by then */
     if (d->lx) {                             /* (0.1.15) Linux's driver: its buffers go with its files */
         hevcdec_lx_close(d);
         for (int i = 0; i < MAX_FRAMES; i++) free(d->frames[i]);

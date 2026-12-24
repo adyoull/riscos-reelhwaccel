@@ -36,6 +36,7 @@ static const char *hevcdec_open_error(void) { return "not in this build (H.264 o
 typedef struct { void *base; uint32_t size, phys, id; int cached; uint32_t col_stride, c_off; int ten; } hevcdec_buffer;
 static int hevcdec_frame_buffer(const hevcdec_frame *f, hevcdec_buffer *b) { (void)f; (void)b; return HEVCDEC_UNSUPPORTED; }
 static void hevcdec_close(hevcdec *d) { (void)d; }
+static void hevcdec_no_log(hevcdec *d) { (void)d; }
 static const char *hevcdec_error(const hevcdec *d) { (void)d; return ""; }
 static void hevcdec_get_stats(const hevcdec *d, hevcdec_stats *s) { (void)d; memset(s, 0, sizeof *s); }
 static hevcdec *hevcdec_frame_decoder(const hevcdec_frame *f) { (void)f; return NULL; }
@@ -103,11 +104,15 @@ static char open_err[512];
 /* (0.10) core 0 only (common/core0.h): 1 on an MWC worker, with why in err; on core 0, what a worker deferred
    (frames released, decoders closed) is done first */
 static core0_job *deferred;
+static int exit_set;
 static int not_core0(char *err, size_t n) { return core0_refuse(hv_swi, &deferred, err, n); }
 int hwv_not_core0(char *err, size_t n) { return not_core0(err, n); }
 static hwvideo_frame *live_coda;                /* (0.7) frames given out and not released (hwvideo_frame_find): coda's,
                                                    and (0.11) vcdec's */
 static void rgb_tick(void);                     /* (0.7.1) */
+/* (0.18) from calls that wait for something else (a picture shown): a VPU run that has ended seen, and the next started,
+   unless the VPU's interrupt sees to it. On a worker, nothing: the VPU is core 0's */
+void hwv_tick(void) { if (live_coda && live_coda->cd && !core0_on_worker(hv_swi)) coda_tick(); }
 static hwvideo_frame *spare_frame;              /* (0.15) hwvideo_receive's, kept from an empty poll */
 static void frame_release_(hwvideo_frame *f);   /* (0.10) on core 0 */
 
@@ -318,6 +323,8 @@ int hwvideo_open(hwvideo **out, const hwvideo_config *c)
         free(d);
         return r == HWVIDEO_ERROR ? HWVIDEO_ERROR : HWVIDEO_UNSUPPORTED;
     }
+    if (!exit_set) { exit_set = 1; atexit(hwvideo_close_all); }   /* (0.18) after the backends' own, so run before them:
+                                                       what's open, and closes put off, done while they're still there */
     d->st.backend = d->caps.backend;
     d->next = open_list;
     open_list = d;
@@ -334,12 +341,28 @@ int hwvideo_open(hwvideo **out, const hwvideo_config *c)
 const char *hwvideo_open_error(void) { return open_err; }
 void hwvideo_get_caps(const hwvideo *d, hwvideo_caps *caps) { *caps = d->caps; }
 
+/* (0.18) nothing more logged through the program's handle: it may go before the decoder does */
+static void no_log(hwvideo *d)
+{
+    __atomic_store_n(&d->c.log, NULL, __ATOMIC_RELAXED);
+    vcdec_no_log(d->vc);
+    coda_no_log(d->cd);
+    v4l2dec_no_log(d->v4);
+    if (d->hd) hevcdec_no_log(d->hd);
+}
+
 static void close_deferred(void *d) { hwvideo_close(d); }
 void hwvideo_close(hwvideo *d)
 {
     hwvideo **pp;
     if (!d) return;
-    if (not_core0(NULL, 0)) { core0_defer(&deferred, close_deferred, d); return; }   /* (0.10) done on core 0 */
+    if (not_core0(NULL, 0)) {           /* (0.10) done on core 0; (0.18) without the log: the caller frees its handle once
+                                           this returns, and core 0 may only come to it at exit (Strada's crash: the
+                                           VPU left running, no use to anyone until a restart) */
+        no_log(d);
+        core0_defer(&deferred, close_deferred, d);
+        return;
+    }
     for (pp = &open_list; *pp; pp = &(*pp)->next) if (*pp == d) { *pp = d->next; break; }
     if (d->vc) vcdec_close(d->vc);      /* (frames still held stay readable: vcdec keeps them) */
     if (d->cd) coda_close(d->cd);       /* (and coda) */
@@ -354,7 +377,7 @@ void hwvideo_close_all(void)
     if (not_core0(NULL, 0)) { core0_defer(&deferred, close_all_deferred, NULL); return; }
     ipu_stop();                         /* (0.7) a conversion under way abandoned, IPU2 given up */
     hwv_show_shutdown();                /* (0.13) the GPU's imports let go, RISC3D closed */
-    while (open_list) hwvideo_close(open_list);
+    while (open_list) { no_log(open_list); hwvideo_close(open_list); }   /* (at exit the handles may have gone) */
     coda_release_kept();                /* (hwvideo 0.4) the VPU's firmware left running, and memory kept */
     free(spare_frame); spare_frame = NULL;
 }

@@ -27,6 +27,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../ipum.h"
+#include "../vpum.h"
 
 #ifdef IPUM_HOST
 uint32_t hwv_coda_read(uint32_t addr);
@@ -94,8 +95,14 @@ HIDDEN int ipum_irq(ipum_ws *w)
 }
 
 /* every 10 cs */
+#ifndef IPUM_HOST
+HIDDEN void vpum_tick(vpum_ws *w);
+#endif
 HIDDEN void ipum_tick(ipum_ws *w)
 {
+#ifndef IPUM_HOST                                       /* (the host test calls it itself) */
+    if (w->vpu) vpum_tick((vpum_ws *)(uintptr_t)w->vpu);
+#endif
     if (w->state != IPUM_IDLE && ++w->ticks > w->timeout_ticks) {
         WR(w->ctrl, RD(w->ctrl) & ~w->mask);
         finish(w, IPUM_HUNG);
@@ -124,12 +131,16 @@ HIDDEN void ipum_tick(ipum_ws *w)
 #define GICD_PHYS  0x00A01000u                         /* the Cortex-A9 MPCore's distributor (imx6qdl.dtsi) */
 #define GICD_ISENABLER 0x100
 #define IPU2_ID    40                                   /* GIC_SPI 8: IPU2 "sync" (imx6q.dtsi) */
+#define VPU_ID     44                                   /* GIC_SPI 12: the VPU's "bit" (imx6qdl.dtsi) */
+#define HAL_CounterPeriod 20
+#define HAL_CounterRead   21
 
 typedef struct { int errnum; char errmess[64]; } err_t;
 
 HIDDEN int ipum_swi(int swi, uint32_t *r);
 HIDDEN void ipum_irq_veneer(void);
 HIDDEN void ipum_tick_veneer(void);
+HIDDEN void vpum_irq_veneer(void);
 
 static uint32_t R[10];
 
@@ -188,34 +199,66 @@ static int hal_call(int entry, uint32_t arg)
 
 static int id_enabled(ipum_ws *w, uint32_t id) { return (w->gicd[GICD_ISENABLER / 4 + id / 32] >> (id & 31)) & 1; }
 
-/* the device number whose HAL_IRQEnable turns on ID 40, claimed and enabled; 0 and why[] if none */
-static int find_device(ipum_ws *w)
+/* the device number whose HAL_IRQEnable turns on interrupt `id` at the GIC and nothing else, claimed for veneer (with
+   ws in R12) and enabled: 1, and *device; 0 if there's none, or someone else has it enabled already */
+static int claim(ipum_ws *w, uint32_t id, void (*veneer)(void), void *ws, uint32_t *device)
 {
-    static const uint32_t cand[] = { 40, 8, 72 };
-    if (id_enabled(w, IPU2_ID)) { say_why(w, "IPU2's interrupt (ID 40) is already enabled: someone else's", 0xFFFFFFFFu, NULL); return 0; }
-    for (unsigned i = 0; i < sizeof cand / sizeof cand[0]; i++) {
-        uint32_t d = cand[i], before[8];
+    if (id_enabled(w, id)) return 0;
+    for (unsigned i = 0; i < 3; i++) {
+        uint32_t d = i == 0 ? id : i == 1 ? id - 32 : id + 32, before[8];
         int newly_on = 0, other = 0;
         for (int k = 0; k < 8; k++) before[k] = w->gicd[GICD_ISENABLER / 4 + k];
-        R[0] = d; R[1] = (uint32_t)(uintptr_t)ipum_irq_veneer; R[2] = (uint32_t)(uintptr_t)w;
+        R[0] = d; R[1] = (uint32_t)(uintptr_t)veneer; R[2] = (uint32_t)(uintptr_t)ws;
         if (swi0(OS_ClaimDeviceVector)) continue;
-        w->device = d;                                  /* (the veneer clears this device) */
+        *device = d;                                    /* (the veneer clears this device) */
         hal_call(HAL_IRQEnable, d);
-        for (int k = 0; k < 8; k++) {
-            uint32_t on = w->gicd[GICD_ISENABLER / 4 + k] & ~before[k];
-            if (on & ~(k == IPU2_ID / 32 ? 1u << (IPU2_ID & 31) : 0)) other = 1;
-            if (k == IPU2_ID / 32 && (on & (1u << (IPU2_ID & 31)))) newly_on = 1;
+        for (uint32_t k = 0; k < 8; k++) {
+            uint32_t on = w->gicd[GICD_ISENABLER / 4 + k] & ~before[k], ours = k == id / 32 ? 1u << (id & 31) : 0;
+            if (on & ~ours) other = 1;
+            if (on & ours) newly_on = 1;
         }
-        if (newly_on && !other) { w->claimed = 1; w->gic_id = IPU2_ID; return 1; }
+        if (newly_on && !other) return 1;
         if (newly_on || other) hal_call(HAL_IRQDisable, d);   /* (only what we turned on) */
-        R[0] = d; R[1] = (uint32_t)(uintptr_t)ipum_irq_veneer; R[2] = (uint32_t)(uintptr_t)w;
+        R[0] = d; R[1] = (uint32_t)(uintptr_t)veneer; R[2] = (uint32_t)(uintptr_t)ws;
         swi0(OS_ReleaseDeviceVector);
     }
-    say_why(w, "no RISC OS device number enables IPU2's interrupt (ID 40)", 0xFFFFFFFFu, NULL);
     return 0;
 }
 
+static void unclaim(uint32_t device, void (*veneer)(void), void *ws)
+{
+    hal_call(HAL_IRQDisable, device);
+    R[0] = device; R[1] = (uint32_t)(uintptr_t)veneer; R[2] = (uint32_t)(uintptr_t)ws;
+    swi0(OS_ReleaseDeviceVector);
+}
+
+/* (0.03) the VPU's interrupt, for the next run started as one ends (vpum.c); nothing of the VPU's is touched until
+   hwvideo gives it to the module */
+static void vpu_init(ipum_ws *w)
+{
+    vpum_ws *v;
+    R[0] = 6; R[3] = sizeof(vpum_ws);
+    if (swi0(OS_Module)) return;
+    v = (vpum_ws *)(uintptr_t)R[2];
+    for (size_t i = 0; i < sizeof(vpum_ws); i++) ((uint8_t *)v)[i] = 0;
+    v->magic = VPUM_MAGIC;
+    v->version = VPUM_VERSION;
+    v->hal_clear = w->hal_clear; v->hal_disable = w->hal_disable; v->hal_sb = w->hal_sb;
+    R[8] = 0; R[9] = HAL_CounterPeriod;
+    if (!swi0(OS_Hardware) && R[0] && R[0] < 100000000u) {
+        uint32_t left = 10000u << 16;
+        v->hal_period = R[0];
+        for (int b = 31; b >= 0; b--)                   /* (10000 * 65536 / period: no division in a module's C) */
+            if ((left >> b) >= v->hal_period) { left -= v->hal_period << b; v->hal_scale |= 1u << b; }
+        v->hal_count = hal_lookup(HAL_CounterRead, &v->hal_count_sb);
+    }
+    w->vpu = (uint32_t)(uintptr_t)v;
+    w->vpu_magic = VPUM_MAGIC;
+    if (claim(w, VPU_ID, vpum_irq_veneer, v, &v->device)) { v->claimed = 1; v->ready = 1; }
+}
+
 static const err_t e_mem = { 0x824450, "HWVideoIPU: no memory for the workspace" };
+static const err_t e_busy = { 0x824452, "HWVideoIPU: a program is decoding video with the VPU" };
 static const err_t e_not = { 0x824451, "HWVideoIPU: not an i.MX6 (the GIC can't be mapped)" };
 
 HIDDEN const err_t *ipum_init(ipum_ws **pw)
@@ -242,22 +285,31 @@ HIDDEN const err_t *ipum_init(ipum_ws **pw)
     R[0] = 9; R[1] = (uint32_t)(uintptr_t)ipum_tick_veneer; R[2] = (uint32_t)(uintptr_t)w;   /* every 10 cs */
     if (swi0(OS_CallEvery)) { say_why(w, "OS_CallEvery refused", 0xFFFFFFFFu, NULL); return NULL; }
     w->ticker = 1;
-    if (find_device(w)) w->ready = 1;
+    if (claim(w, IPU2_ID, ipum_irq_veneer, w, &w->device)) { w->claimed = 1; w->gic_id = IPU2_ID; w->ready = 1; }
+    else say_why(w, "IPU2's interrupt (ID 40) is someone else's, or no RISC OS device number enables it", 0xFFFFFFFFu, NULL);
+    vpu_init(w);
     return NULL;
 }
 
 HIDDEN const err_t *ipum_final(ipum_ws **pw)
 {
     ipum_ws *w = *pw;
+    vpum_ws *v;
     if (!w) return NULL;
+    v = (vpum_ws *)(uintptr_t)w->vpu;
+    if (v && v->active) return &e_busy;                 /* (a program is decoding: it would go on using the workspace) */
     if (w->state != IPUM_IDLE) {                        /* (a conversion under way: stopped) */
         WR(w->ctrl, RD(w->ctrl) & ~w->mask);
         finish(w, IPUM_STOPPED);
     }
     if (w->claimed) {
-        hal_call(HAL_IRQDisable, w->device);
-        R[0] = w->device; R[1] = (uint32_t)(uintptr_t)ipum_irq_veneer; R[2] = (uint32_t)(uintptr_t)w;
-        swi0(OS_ReleaseDeviceVector);
+        unclaim(w->device, ipum_irq_veneer, w);
+    }
+    if (v) {
+        if (v->claimed) unclaim(v->device, vpum_irq_veneer, v);
+        v->magic = 0;
+        w->vpu_magic = 0;
+        R[0] = 7; R[2] = (uint32_t)(uintptr_t)v; swi0(OS_Module);
     }
     if (w->ticker) { R[0] = (uint32_t)(uintptr_t)ipum_tick_veneer; R[1] = (uint32_t)(uintptr_t)w; swi0(OS_RemoveTickerEvent); }
     w->magic = 0;
@@ -277,6 +329,16 @@ HIDDEN const err_t *ipum_command(const char *tail, int params, ipum_ws **pw)
     put("Conversions "); dec(w->conversions); put(", tiles "); dec(w->tiles_run); put(", interrupts "); dec(w->irqs);
     put(" ("); dec(w->spurious); put(" not ours), given up "); dec(w->hangs); nl();
     put(w->state == IPUM_IDLE ? "Idle" : "A conversion under way"); nl();
+    if (w->vpu) {
+        const vpum_ws *v = (const vpum_ws *)(uintptr_t)w->vpu;
+        if (v->ready) { put("The VPU's interrupt (ID 44) on device "); dec(v->device); }
+        else put("The VPU's interrupt is not in use: someone else's, or no RISC OS device number enables it");
+        put(v->active ? "; decoding" : "; idle"); nl();
+        put("Runs started by it "); dec(v->chained); put(", interrupts "); dec(v->irqs);
+        put(" ("); dec(v->spurious); put(" not ours, ");
+        dec(v->still_busy); put(" with it still busy), runs whose interrupt never came "); dec(v->missed);
+        put(", most looks at busy "); dec(v->looks); nl();
+    }
     return NULL;
 }
 #endif

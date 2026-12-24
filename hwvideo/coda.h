@@ -49,7 +49,10 @@ extern void (*coda_pool_freeing)(void *p);
 void coda_set_idle(void (*fn)(void));     /* (0.7.1) called while coda_wait waits (hwvideo: IPU2's next tile) */
 void coda_release(coda *c, int buf);    /* (after coda_close too: the last release frees it) */
 int coda_flush(coda *c);
+/* (0.18) for calls that needn't touch the VPU: a run that has ended seen, and the next started. Core 0 */
+void coda_tick(void);
 void coda_close(coda *c);
+void coda_no_log(coda *c);              /* (0.18) nothing more logged: the handle is about to go. Any core */
 /* (hwvideo 0.4) the firmware left running and the memory kept by closed decoders, given back */
 void coda_release_kept(void);
 const char *coda_error(const coda *c);

@@ -51,9 +51,12 @@ module loaded (it's in this directory: RMLoad it), IPU2's end-of-frame
 interrupt starts each part of a conversion, so a program can sleep until
 it's done; without it hwvideo starts them when polled. *HWVideoIPU says
 whether it found IPU2's interrupt. The report says which was used.
+(0.03) It also has the VPU's interrupt start the next picture, so decoding
+goes on while the program is busy; ReelHWAccel$CODAInterrupt set to 0
+turns that off.
 
 Options (hwvtest at the command line):
-  hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-P WxH [-U]] clip.h264 [expected.crc]
+  hwvtest [-o file] [-m n] [-b vcdec|coda|v4l2] [-H] [-n] [-r n] [-S n|k] [-T n] [-F n] [-R F,C] [-X n] [-P WxH [-U]] clip.h264 [expected.crc]
   -o file   also add the report to file
   -m n      stop after n pictures
   -b name   that decoder only
@@ -67,6 +70,11 @@ Options (hwvtest at the command line):
   -T n      skipping turned on and off every n access units (as a
             player does when behind and caught up)
   -F n      fed as a player: n receives for each access unit sent
+  -R F,C    (0.1.27) a player of F pictures a second that looks in every C
+            centiseconds: says how many pictures weren't there when due
+  -X n      (0.1.27) ends after n pictures without closing anything, as a
+            crash would; the next program should take the VPU over (run it
+            as a desktop task; it isn't noticed otherwise)
   With -S or -T, a first decode learns each picture's pts, and every
   picture shown must carry its own.
   The system variable HWVTest$Verbose (set to anything) shows what the

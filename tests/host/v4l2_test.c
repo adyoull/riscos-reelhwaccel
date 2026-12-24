@@ -31,6 +31,7 @@ void vcdec_config_init(vcdec_config *c) { memset(c, 0, sizeof *c); }
 int vcdec_open(vcdec **d, const vcdec_config *c) { (void)d; (void)c; return VCDEC_UNSUPPORTED; }
 const char *vcdec_open_error(void) { return "stand-in"; }
 void vcdec_close(vcdec *d) { (void)d; }
+void vcdec_no_log(vcdec *d) { (void)d; }
 const char *vcdec_error(const vcdec *d) { (void)d; return ""; }
 int vcdec_send(vcdec *d, const void *p, size_t n, int64_t a, int64_t b, unsigned f) { (void)d; (void)p; (void)n; (void)a; (void)b; (void)f; return VCDEC_ERROR; }
 int vcdec_send_eos(vcdec *d) { (void)d; return VCDEC_ERROR; }

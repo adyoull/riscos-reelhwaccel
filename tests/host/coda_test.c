@@ -28,6 +28,7 @@ void vcdec_config_init(vcdec_config *c) { memset(c, 0, sizeof *c); }
 int vcdec_open(vcdec **d, const vcdec_config *c) { (void)d; (void)c; return VCDEC_UNSUPPORTED; }
 const char *vcdec_open_error(void) { return "stand-in"; }
 void vcdec_close(vcdec *d) { (void)d; }
+void vcdec_no_log(vcdec *d) { (void)d; }
 const char *vcdec_error(const vcdec *d) { (void)d; return ""; }
 int vcdec_send(vcdec *d, const void *p, size_t n, int64_t a, int64_t b, unsigned f) { (void)d; (void)p; (void)n; (void)a; (void)b; (void)f; return VCDEC_ERROR; }
 int vcdec_send_eos(vcdec *d) { (void)d; return VCDEC_ERROR; }
@@ -65,6 +66,11 @@ static struct {
     char why[160];
 } m;
 static uint32_t now, next_pn;
+/* (0.18) --irq: the HWVideoIPU module's VPU part (hwvideo/ipum/vpum.c, as it is) is loaded, and the VPU raises its
+   interrupt as a PIC_RUN ends. It comes in wherever the program is: at any look at the clock or the workspace */
+static int use_irq, irq_pend, in_irq, irq_lost, irqs_given;
+static int busy_tail, busy_after, ticks_too;   /* (as the ARMX6) BUSY still reads 1 for this many looks after the interrupt */
+static uint32_t task_me = 0x1230u, tasks_there[8] = { 0x1230u };
 static int stub_live, pools_made;
 static int mwc_worker, mwc_asks;   /* (hwvideo 0.10) MWC_CurrentCore says a worker core; times asked */
 #define MWC_CURRENTCORE 0x5B159     /* (MWC's chunk &5B140, SWI 25) */
@@ -244,6 +250,7 @@ static int pic_run(void)                      /* -1: hangs */
     return 0;
 }
 
+static void irq_deliver(void);
 /* the command under way, done (as the busy flag drops) */
 static void run_pending(void)
 {
@@ -258,11 +265,13 @@ static void run_pending(void)
     }
     else if (v == 4) set_frame_buf();
     if (!hang) R(0x160) = 0;
+    if (!hang && v == 3 && (R(0x170) & 8)) { if (irq_lost && !--irq_lost) irq_lost = -1; else if (irq_lost >= 0) irq_pend = 1, busy_after = busy_tail; }
 }
 
 static uint32_t vpu_access(uint32_t off, int write, uint32_t v)
 {
     if (!write) {
+        if (off == 0x160 && busy_after > 0) { busy_after--; return 1; }
         if (off == 0x160 && m.pending && m.countdown && --m.countdown == 0) run_pending();
         if (m.pending && R(0x160) && (off == 0x1c4 || off == 0x1dc || off == 0x1d8 || off == 0x150)) m.early_reads++;
         if (off == 0x10f4) return (R(0x10f0) == 0x11 && !m.bus_stuck) ? 0x77 : 0;
@@ -474,6 +483,34 @@ static void ip_reset(void)
    then only reads the module's state) ---- */
 #define IPUM_HOST
 #include "../../hwvideo/ipum/ipum.c"
+#undef RD
+#undef WR
+#undef HIDDEN
+#define vpum_start_run vpum_start_run_
+#include "../../hwvideo/ipum/vpum.c"
+static ipum_ws vbase;                         /* (the module's own workspace: IPU2's interrupt not claimed here) */
+static vpum_ws vws;
+uint32_t vpum_now(vpum_ws *w) { static uint32_t sub; (void)w; if ((sub += 300) >= 10000) { sub = 0; now++; } return now * 10000u + sub; }
+static int in_vws(uint32_t a)
+{
+    return use_irq && ((a >= (uint32_t)(uintptr_t)&vws && a < (uint32_t)(uintptr_t)(&vws + 1)) ||
+                       (a >= (uint32_t)(uintptr_t)&vbase && a < (uint32_t)(uintptr_t)(&vbase + 1)));
+}
+static void irq_deliver(void)
+{
+    if (!irq_pend || in_irq) return;
+    irq_pend = 0; in_irq = 1; irqs_given++;
+    CHECK(!vpum_irq(&vws), "the VPU's interrupt: %u not ours", (unsigned)vws.spurious);
+    in_irq = 0;
+}
+/* time passes for the VPU */
+static void vpu_step(void)
+{
+    if (!use_irq || in_irq) return;
+    if (m.pending && m.countdown && --m.countdown == 0) run_pending();
+    irq_deliver();
+    if (++ticks_too % 60 == 0 && irq_lost >= 0) { in_irq = 1; vpum_tick(&vws); in_irq = 0; }   /* (irq_lost < 0 after a loss: no ticks either) */
+}
 static ipum_ws *modws;
 static int adv_count, stop_advances;          /* (stop_advances: the clock read moves the fake, for a stop's wait) */
 static int in_modws(uint32_t a) { return modws && a >= (uint32_t)(uintptr_t)modws && a < (uint32_t)(uintptr_t)modws + sizeof *modws; }
@@ -492,6 +529,10 @@ static void ip_advance(void)
 void hwv_coda_copy(void *dst, const void *src, uint32_t n)
 {
     ON_CORE0("hwv_coda_copy");
+    if (in_vws((uint32_t)(uintptr_t)src)) {   /* (word by word, an interrupt possible between any two) */
+        for (uint32_t i = 0; i < n / 4; i++) { ((uint32_t *)dst)[i] = ((const volatile uint32_t *)src)[i]; if (i % 5 == 2) vpu_step(); }
+        return;
+    }
     CHECK(in_modws((uint32_t)(uintptr_t)dst) && in_modws((uint32_t)(uintptr_t)dst + n - 1), "a copy outside the module's workspace");
     memcpy(dst, src, n);
 }
@@ -500,8 +541,9 @@ uint32_t hwv_coda_read(uint32_t a)
 {
     ON_CORE0("hwv_coda_read");
     uint32_t p = a - LOG;
+    if (in_vws(a)) { vpu_step(); return *(volatile uint32_t *)(uintptr_t)a; }
     if (in_modws(a)) return *(volatile uint32_t *)(uintptr_t)a;
-    if (p >= 0x02040000u && p < 0x0207C000u) return vpu_access(p - 0x02040000u, 0, 0);
+    if (p >= 0x02040000u && p < 0x0207C000u) { uint32_t v = vpu_access(p - 0x02040000u, 0, 0); irq_deliver(); return v; }
     if (p == 0x020C4000u + 0x80) return m.ccgr6;
     if (p == 0x020C8000u + 0x140) return m.pmu_core;
     if (p == 0x020C8000u + 0x260) { m.ixs_looked++; return m.digprog; }
@@ -516,6 +558,7 @@ void hwv_coda_write(uint32_t a, uint32_t v)
 {
     ON_CORE0("hwv_coda_write");
     uint32_t p = a - LOG;
+    if (in_vws(a)) { *(volatile uint32_t *)(uintptr_t)a = v; vpu_step(); return; }
     if (in_modws(a)) { *(volatile uint32_t *)(uintptr_t)a = v; return; }
     if (a == STUB || a == STUB + 4) { CHECK(stub_live && v == 0xe1a0f00eu, "the pools' handler"); return; }
     if (p >= 0x02040000u && p < 0x0207C000u) { vpu_access(p - 0x02040000u, 1, v); return; }
@@ -645,10 +688,25 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
         if (!strcmp((const char *)(uintptr_t)r->r[1], "MWC_CurrentCore")) { r->r[0] = MWC_CURRENTCORE; return NULL; }
         return &err;
     case MWC_CURRENTCORE: mwc_asks++; r->r[0] = mwc_worker ? 2 : 0; return NULL;
-    case 0x42: if (stop_advances) ip_advance(); r->r[0] = (long)(now++); return NULL;
+    case 0x42: if (stop_advances) ip_advance(); vpu_step(); r->r[0] = (long)(now++); return NULL;
+    case 0x7A: return &err;                   /* (no HAL counter: centiseconds) */
+    case 0x24:                                /* OS_SetVarVal */
+        if (r->r[2] < 0) unsetenv((const char *)(uintptr_t)r->r[0]);
+        else setenv((const char *)(uintptr_t)r->r[0], (const char *)(uintptr_t)r->r[1], 1);
+        return NULL;
+    case 0x400F2: CHECK(r->r[0] == 5, "Wimp_ReadSysInfo %ld", r->r[0]); r->r[0] = (long)task_me; return NULL;
+    case 0x42681: {                           /* TaskManager_EnumerateTasks: three an answer */
+        uint32_t *o = b;
+        long i = r->r[0];
+        for (int k = 0; k < 3 && i < 8 && tasks_there[i]; k++, i++, o += 4) o[0] = tasks_there[i];
+        r->r[1] = (long)(uintptr_t)o;
+        r->r[0] = i < 8 && tasks_there[i] ? i : -1;
+        return NULL;
+    }
     case 0x1E:
         if (r->r[0] == 18) {                 /* no VCHIQ (not a Pi) nor NativeSupport (not RISC OS on Linux), unless asked */
             const char *nm = (const char *)(uintptr_t)r->r[1];
+            if (!modws && use_irq && !strcmp(nm, IPUM_NAME)) { r->r[4] = (long)(uintptr_t)&vbase; return NULL; }
             if (modws && !strcmp(nm, IPUM_NAME)) { r->r[4] = (long)(uintptr_t)modws; return NULL; }
             return (m.pi && !strcmp(nm, "VCHIQ")) || (m.rol && !strcmp(nm, "NativeSupport")) ? NULL : &err;
         }
@@ -736,6 +794,14 @@ static void reset_machine(void)
     ip_reset();
     setenv("ReelHWAccel$CODAFirmware", "/tmp/coda_test_fw", 1);
     setenv("ReelHWAccel$CODACached", "1", 1);   /* (cached frames, the cache model's way, unless a test says not) */
+    irq_pend = in_irq = irq_lost = irqs_given = busy_after = ticks_too = 0;
+    busy_tail = 3;
+    if (use_irq) {
+        unsetenv("ReelHWAccel$CODACached");   /* (cached buffers need the program before each run) */
+        memset(&vbase, 0, sizeof vbase); memset(&vws, 0, sizeof vws);
+        vbase.magic = IPUM_MAGIC; vbase.version = IPUM_VERSION; vbase.vpu_magic = VPUM_MAGIC; vbase.vpu = (uint32_t)(uintptr_t)&vws;
+        vws.magic = VPUM_MAGIC; vws.version = VPUM_VERSION; vws.ready = 1;
+    }
 }
 
 /* ---- streams: access units as Annex B; the first of each GOP with an SPS and PPS ---- */
@@ -825,7 +891,7 @@ static hwvideo *open_coda(void)
 static void cleaned(const char *what)
 {
     hwvideo_close_all();                      /* (hwvideo 0.4: the firmware left running and the memory kept, given back) */
-    CHECK(!m.early_reads && !m.overlaps && (m.no_armop || m.ccis > 0), "%s: %d results read before the run ended, %d commands over another, %d cache operations",
+    CHECK(!m.early_reads && !m.overlaps && (use_irq || m.no_armop || m.ccis > 0), "%s: %d results read before the run ended, %d commands over another, %d cache operations",
           what, m.early_reads, m.overlaps, m.ccis);
     CHECK(live() == 0 && !stub_live && !m.running && m.ccgr6 == 0xffffffff && m.gdi_stops >= 1 && m.gdi_stops == m.starts,
           "%s: %d pools left, handler %d, running %d, %d memory-interface stops for %d starts", what, live(), stub_live, m.running,
@@ -869,6 +935,7 @@ static void size_is(int i, uint32_t w, uint32_t h, int refs, int vui)
 }
 
 /* pictures from..to-1 in sz[z], a GOP of their own; everything taken as it comes. Each picture is checked, and its size */
+static hwvideo_frame *one_frame(hwvideo *d);
 static int bad_size, z_first, z_then;   /* (pictures before 12 are z_first's size, the rest z_then's) */
 static int take_size(hwvideo *d, hwvideo_frame **keep, int *nkeep)
 {
@@ -977,6 +1044,137 @@ static void size_change_tests(void)
             hwvideo_close(d);
             cleaned("a seek in a change");
         }
+    }
+}
+
+/* ---- (0.18) runs started by the VPU's interrupt; a program that died with the VPU; closes from a worker ---- */
+static int logs_after, log_gone;
+static char lastlog[8][256];
+static int nlastlog;
+static void log_check(void *h, const char *t)
+{
+    CHECK(h == &log_gone, "log handle");
+    if (log_gone) { logs_after++; return; }
+    snprintf(lastlog[nlastlog++ % 8], sizeof lastlog[0], "%s", t);
+}
+static int logged(const char *w) { for (int i = 0; i < 8; i++) if (strstr(lastlog[i], w)) return 1; return 0; }
+
+static hwvideo *open_logged(void)
+{
+    hwvideo_config c;
+    hwvideo *d = NULL;
+    log_gone = logs_after = nlastlog = 0;
+    memset(lastlog, 0, sizeof lastlog);
+    hwvideo_config_init(&c);
+    c.codec = HWVIDEO_H264; c.width = (int)m.w; c.height = (int)m.h; c.log = log_check; c.log_handle = &log_gone;
+    CHECK(hwvideo_open(&d, &c) == HWVIDEO_OK, "open with a log: %s", hwvideo_open_error());
+    return d;
+}
+
+static void irq_tests(void)
+{
+    hwvideo *d;
+    hwvideo_frame *f;
+    int r;
+    if (use_irq) {
+        /* the program away: the VPU goes on until it has no buffer (or no stream) left */
+        for (int hold = 0; hold < 3; hold++) {
+            int runs0, k = 0, n;
+            reset_machine();
+            if (!(d = open_logged())) return;
+            ngot = wrong = 0;
+            for (int i = 0; i < 40 && k < 40; i++) { if (hwvideo_send(d, au, make_au(k, 40), (int64_t)k * 1000, k, k == 0) == HWVIDEO_OK) k++; }
+            while (hwvideo_receive(d, &f) == HWVIDEO_AGAIN && now < 2000000) {}
+            runs0 = (int)(vws.outq_w - vws.outq_r);        /* (buffers it has) */
+            n = m.pic_runs;
+            for (int i = 0; i < 400; i++) vpu_step();      /* (no call to hwvideo) */
+            n = m.pic_runs - n;
+            CHECK(n >= runs0 && runs0 > 0 && !m.pending && vws.chained >= 4, "the program away: %d runs with %d buffers queued, %u started by the interrupt", n, runs0, (unsigned)vws.chained);
+            if (hold == 1) { r = hwvideo_flush(d); ngot = 0; hwvideo_frame_release(f); CHECK(r == HWVIDEO_OK && !vws.active, "a flush then");
+                             r = feed(d, 10, 30, 1, 10); CHECK(r == HWVIDEO_EOF && seq_is(10, 20) && !wrong, "after it: %d, %d frames, %d wrong", r, ngot, wrong); }
+            else if (hold == 2) hwvideo_frame_release(f);   /* (closed with results not looked at) */
+            else {
+                CHECK(pic_right(f, 0), "the first picture"); hwvideo_frame_release(f);
+                got[ngot++] = 0;
+                r = take(d, 0);
+                hwvideo_send_eos(d);
+                for (int i = 0; i < 10000 && (r = take(d, 0)) == HWVIDEO_AGAIN; i++) {}
+                CHECK(r == HWVIDEO_EOF && seq_is(0, 40) && !wrong && !vws.spurious, "all of them then: %d, %d pictures, %d wrong, %u interrupts not ours",
+                      r, ngot, wrong, (unsigned)vws.spurious);
+            }
+            hwvideo_close(d);
+            CHECK(!vws.active && !(R(0x170) & 8) && logged("started by its interrupt"), "after the close: active %u, enabled %u, \"%s\"",
+                  (unsigned)vws.active, (unsigned)R(0x170), lastlog[(nlastlog + 7) % 8]);
+            cleaned("the program away");
+        }
+        /* an interrupt that never comes: a second later it goes on without */
+        reset_machine();
+        irq_lost = 6;
+        if ((d = open_logged())) {
+            ngot = wrong = 0;
+            r = feed(d, 0, 30, 1, 10);
+            CHECK(r == HWVIDEO_EOF && seq_is(0, 30) && !wrong && logged("interrupt didn't come"), "a lost interrupt: %d, %d pictures, %d wrong", r, ngot, wrong);
+            hwvideo_close(d);
+            cleaned("a lost interrupt");
+        }
+        /* told not to */
+        reset_machine();
+        setenv("ReelHWAccel$CODAInterrupt", "0", 1);
+        if ((d = open_logged())) {
+            ngot = wrong = 0;
+            r = feed(d, 0, 30, 1, 10);
+            CHECK(r == HWVIDEO_EOF && seq_is(0, 30) && !wrong && !irqs_given && !vws.active, "without it: %d, %d pictures, %d interrupts", r, ngot, irqs_given);
+            hwvideo_close(d);
+            cleaned("CODAInterrupt 0");
+        }
+        unsetenv("ReelHWAccel$CODAInterrupt");
+    }
+    /* a program that died with the VPU running: taken over if its task has gone, and only then */
+    for (int way = 0; way < 4; way++) {
+        hwvideo_config c;
+        reset_machine();
+        if (way != 3) setenv("ReelHWAccel$VPUOwner", way == 0 ? "00004560" : way == 1 ? "00004560" : "00000000", 1);
+        else unsetenv("ReelHWAccel$VPUOwner");
+        for (int i = 0; i < 8; i++) tasks_there[i] = 0;
+        for (int i = 0; i < 6; i++) tasks_there[i] = i == 1 ? task_me : 0x7000u + (uint32_t)i;
+        if (way == 1) tasks_there[4] = 0x4560u;     /* (still there) */
+        m.running = 1; m.starts = 1; R(0x018) = 0x2a4;
+        if (use_irq) { vws.active = 1; vws.running = 1; vws.vpu = 0x02040000u + LOG; vws.outq_w = 3; }
+        hwvideo_config_init(&c);
+        c.codec = HWVIDEO_H264; c.width = (int)m.w; c.height = (int)m.h;
+        r = hwvideo_open(&d, &c);
+        if (way == 0) {
+            CHECK(r == HWVIDEO_OK && m.gdi_stops == 1 && getenv("ReelHWAccel$VPUOwner") && !strcmp(getenv("ReelHWAccel$VPUOwner"), "00001230"),
+                  "the owner gone: %d %s, owner %s", r, hwvideo_open_error(), getenv("ReelHWAccel$VPUOwner"));
+            ngot = wrong = 0;
+            if (r == HWVIDEO_OK) {
+                r = feed(d, 0, 20, 1, 10);
+                CHECK(r == HWVIDEO_EOF && seq_is(0, 20) && !wrong, "taken over: %d, %d pictures", r, ngot);
+                hwvideo_close(d);
+                cleaned("taken over");
+                CHECK(!getenv("ReelHWAccel$VPUOwner"), "the owner's variable left");
+            }
+        } else {
+            CHECK(r == HWVIDEO_UNSUPPORTED && strstr(hwvideo_open_error(), "already running") && !m.gdi_stops && m.running,
+                  "the owner %s: %d %s", way == 1 ? "there" : "not known", r, hwvideo_open_error());
+            m.running = 0; R(0x018) = 0;
+        }
+        unsetenv("ReelHWAccel$VPUOwner");
+    }
+    for (int i = 0; i < 8; i++) tasks_there[i] = 0;
+    tasks_there[0] = task_me;
+    /* closed on a worker, and the program's log handle freed: nothing logged through it when core 0 closes it; the same
+       for one closed with a picture held, released later; and for one still open at exit (close_all) */
+    for (int way = 0; way < 3; way++) {
+        reset_machine();
+        if (!(d = open_logged())) return;
+        f = one_frame(d);
+        if (way == 0) { hwvideo_frame_release(f); mwc_worker = 1; hwvideo_close(d); mwc_worker = 0; log_gone = 1; }
+        else if (way == 1) { hwvideo_close(d); log_gone = 1; hwvideo_frame_release(f); }
+        else { hwvideo_frame_release(f); log_gone = 1; }
+        hwvideo_close_all();
+        CHECK(!logs_after && m.seq_ends == 1, "closed %d: %d lines logged through a handle that had gone, %d SEQ_ENDs", way, logs_after, m.seq_ends);
+        cleaned("closed, the log gone");
     }
 }
 
@@ -1579,13 +1777,14 @@ static void show_tests(void)
     memset(&g3, 0, sizeof g3);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     hwvideo *d;
     hwvideo_caps k;
     hwvideo_config c;
     int r;
     setvbuf(stdout, NULL, _IONBF, 0);
+    use_irq = argc > 1 && !strcmp(argv[1], "--irq");
     { FILE *f = fopen("/tmp/coda_test_fw", "wb"); for (int i = 0; i < 8192; i++) fputc(i & 0xff, f); fclose(f); }
 
     /* chosen on an i.MX6 with the firmware named; refused with reasons otherwise */
@@ -1678,7 +1877,11 @@ int main(void)
     if (d) {
         ngot = wrong = 0;
         r = feed(d, 0, 8, 0, 10);
-        { hwvideo_frame *f = NULL; for (int i = 0; i < 20 && m.pending != 3; i++) if (hwvideo_receive(d, &f) == HWVIDEO_OK) hwvideo_frame_release(f); }
+        { hwvideo_frame *f = NULL; for (int i = 0; i < 20 && m.pending != 3; i++) {
+              if (use_irq) for (int q = 0; q < 4; q++) hwvideo_send(d, au, make_au(8 + 4 * i + q, 100), (int64_t)(8 + 4 * i + q) * 1000, 0, 0);   /* (they've all been run by now) */
+              if (use_irq && m.pending == 3) break;
+              if (hwvideo_receive(d, &f) == HWVIDEO_OK) hwvideo_frame_release(f);
+          } }
         CHECK(m.pending == 3, "a run under way at the flush");
         hwvideo_flush(d);
         ngot = 0;
@@ -1697,6 +1900,7 @@ int main(void)
     /* (0.17) the stream's size changes part way (iPlayer's quality going up in Strada: 384x216, then 960x540, in the
        same decoder): the pictures before it all given, then a new sequence with frames, and picture buffers, its size */
     size_change_tests();
+    irq_tests();
 
     /* a long stream: the ring (64 KB in this build) wraps many times */
     reset_machine();
@@ -2306,6 +2510,6 @@ int main(void)
     }
 
     remove("/tmp/coda_test_fw");
-    printf("coda_test: %s (%d failures)\n", fails ? "FAILED" : "all passed", fails);
+    printf("coda_test%s: %s (%d failures)\n", use_irq ? " --irq" : "", fails ? "FAILED" : "all passed", fails);
     return fails != 0;
 }

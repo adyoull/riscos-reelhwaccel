@@ -721,6 +721,8 @@ int v4l2dec_flush(v4l2dec *x)
     return HWVIDEO_OK;
 }
 
+void v4l2dec_no_log(v4l2dec *x) { if (x) __atomic_store_n(&x->log, NULL, __ATOMIC_RELAXED); }
+
 void v4l2dec_close(v4l2dec *x)
 {
     if (!x) return;

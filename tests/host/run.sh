@@ -107,6 +107,10 @@ echo "   no SPS first, late frames dropped, too big, a hang, firmware already ru
 "$TOP/tests/qemu/aligntrap.sh" "$O/coda_test" > "$O/coda_test.out" || bad=1
 grep "FAIL\|coda_test:" "$O/coda_test.out"
 grep -q "coda_test: all passed" "$O/coda_test.out" || bad=1
+echo "   ... and all of it again with the VPU's interrupt starting the next run (HWVideoIPU's vpum.c, as it is)"
+"$TOP/tests/qemu/aligntrap.sh" "$O/coda_test" --irq > "$O/coda_test_irq.out" || bad=1
+grep "FAIL\|coda_test --irq:" "$O/coda_test_irq.out"
+grep -q "coda_test --irq: all passed" "$O/coda_test_irq.out" || bad=1
 
 # tools/codaprobe: the i.MX6 VPU probe, against a fake i.MX6 and CODA960
 arm-linux-gnueabihf-gcc -O1 -marm -mno-unaligned-access -DPROBE_TEST -I$HERE/fake -Wall -Wextra -no-pie \

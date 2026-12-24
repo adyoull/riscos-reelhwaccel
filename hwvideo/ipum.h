@@ -37,7 +37,10 @@ typedef struct {
     volatile uint32_t state;                /* +12 IPUM_IDLE, _RUNNING, _STOPPING (finish at the tile's end) */
     volatile uint32_t result;               /* +16 IPUM_DONE, _HUNG (no end in timeout_ticks), _STOPPED */
     uint32_t ready;                         /* +20 1: the interrupt is claimed and works; else why[] says why not */
-    char why[96];                           /* +24 */
+    char why[84];                           /* +24 */
+    uint32_t vpu_magic, vpu;                /* +108 (0.03) VPUM_MAGIC and the VPU's workspace (vpum.h); 0 before, and in
+                                               older modules (why[] was longer, and is empty when ready) */
+    uint32_t spare;
     /* the conversion (written by hwvideo while IDLE) */
     volatile uint32_t tile;                 /* the tile under way */
     uint32_t ntiles;

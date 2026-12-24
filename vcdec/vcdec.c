@@ -682,10 +682,12 @@ bad:
 }
 
 static void close_deferred(void *d) { vcdec_close(d); }
+void vcdec_no_log(vcdec *d) { if (d) __atomic_store_n(&d->m.log, NULL, __ATOMIC_RELAXED); }
+
 void vcdec_close(vcdec *d)
 {
     if (!d) return;
-    if (core0_on_worker(vcm_swi)) { core0_defer(&deferred, close_deferred, d); return; }
+    if (core0_on_worker(vcm_swi)) { vcdec_no_log(d); core0_defer(&deferred, close_deferred, d); return; }   /* (its handle may be gone by the time core 0 does it) */
     destroy_component(d, 1);
     if (d->m.created && d->direct_port) {  /* (0.4.10) stuck: the buffers it holds are left to it */
         int kept = 0;

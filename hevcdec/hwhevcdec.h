@@ -78,7 +78,7 @@
 #include <stdint.h>
 #include "hevc_ctrls.h"
 
-#define HEVCDEC_VERSION "0.1.23"
+#define HEVCDEC_VERSION "0.1.24"
 
 #define HEVCDEC_OK           0
 #define HEVCDEC_ERROR       -1   /* hevcdec_error says why */
@@ -308,6 +308,8 @@ int hevcdec_frame_buffer(const hevcdec_frame *f, hevcdec_buffer *b);
 const char *hevcdec_error(const hevcdec *d);
 void hevcdec_get_stats(const hevcdec *d, hevcdec_stats *s);
 void hevcdec_close(hevcdec *d);
+/* (0.1.24) nothing more logged: for a log handle about to go before the decoder does. Any core */
+void hevcdec_no_log(hevcdec *d);
 
 /* (0.1.14) The decoder still open, if any, closed with its frames.
    Registered with atexit by the first hevcdec_open, so a program that

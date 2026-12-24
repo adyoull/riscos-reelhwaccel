@@ -42,6 +42,8 @@
 #include "hwvideo.h"
 #include "coda.h"
 #include "../common/contig.h"
+#include "ipum.h"
+#include "vpum.h"
 
 #ifdef HWVIDEO_HOST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -52,9 +54,14 @@ static _kernel_oserror *cswi(int n, _kernel_swi_regs *r) { return _kernel_swi(n,
 uint32_t hwv_coda_read(uint32_t addr);
 void hwv_coda_write(uint32_t addr, uint32_t value);
 void hwv_coda_call(uint32_t fn, uint32_t r0, uint32_t r1);
+void hwv_coda_copy(void *dst, const void *src, uint32_t n);
 
 #define OS_ReadMonotonicTime 0x42
 #define OS_Memory            0x68
+#define OS_Hardware          0x7A
+#define OS_SetVarVal         0x24
+#define Wimp_ReadSysInfo     0x400F2
+#define TaskManager_EnumerateTasks 0x42681
 #define OS_Module            0x1E
 #define OS_DynamicArea       0x66
 #define OS_SynchroniseCodeAreas 0x6E
@@ -166,9 +173,14 @@ struct coda {
     int run_out;                            /* (hwvideo 0.3) the output buffer of the PIC_RUN under way, or -1 */
     int warm;                               /* (hwvideo 0.4) opened with the firmware left running */
     uint32_t t_open;
-    uint32_t run_t0;
+    /* (hwvideo 0.18) with the HWVideoIPU module, the VPU's interrupt starts the next run (vpum.h) */
+    uint32_t vm;                            /* the module's workspace for the VPU, or 0: none, or not for this decoder */
+    int vm_on;                              /* active: runs end in the module */
+    uint32_t vm_res_r, vm_outq_w, vm_outq_r, vm_ends_w;
+    uint32_t run_t0, run_us;                /* the run under way started: centiseconds, and microseconds */
     /* (hwvideo 0.3.1) where the time goes, logged at close */
-    uint32_t runs, cs_running, cs_between, run_end, starved, all_held;
+    uint32_t runs, run_end, starved, all_held, chained, empty;
+    uint64_t us_running, us_between, us_unseen;   /* (0.18) in runs; between them; from a run's end to the program seeing it */
     uint32_t armop_cci;                     /* the cache maintenance for cached picture buffers, or 0 (uncached) */
     int skip;                               /* (hwvideo 0.5) CODA_SKIP_...: pictures the VPU passes over undecoded */
     uint32_t skipped, skip_odd;             /* (0.5) pictures skipped; runs with skipping on that said neither (logged once) */
@@ -209,11 +221,12 @@ static void coda_log(coda *c, const char *fmt, ...)
 {
     char t[256];
     va_list ap;
-    if (!c->log) return;
+    void (*log)(void *, const char *) = __atomic_load_n(&c->log, __ATOMIC_RELAXED);   /* (a close put off by a worker clears it) */
+    if (!log) return;
     va_start(ap, fmt);
     vsnprintf(t, sizeof t, fmt, ap);
     va_end(ap);
-    c->log(c->log_handle, t);
+    log(c->log_handle, t);
 }
 
 static int fail(coda *c, int r, const char *fmt, ...)
@@ -233,6 +246,31 @@ static uint32_t now_cs(void)
     memset(&r, 0, sizeof r);
     cswi(OS_ReadMonotonicTime, &r);
     return (uint32_t)r.r[0];
+}
+
+/* (0.18) microseconds, mod 2^32: the monotonic time, and within its centisecond the HAL's counter (UnixLib's way) */
+static uint32_t now_us(void)
+{
+    static uint32_t period;
+    static int looked;
+    _kernel_swi_regs r;
+    uint32_t t, t2, n = 0;
+    if (!looked) {
+        looked = 1;
+        memset(&r, 0, sizeof r);
+        r.r[8] = 0; r.r[9] = 20;               /* HAL_CounterPeriod */
+        if (!cswi(OS_Hardware, &r) && (uint32_t)r.r[0] - 1u < 100000000u) period = (uint32_t)r.r[0];
+    }
+    t = now_cs();
+    if (!period) return t * 10000u;
+    for (int i = 0; i < 4; i++, t = t2) {      /* (both from the same centisecond) */
+        memset(&r, 0, sizeof r);
+        r.r[8] = 0; r.r[9] = 21;               /* HAL_CounterRead: down to 0 */
+        if (cswi(OS_Hardware, &r)) return t * 10000u;
+        n = (uint32_t)r.r[0];
+        if ((t2 = now_cs()) == t) break;
+    }
+    return t * 10000u + (n < period ? (uint32_t)((uint64_t)(period - 1 - n) * 10000u / period) : 0);
 }
 
 static uint32_t map_io(uint32_t phys, uint32_t size)
@@ -391,12 +429,109 @@ static void cci(coda *c, const buf_t *b)
     if (c->armop_cci && b->p) hwv_coda_call(c->armop_cci, (uint32_t)(uintptr_t)b->p, (uint32_t)(uintptr_t)b->p + b->size);
 }
 
+static uint32_t skip_bits(const coda *c);
+
+/* ---- (hwvideo 0.18) the VPU's interrupt, through the HWVideoIPU module (vpum.h) ---- */
+
+#define VO(f) ((uint32_t)offsetof(vpum_ws, f))
+static void vw(coda *c, uint32_t off, uint32_t v) { hwv_coda_write(c->vm + off, v); }
+static uint32_t vr(coda *c, uint32_t off) { return hwv_coda_read(c->vm + off); }
+
+/* the module's workspace for the VPU, or 0: no module, an old one, no interrupt, or ReelHWAccel$CODAInterrupt 0 */
+static uint32_t vm_find(void)
+{
+    const char *v = getenv("ReelHWAccel$CODAInterrupt");
+    _kernel_swi_regs r;
+    uint32_t w;
+    if (v && v[0] == '0') return 0;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 18; r.r[1] = (long)(uintptr_t)IPUM_NAME;
+    if (cswi(OS_Module, &r) || !r.r[4]) return 0;
+    w = (uint32_t)r.r[4];
+    if (rd(w, offsetof(ipum_ws, magic)) != IPUM_MAGIC || rd(w, offsetof(ipum_ws, version)) != IPUM_VERSION ||
+        rd(w, offsetof(ipum_ws, vpu_magic)) != VPUM_MAGIC || !(w = rd(w, offsetof(ipum_ws, vpu)))) return 0;
+    if (rd(w, VO(magic)) != VPUM_MAGIC || rd(w, VO(version)) != VPUM_VERSION || rd(w, VO(ready)) != 1) return 0;
+    return w;
+}
+
+/* a sequence's frames are made: its runs are to end in the module */
+static void vm_start(coda *c)
+{
+    if (!c->vm) return;
+    vw(c, VO(active), 0);                      /* (left set by a program that died with the VPU) */
+    vw(c, VO(vpu), c->vpu);
+    vw(c, VO(bb_phys), c->bb.phys); vw(c, VO(bb_mask), c->bb.size - 1); vw(c, VO(work_phys), c->work.phys);
+    vw(c, VO(w16), (uint32_t)c->w16); vw(c, VO(ysize), (uint32_t)(c->w16 * c->h16)); vw(c, VO(nframes), (uint32_t)c->nframes);
+    for (int k = 0; k < c->mcount; k++) vw(c, VO(ends) + 4 * (uint32_t)k, c->meta[(c->mhead + k) % NMETA].end);
+    vw(c, VO(ends_r), 0); vw(c, VO(ends_w), c->vm_ends_w = (uint32_t)c->mcount);
+    vw(c, VO(in), c->in); vw(c, VO(outpos), c->outpos);
+    vw(c, VO(outq_r), 0); vw(c, VO(outq_w), c->vm_outq_w = 0);
+    vw(c, VO(res_w), 0); vw(c, VO(res_r), c->vm_res_r = 0);
+    vw(c, VO(running), 0); vw(c, VO(prev), 0xffffffffu); vw(c, VO(storm), 0);
+    vw(c, VO(eos), (uint32_t)c->eos); vw(c, VO(skip_bits), skip_bits(c)); vw(c, VO(chain), 1);
+    wr(c->vpu, BIT_INT_CLEAR, 1);
+    vw(c, VO(active), 1);
+    wr(c->vpu, BIT_INT_ENABLE, 1u << 3);       /* (the end of a PIC_RUN) */
+    c->vm_on = 1;
+}
+
+/* the module let go: nothing of this decoder's is touched by it from here */
+static void vm_stop(coda *c)
+{
+    if (!c->vm_on) return;
+    wr(c->vpu, BIT_INT_ENABLE, 0);
+    vw(c, VO(chain), 0);
+    vw(c, VO(active), 0);
+    wr(c->vpu, BIT_INT_CLEAR, 1);
+    c->vm_on = 0;
+    for (int i = 0; i < c->nout; i++) if (c->out_state[i] == 4) c->out_state[i] = 0;
+}
+
 /* ---- the VPU ---- */
 
 static int wait_not_busy(coda *c)
 {
     uint32_t t0 = now_cs();
     while (rd(c->vpu, BIT_BUSY)) if (now_cs() - t0 > 100) return -1;
+    return 0;
+}
+
+/* (0.18) Whose the running firmware is: a program that dies without its exit handlers leaves the VPU running, and
+   every open after that refused, until a restart. So ReelHWAccel$VPUOwner holds the task handle of the program that
+   started it (0: not a Wimp task, so there's no telling), unset when it's stopped. */
+#define OWNER_VAR "ReelHWAccel$VPUOwner"
+static uint32_t my_task(void)
+{
+    _kernel_swi_regs r;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 5;
+    return cswi(Wimp_ReadSysInfo, &r) ? 0 : (uint32_t)r.r[0];
+}
+
+static void owner_set(int mine)
+{
+    char t[16];
+    _kernel_swi_regs r;
+    memset(&r, 0, sizeof r);
+    snprintf(t, sizeof t, "%08X", (unsigned)(mine ? my_task() : 0));
+    r.r[0] = (long)(uintptr_t)OWNER_VAR; r.r[1] = (long)(uintptr_t)t; r.r[2] = mine ? (long)strlen(t) : -1;
+    cswi(OS_SetVarVal, &r);
+}
+
+/* 1 if the program that left the VPU running has gone: its task was named, and is no longer there */
+static int owner_gone(void)
+{
+    const char *v = getenv(OWNER_VAR);
+    uint32_t h = v ? (uint32_t)strtoul(v, NULL, 16) : 0, buf[4 * 16];
+    _kernel_swi_regs r;
+    if (!h) return 0;
+    memset(&r, 0, sizeof r);
+    for (int n = 0; n < 1000; n++) {
+        r.r[1] = (long)(uintptr_t)buf; r.r[2] = sizeof buf;
+        if (cswi(TaskManager_EnumerateTasks, &r)) return 0;
+        for (uint32_t *p = buf; p < (uint32_t *)(uintptr_t)(uint32_t)r.r[1]; p += 4) if (p[0] == h) return 0;
+        if ((int32_t)r.r[0] < 0) return 1;
+    }
     return 0;
 }
 
@@ -414,6 +549,7 @@ static int src_reset(coda *c)
 static void vpu_stop(coda *c)
 {
     uint32_t v, t0;
+    vm_stop(c);
     if (!c->running) return;
     wr(c->vpu, GDI_BUS_CTRL, 0x11);
     t0 = now_cs();
@@ -425,6 +561,7 @@ static void vpu_stop(coda *c)
     if (src_reset(c)) coda_log(c, "coda: the VPU's reset (SRC) didn't finish");
     wr(c->vpu, GDI_BUS_CTRL, 0);
     c->running = 0;
+    owner_set(0);
 }
 
 static void command_start(coda *c, uint32_t param, uint32_t cmd)
@@ -457,9 +594,22 @@ static int command(coda *c, uint32_t param, uint32_t cmd)
     return HWVIDEO_OK;
 }
 
+static void collect(coda *c);
+static void pump(coda *c);
+
 /* (hwvideo 0.3) a PIC_RUN under way finished, waited for (flush, close) */
 static int run_wait(coda *c)
 {
+    if (c->vm_on) {                            /* (0.18) no more started; the one under way ended; then the module let go */
+        vw(c, VO(chain), 0);
+        collect(c);
+        if (c->run_out >= 0) {
+            uint32_t t0 = now_cs();
+            wr(c->vpu, BIT_BIT_STREAM_PARAM, STREAM_END_FLAG);
+            while (c->run_out >= 0 && now_cs() - t0 <= 100) collect(c);
+        }
+        vm_stop(c);
+    }
     if (c->run_out < 0) return HWVIDEO_OK;
     wr(c->vpu, BIT_BIT_STREAM_PARAM, STREAM_END_FLAG);   /* (0.5.1) a run waiting for stream: none is coming */
     if (wait_not_busy(c)) return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (PIC_RUN, PC &%X)", (unsigned)rd(c->vpu, BIT_CUR_PC));
@@ -520,6 +670,7 @@ static int load_firmware(coda *c, const char *name)
         wr(c->vpu, BIT_CODE_RESET, v & ~1u);
     }
     c->running = 1;
+    owner_set(1);
     wr(c->vpu, BIT_CODE_RUN, 1);
     wr(c->vpu, CMD_FIRMWARE_VERNUM, 0);
     if ((r = command(c, 0, COMMAND_FIRMWARE_GET)) != HWVIDEO_OK) return r;
@@ -671,7 +822,7 @@ void coda_mem_free(void *p)
 static void coda_exit(void)
 {
     for (int i = 0; i < MAX_EXTRA; i++) pool_free(&extra[i]);
-    if (current) coda_close(current);
+    if (current) { coda_no_log(current); coda_close(current); }   /* (0.18: at exit its handle may have gone) */
     while (zombies) {
         coda *z = zombies;
         zombies = z->znext;
@@ -716,6 +867,7 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
         return HWVIDEO_UNSUPPORTED;
     }
     if (!exit_set) { atexit(coda_exit); exit_set = 1; }
+    c->vm = c->armop_cci ? 0 : vm_find();      /* (0.18; cached picture buffers need the program before each run) */
     c->t_open = now_cs();
     if (kept.live) {                           /* (hwvideo 0.4) the firmware left running: still answering? */
         uint32_t vernum = 0;
@@ -739,6 +891,12 @@ int coda_open(coda **out, int width, int height, int out_buffers, void (*log)(vo
     if (!c->warm) {
         uint32_t g = rd(c->ccm, CCM_CCGR6);
         if (!(g & CCGR6_VPU)) { c->gate_was = g & CCGR6_VPU; c->gate_ours = 1; wr(c->ccm, CCM_CCGR6, g | CCGR6_VPU); }
+    }
+    if (!c->warm && rd(c->vpu, BIT_CUR_PC) && owner_gone()) {
+        /* (its buffers are still claimed, so whatever the VPU writes until it stops goes where it always did) */
+        coda_log(c, "coda: the program that left the VPU running has gone: the VPU taken over");
+        c->running = 1;
+        vpu_stop(c);
     }
     if (!c->warm && rd(c->vpu, BIT_CUR_PC)) {
         snprintf(why, whylen, "firmware is already running in the VPU (another program's, perhaps one keeping it: ReelHWAccel$CODAKeep)");
@@ -897,10 +1055,20 @@ int coda_send(coda *c, const void *data, size_t len, int64_t pts, int keyframe)
     c->meta[(c->mhead + c->mcount) % NMETA] = (meta_t){ c->in, pts, keyframe };
     c->mcount++;
     c->hold = 0;
+    if (c->vm_on) {                            /* (0.18) for the interrupt: the unit's end before the count that names it */
+        vw(c, VO(ends) + 4 * (c->vm_ends_w % VPUM_NEND), c->in);
+        vw(c, VO(in), c->in);
+        vw(c, VO(ends_w), ++c->vm_ends_w);
+        wr(c->vpu, BIT_WR_PTR, c->bb.phys + (c->in & mask));   /* (whichever run is under way) */
+        c->run_fed = now_cs();
+        pump(c);
+        return HWVIDEO_OK;
+    }
     /* (hwvideo 0.5.1) a run under way told of it, as Linux's coda_buf_queue does: a run that wants more
        stream than was there when it started (skipping, on the ARMX6, read further on) waits for it, and
        goes on once it's there (0.5 left it waiting: "stopped answering" after a second, in Reel) */
     if (c->run_out >= 0) { wr(c->vpu, BIT_WR_PTR, c->bb.phys + (c->in & mask)); c->run_fed = now_cs(); }
+    pump(c);                                   /* (0.18) a run that has ended seen now, not at the next receive */
     return HWVIDEO_OK;
 }
 
@@ -910,6 +1078,7 @@ int coda_send_eos(coda *c)
     if (c->changing && c->eos) return HWVIDEO_AGAIN;   /* (0.17: the program's own, with a change under way: after it) */
     c->eos = 1;
     c->hold = 0;
+    if (c->vm_on) { vw(c, VO(eos), 1); collect(c); }   /* (0.18: the interrupt starts no more) */
     if (c->run_out >= 0) wr(c->vpu, BIT_BIT_STREAM_PARAM, STREAM_END_FLAG);   /* (0.5.1) a run under way: no more is coming */
     return HWVIDEO_OK;
 }
@@ -924,14 +1093,16 @@ static uint32_t read_pos(coda *c)
     return o;
 }
 
-static void sync_from_device(coda *c)
+static void sync_from_rdptr(coda *c, uint32_t rdp)
 {
-    uint32_t rdp = rd(c->vpu, BIT_RD_PTR), mask = c->bb.size - 1;
+    uint32_t mask = c->bb.size - 1;
     uint32_t o = (c->in & ~mask) | (rdp - c->bb.phys);
     if ((int32_t)(o - c->in) > 0) o -= c->bb.size;
     c->outpos = o;
     if (c->eos && (int32_t)(c->in - c->outpos) < 0) c->outpos = c->in;   /* (overshoot at the end: up to 512) */
 }
+
+static void sync_from_device(coda *c) { sync_from_rdptr(c, rd(c->vpu, BIT_RD_PTR)); }
 
 static void sync_to_device(coda *c)
 {
@@ -1022,6 +1193,7 @@ static int start_decoding(coda *c)
     if ((r = command(c, 0, COMMAND_SET_FRAME_BUF)) != HWVIDEO_OK) return r;
     c->framebufs = 1;
     c->display_prev = -1;
+    vm_start(c);
     coda_log(c, "coda: %d frames ready in %u cs (%d kept from before)", c->nframes, (unsigned)(now_cs() - t0), reused);
     return HWVIDEO_OK;
 }
@@ -1064,25 +1236,32 @@ static void pic_start(coda *c, int o)
     c->out_state[o] = 3;                       /* (the rotator's, until the run ends) */
     c->run_out = o;
     c->run_t0 = c->run_fed = now_cs();
-    if (c->runs++ && c->run_end) c->cs_between += c->run_t0 - c->run_end;
+    c->run_us = now_us();
+    if (c->vm_on) {                            /* (0.18: none is running, so the interrupt can't come until the command) */
+        vw(c, VO(outpos), c->outpos);
+        vw(c, VO(run_o), (uint32_t)o);
+        vw(c, VO(run_bits), c->run_bits);
+        vw(c, VO(run_t0), c->run_us);
+        vw(c, VO(run_chained), 0);
+        vw(c, VO(prev), (uint32_t)c->display_prev);
+        vw(c, VO(running), 1);
+    }
     command_start(c, c->eos ? STREAM_END_FLAG : 0, COMMAND_PIC_RUN);
 }
 
-/* the PIC_RUN under way, once the VPU isn't busy: 1 if a picture came
-   out, 0 if not */
-static int pic_finish(coda *c)
+/* a PIC_RUN that has ended, from its results: 1 if a picture came out, 0 if not */
+static int pic_ended(coda *c, const vpum_res *v)
 {
-    uint32_t ok;
-    int cur, disp, shown = 0, o = c->run_out;
-    command_done(c);
-    c->run_out = -1;
+    uint32_t ok = v->ok, run_bits = v->bits;
+    int cur = v->cur, disp = v->disp, shown = 0, o = (int)v->o;
     c->out_state[o] = 0;
-    sync_from_device(c);
-    ok = rd(c->vpu, 0x1d8);
-    c->dis = rd(c->vpu, BIT_FRM_DIS_FLG);
+    if (c->runs++ && c->run_end && (int32_t)(v->t0 - c->run_end) > 0) c->us_between += v->t0 - c->run_end;
+    if ((int32_t)(v->t1 - v->t0) > 0) c->us_running += v->t1 - v->t0;   /* (the clock can be a few microseconds out) */
+    c->run_end = v->t1;
+    c->chained += v->chained;
+    sync_from_rdptr(c, v->rdptr);
+    c->dis = v->dis;
     if (c->display_prev >= 0) c->dis &= ~(1u << c->display_prev);   /* copied out: free again */
-    cur = (int)rd(c->vpu, 0x1dc);
-    disp = (int)rd(c->vpu, 0x1c4);
     if (!(ok & 1)) coda_log(c, "coda: a picture failed (success &%X)", (unsigned)ok);
     /* (0.5) -2, nothing decoded: a picture skipped, when skipping is on and the VPU has read past the
        first access unit queued (its pts goes with it); otherwise (as at the end, draining, skipping or
@@ -1090,13 +1269,14 @@ static int pic_finish(coda *c)
     /* (0.5.1) by the skip bits the run was started with, not the setting now: a player turns skipping on and
        off while runs are under way (0.5 judged by the setting now, so a skipped picture's pts could stay
        and every pts after it be one out, as on the ARMX6 with HWVTest -T) */
-    if (cur == CUR_IDX_SKIPPED && c->run_bits && c->mcount && (int32_t)(c->outpos - c->meta[c->mhead].end) >= 0) {
+    if (cur == CUR_IDX_SKIPPED && run_bits && c->mcount && (int32_t)(c->outpos - c->meta[c->mhead].end) >= 0) {
         c->mhead = (c->mhead + 1) % NMETA; c->mcount--;
         c->skipped++;
-    } else if (cur == CUR_IDX_SKIPPED && !c->run_bits) {
+    } else if (cur == CUR_IDX_SKIPPED && !run_bits) {
         /* (as 0.4.2: below, a run with nothing decoded or shown holds for more stream) */
-    } else if (c->run_bits && cur < CUR_IDX_SKIPPED && !c->skip_odd++)   /* (-1 and an idle -2 are ordinary) */
+    } else if (run_bits && cur < CUR_IDX_SKIPPED && !c->skip_odd++)   /* (-1 and an idle -2 are ordinary) */
         coda_log(c, "coda: with skipping on, a run said decoded frame %d", cur);
+    if (cur < 0) c->empty++;
     if (cur >= 0 && cur < c->nframes) {        /* the decoded picture takes the first meta's pts */
         if (c->mcount) {
             c->frame_pts[cur] = c->meta[c->mhead].pts;
@@ -1116,9 +1296,26 @@ static int pic_finish(coda *c)
         shown = 1;
     }
     if (disp == -1 && c->eos) c->eof = 1;      /* nothing more to show */
-    else if (cur < 0 && !(cur == CUR_IDX_SKIPPED && c->run_bits) && !shown && !(disp >= 0 && disp < c->nframes) && !c->eos) c->hold = 1;   /* more stream needed */
+    else if (cur < 0 && !(cur == CUR_IDX_SKIPPED && run_bits) && !shown && !(disp >= 0 && disp < c->nframes) && !c->eos) c->hold = 1;   /* more stream needed */
     c->display_prev = disp;
     return shown;
+}
+
+/* the PIC_RUN under way, once the VPU isn't busy (without the module, or when it's let go) */
+static int pic_finish(coda *c)
+{
+    vpum_res v;
+    v.t1 = now_us();                           /* (when it's noticed: it may have ended before) */
+    v.t0 = c->run_us;
+    command_done(c);
+    v.o = (uint32_t)c->run_out; v.bits = c->run_bits; v.chained = 0;
+    v.ok = rd(c->vpu, 0x1d8);
+    v.dis = rd(c->vpu, BIT_FRM_DIS_FLG);
+    v.cur = (int32_t)rd(c->vpu, 0x1dc);
+    v.disp = (int32_t)rd(c->vpu, 0x1c4);
+    v.rdptr = rd(c->vpu, BIT_RD_PTR);
+    c->run_out = -1;
+    return pic_ended(c, &v);
 }
 
 /* an output buffer nobody has, or -1 */
@@ -1137,10 +1334,74 @@ static int out_fits(coda *c, int o)
     return take(c, &c->out[o], need, K_OUT, "picture", c->armop_cci != 0, NULL);
 }
 
+/* (0.18) the runs that have ended taken in: the module's results, or, without it, the one the program started, if the
+   VPU isn't busy. run_out is then the run under way, or -1 */
+static void collect(coda *c)
+{
+    if (!c->vm_on) {
+        if (c->run_out >= 0 && !rd(c->vpu, BIT_BUSY)) pic_finish(c);
+        return;
+    }
+    for (;;) {
+        uint32_t s[(offsetof(vpum_ws, outq_r) + 4) / 4];
+        vpum_res v;
+        hwv_coda_copy(s, (const void *)(uintptr_t)c->vm, sizeof s);
+#define SN(f) s[offsetof(vpum_ws, f) / 4]
+        if (SN(res_w) == c->vm_res_r) {        /* (none since "running" was read, so that's how things are) */
+            c->run_out = SN(running) ? (int)SN(run_o) : -1;
+            c->vm_outq_r = SN(outq_r);
+            return;
+        }
+        hwv_coda_copy(&v, (const void *)(uintptr_t)(c->vm + VO(res) + (uint32_t)sizeof v * (c->vm_res_r % VPUM_NOUT)), sizeof v);
+        vw(c, VO(res_r), ++c->vm_res_r);
+        { uint32_t late = now_us() - v.t1; if ((int32_t)late > 0) c->us_unseen += late; }
+        c->run_fed = now_cs();
+        pic_ended(c, &v);
+    }
+}
+
+/* the next run started, if none is under way and it wouldn't wait for stream; and with the module, every picture buffer
+   nobody has queued for the runs after it: HWVIDEO_OK, or why one couldn't be made */
+static int start_next(coda *c)
+{
+    int o, r = HWVIDEO_OK;
+    if (c->vm_on) {
+        for (int i = 0; i < c->nout; i++)
+            if (!c->out_state[i]) {
+                uint32_t q = VO(outq) + (uint32_t)sizeof(vpum_out) * (c->vm_outq_w % VPUM_NOUT);
+                if ((r = out_fits(c, i)) != HWVIDEO_OK) break;
+                vw(c, q, (uint32_t)i); vw(c, q + 4, c->out[i].phys);
+                vw(c, VO(outq_w), ++c->vm_outq_w);
+                c->out_state[i] = 4;
+            }
+        collect(c);                            /* (one may have ended, and the next not started for want of a buffer) */
+    }
+    if (c->run_out >= 0 || c->eof || !job_ready(c)) return r;
+    if (c->vm_on) {
+        if (c->vm_outq_r == c->vm_outq_w) return r;
+        o = (int)vr(c, VO(outq) + (uint32_t)sizeof(vpum_out) * (c->vm_outq_r % VPUM_NOUT));
+        vw(c, VO(outq_r), ++c->vm_outq_r);
+    } else {
+        if ((o = free_out(c)) < 0) return r;
+        if ((r = out_fits(c, o)) != HWVIDEO_OK) return r;
+    }
+    pic_start(c, o);
+    return HWVIDEO_OK;
+}
+
+/* (0.18) called wherever the program calls hwvideo: a run that has ended seen, and the next started */
+static void pump(coda *c)
+{
+    if (c->dead || !c->seq || !c->framebufs || c->eof) return;
+    collect(c);
+    if (!c->eof) start_next(c);
+}
+void coda_tick(void) { if (current && !current->vm_on) pump(current); }   /* (the interrupt sees to it) */
+
 int coda_receive(coda *c, coda_picture *p)
 {
     for (;;) {
-        int o = -1, r;
+        int r;
         if (c->nready) {
             int b = c->ready[0];
             uint32_t ysize = (uint32_t)(c->w16 * c->h16);
@@ -1161,24 +1422,29 @@ int coda_receive(coda *c, coda_picture *p)
             p->buf_gen = c->out[b].gen; p->buf_cached = c->out[b].cached;
             /* (0.16) the next run started before this picture is given, so the VPU decodes while the program shows it
                (it stood idle for exactly the time a picture took to show: 170 of 392 cs on the ARMX6) */
-            if (!c->dead && !c->eof && c->seq && c->run_out < 0 && job_ready(c) && (o = free_out(c)) >= 0 &&
-                out_fits(c, o) == HWVIDEO_OK) pic_start(c, o);
+            pump(c);
             return HWVIDEO_OK;
         }
         if (c->dead) return HWVIDEO_ERROR;
-        if (c->run_out >= 0) {                 /* a run under way: done yet? */
-            if (rd(c->vpu, BIT_BUSY)) {
-                /* (0.5.1) a second with nothing more sent: a run waiting for stream goes on while the program sends */
-                if (now_cs() - c->run_fed > 100)
-                    return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (PIC_RUN, PC &%X; %u bytes of stream not read, %d access units "
-                                "queued%s)", (unsigned)rd(c->vpu, BIT_CUR_PC), (unsigned)(c->in - read_pos(c)), c->mcount,
-                                c->run_bits ? ", skipping" : "");
-                return HWVIDEO_AGAIN;
+        if (c->seq) collect(c);                /* the run under way: done yet? */
+        if (c->nready) continue;
+        if (c->run_out >= 0) {
+            /* (0.5.1) a second with nothing more sent: a run waiting for stream goes on while the program sends */
+            if (now_cs() - c->run_fed > 100) {
+                if (c->vm_on && !rd(c->vpu, BIT_BUSY)) {   /* (0.18) ended, and the interrupt never came: without it */
+                    coda_log(c, "coda: the VPU's interrupt didn't come: the module isn't used");
+                    c->run_bits = vr(c, VO(run_bits)); c->run_us = vr(c, VO(run_t0));
+                    vm_stop(c);
+                    c->vm = 0;
+                    c->run_fed = now_cs();
+                    continue;
+                }
+                return fail(c, HWVIDEO_ERROR, "the VPU stopped answering (PIC_RUN, PC &%X; %u bytes of stream not read, %d access units "
+                            "queued%s)", (unsigned)rd(c->vpu, BIT_CUR_PC), (unsigned)(c->in - read_pos(c)), c->mcount,
+                            c->run_bits ? ", skipping" : "");
             }
-            c->run_end = now_cs();
-            c->cs_running += c->run_end - c->run_t0;
-            pic_finish(c);
-            continue;
+            if (c->vm_on && !c->eof) start_next(c);   /* (buffers released since: queued for the interrupt) */
+            return HWVIDEO_AGAIN;
         }
         if (c->eof && c->changing) {           /* (0.17) everything before the change given: ready for the new sequence */
             r = coda_flush(c);
@@ -1191,9 +1457,8 @@ int coda_receive(coda *c, coda_picture *p)
             if ((r = start_decoding(c)) != HWVIDEO_OK) return r;
             continue;
         }
-        if ((o = free_out(c)) < 0) { c->all_held++; return HWVIDEO_AGAIN; }   /* every picture buffer held: release some */
-        if ((r = out_fits(c, o)) != HWVIDEO_OK) return r;
-        pic_start(c, o);                       /* (and back round: finished already?) */
+        if ((r = start_next(c)) != HWVIDEO_OK) return r;
+        if (c->run_out < 0 && !c->nready && !c->eof) { c->all_held++; return HWVIDEO_AGAIN; }   /* every picture buffer held: release some */
     }
 }
 
@@ -1210,11 +1475,18 @@ int coda_wait(coda *c, uint32_t cs)
     uint32_t t0 = now_cs();
     if (c->dead || c->run_out < 0) return 0;
     if (!c->eos && read_pos(c) == c->in) return 0;   /* (0.5.1) it has read everything sent: more stream is what it needs */
-    while (rd(c->vpu, BIT_BUSY) && now_cs() - t0 < cs) if (idle_fn) idle_fn();
+    while (now_cs() - t0 < cs) {
+        if (c->vm_on ? vr(c, VO(res_w)) != c->vm_res_r : !rd(c->vpu, BIT_BUSY)) break;
+        if (idle_fn) idle_fn();
+    }
     return 1;
 }
 
-void coda_skip(coda *c, int mode) { c->skip = mode; }
+void coda_skip(coda *c, int mode)
+{
+    c->skip = mode;
+    if (c->vm_on) vw(c, VO(skip_bits), skip_bits(c));
+}
 uint32_t coda_skipped(const coda *c) { return c->skipped; }
 
 void coda_release(coda *c, int buf)
@@ -1222,6 +1494,7 @@ void coda_release(coda *c, int buf)
     if (!c || buf < 0 || buf >= MAX_OUT || c->out_state[buf] != 2) return;
     c->out_state[buf] = 0;
     if (--c->held == 0 && c->closed) free_all(c);
+    else if (!c->closed) pump(c);              /* (0.18: it may be what the next run was waiting for) */
 }
 
 /* a seek: the sequence ended, everything sent forgotten; the next keyframe
@@ -1249,10 +1522,18 @@ int coda_flush(coda *c)
 void coda_close(coda *c)
 {
     if (!c) return;
-    if (c->runs)
-        coda_log(c, "coda: %u runs; the VPU running %u cs, idle between runs %u cs; no run for want of stream %u times, "
-                 "with every picture buffer held %u times", (unsigned)c->runs, (unsigned)c->cs_running, (unsigned)c->cs_between,
-                 (unsigned)c->starved, (unsigned)c->all_held);
+    if (c->runs) {
+        uint32_t a = (uint32_t)(c->us_running / c->runs);
+        char n[96];
+        if (c->chained || c->vm_on || c->us_unseen)
+            snprintf(n, sizeof n, "%u started by its interrupt; each seen by the program %u.%u ms after it ended", (unsigned)c->chained,
+                     (unsigned)(c->us_unseen / c->runs / 1000), (unsigned)(c->us_unseen / c->runs / 100 % 10));
+        else snprintf(n, sizeof n, "that includes the time until the program looked: no interrupt (HWVideoIPU 0.03)");
+        coda_log(c, "coda: %u runs; the VPU running %u cs (%u.%u ms a run), idle between runs %u cs (%s)", (unsigned)c->runs,
+                 (unsigned)(c->us_running / 10000), (unsigned)(a / 1000), (unsigned)(a / 100 % 10), (unsigned)(c->us_between / 10000), n);
+        coda_log(c, "coda: %u runs decoded nothing; no run for want of stream %u times, with every picture buffer held %u times",
+                 (unsigned)c->empty, (unsigned)c->starved, (unsigned)c->all_held);
+    }
     if (c->skipped) coda_log(c, "coda: %u pictures skipped (not decoded)", (unsigned)c->skipped);
     if (!c->dead && run_wait(c) == HWVIDEO_OK && c->run_out >= 0) { command_done(c); c->run_out = -1; }
     if (c->seq && !c->dead) command(c, 0, COMMAND_SEQ_END);
@@ -1260,10 +1541,12 @@ void coda_close(coda *c)
     else release_hw(c);
     busy = 0;
     current = NULL;
-    for (int i = 0; i < MAX_OUT; i++) if (c->out_state[i] == 1 || c->out_state[i] == 3) c->out_state[i] = 0;
+    for (int i = 0; i < MAX_OUT; i++) if (c->out_state[i] == 1 || c->out_state[i] >= 3) c->out_state[i] = 0;
     c->closed = 1;
+    coda_no_log(c);                            /* (0.18: frames may be held past here, and the log handle not) */
     if (!c->held) free_all(c);                 /* (else the last release does) */
     else { c->znext = zombies; zombies = c; }
 }
 
+void coda_no_log(coda *c) { if (c) __atomic_store_n(&c->log, NULL, __ATOMIC_RELAXED); }
 const char *coda_error(const coda *c) { return c->err; }

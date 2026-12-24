@@ -20,7 +20,7 @@ module_base:
         .word   flags - module_base
 
 title:  .asciz  "HWVideoIPU"
-help:   .asciz  "HWVideoIPU\t0.02 (17 Dec 2026) IPU2's interrupt for hwvideo (riscos-reelhwaccel)"
+help:   .asciz  "HWVideoIPU\t0.03 (24 Dec 2026) IPU2's and the VPU's interrupts for hwvideo (riscos-reelhwaccel)"
         .balign 4
 flags:  .word   1                               @ 32-bit compatible
 
@@ -30,7 +30,7 @@ cmd_table:
         .word   cmd_veneer - module_base, 0x00000000, syn - module_base, hlp - module_base
         .word   0
 syn:    .asciz  "Syntax: *HWVideoIPU"
-hlp:    .asciz  "*HWVideoIPU says whether IPU2's interrupt is in use for hwvideo's conversions, and counts them.\r"
+hlp:    .asciz  "*HWVideoIPU says whether IPU2's and the VPU's interrupts are in use for hwvideo, and counts what they do.\r"
         .balign 4
 
         .macro  ret_err
@@ -79,6 +79,49 @@ ipum_irq_veneer:
 1:      mov     lr, pc
         ldr     pc, [r4, #WS_HAL_CLEAR]        @ HAL_IRQClear(device)
         ldmfd   sp!, {r4, r9, pc}
+
+@ The same for the VPU's (vpum.c), with its own workspace.
+        .global vpum_irq_veneer
+        .type   vpum_irq_veneer, %function
+vpum_irq_veneer:
+        stmfd   sp!, {r4, r9, lr}
+        mov     r4, r12
+        mov     r0, r4
+        bl      vpum_irq
+        cmp     r0, #0
+        ldr     r9, [r4, #WS_V_HAL_SB]
+        ldr     r0, [r4, #WS_V_DEVICE]
+        beq     1f
+        mov     lr, pc
+        ldr     pc, [r4, #WS_V_HAL_DISABLE]
+        ldr     r0, [r4, #WS_V_DEVICE]
+1:      mov     lr, pc
+        ldr     pc, [r4, #WS_V_HAL_CLEAR]
+        ldmfd   sp!, {r4, r9, pc}
+
+@ uint32_t vpum_mono(void): OS_ReadMonotonicTime, from IRQ mode with IRQs
+@ off: a SWI uses R14_svc, so it's kept over it
+        .global vpum_mono
+vpum_mono:
+        stmfd   sp!, {r4, lr}
+        mrs     r4, cpsr
+        orr     r0, r4, #0x80
+        bic     r0, r0, #0x1f
+        orr     r0, r0, #0x13
+        msr     cpsr_c, r0                      @ SVC mode, IRQs off
+        stmfd   sp!, {r4, lr}
+        swi     0x20042                         @ XOS_ReadMonotonicTime
+        ldmfd   sp!, {r4, lr}
+        msr     cpsr_c, r4
+        ldmfd   sp!, {r4, pc}
+
+@ uint32_t vpum_count(void *fn, void *sb): HAL_CounterRead
+        .global vpum_count
+vpum_count:
+        stmfd   sp!, {r4, r9, r12, lr}
+        mov     r9, r1
+        blx     r0
+        ldmfd   sp!, {r4, r9, r12, pc}
 
 @ The ticker (OS_CallEvery): r12 = the workspace; every register kept.
         .global ipum_tick_veneer

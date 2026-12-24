@@ -81,11 +81,12 @@ void vcm_logf(vcm *m, const char *fmt, ...)
 {
     char b[256];
     va_list ap;
-    if (!m->log) return;
+    void (*log)(void *, const char *) = __atomic_load_n(&m->log, __ATOMIC_RELAXED);   /* (a close put off by a worker clears it) */
+    if (!log) return;
     va_start(ap, fmt);
     vsnprintf(b, sizeof b, fmt, ap);
     va_end(ap);
-    m->log(m->log_handle, b);
+    log(m->log_handle, b);
 }
 
 int vcm_fail(vcm *m, int code, const char *fmt, ...)

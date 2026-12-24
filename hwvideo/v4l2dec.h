@@ -38,6 +38,7 @@ int v4l2dec_receive(v4l2dec *x, v4l2dec_picture *p);
 void v4l2dec_release(v4l2set *set, int index);   /* (after v4l2dec_close too) */
 int v4l2dec_flush(v4l2dec *x);
 void v4l2dec_close(v4l2dec *x);
+void v4l2dec_no_log(v4l2dec *x);       /* (0.18) nothing more logged. Any core */
 const char *v4l2dec_error(const v4l2dec *x);
 const char *v4l2dec_device(const v4l2dec *x);    /* "bcm2835-codec (/dev/video10)", for the log */
 

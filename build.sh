@@ -29,8 +29,8 @@ if has_encoder libx264; then "$HERE/tools/smemprobe/build.sh" "${SMEMPROBE:-0.1.
 else echo "SMEMProbe: skipped (its clips need $FFMPEG with libx264)"; fi
 "$HERE/tools/hevcprobe/build.sh" "${HEVCPROBE:-0.1}"
 "$HERE/tools/codaprobe/build.sh" "${CODAPROBE:-0.02}"
-"$HERE/tools/hwvtest/build.sh" "${HWVTEST:-0.1.26}"
+"$HERE/tools/hwvtest/build.sh" "${HWVTEST:-0.1.27}"
 "$HERE/hevchw/build.sh" "${HEVCHW:-0.1}"
 if [ -n "${FFMPEG_TARBALL:-}" ] && has_encoder libx265; then "$HERE/tools/hevctest/build.sh" "${HEVCTEST:-0.1.21}"
 else echo "HEVCTest: skipped (its traces need FFMPEG_TARBALL and $FFMPEG with libx265)"; fi
-"$HERE/devkit/build.sh" "${DEVKIT:-0.2.57}"
+"$HERE/devkit/build.sh" "${DEVKIT:-0.2.58}"

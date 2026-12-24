@@ -584,7 +584,7 @@ static void close_deferred(void *e) { vcenc_close(e); }
 void vcenc_close(vcenc *e)
 {
     if (!e) return;
-    if (core0_on_worker(vcm_swi)) { core0_defer(&deferred, close_deferred, e); return; }
+    if (core0_on_worker(vcm_swi)) { __atomic_store_n(&e->m.log, NULL, __ATOMIC_RELAXED); core0_defer(&deferred, close_deferred, e); return; }   /* (its handle may be gone by the time core 0 does it) */
     live_remove(e);
     if (e->m.opened) destroy_component(e);
     /* (the receives queued before: finished before their memory goes) */

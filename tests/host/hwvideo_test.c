@@ -32,6 +32,7 @@ const char *hevcdec_open_error(void) { return "no HEVC block (stand-in)"; }
 static int fake_lsys;                   /* (0.5.3) RISC OS on Linux: Linux's system calls there */
 int hevcdec_lsys_available(void) { return fake_lsys; }
 void hevcdec_close(hevcdec *d) { d->open = 0; hd_closed++; }
+void hevcdec_no_log(hevcdec *d) { (void)d; }
 const char *hevcdec_error(const hevcdec *d) { (void)d; return ""; }
 void hevcdec_get_stats(const hevcdec *d, hevcdec_stats *s) { (void)d; memset(s, 0, sizeof *s); s->cs_wait = 7; }
 hevcdec *hevcdec_frame_decoder(const hevcdec_frame *f) { (void)f; return &the_hd; }
@@ -193,7 +194,7 @@ static void decoding(void)
     setup_planes(0, 0);
     ngot = wrong_pics = 0;
     r = hwvideo_open(&d, &c);
-    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.17: vcdec"), "open: %d %s", r, hwvideo_open_error());
+    CHECK(r == HWVIDEO_OK && d && strstr(logbuf, "hwvideo 0.18: vcdec"), "open: %d %s", r, hwvideo_open_error());
     if (!d) return;
     r = hv_feed(d, 1);
     hwvideo_get_stats(d, &s);

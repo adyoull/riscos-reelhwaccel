@@ -15,8 +15,9 @@ CFLAGS="-O2 -marm -march=armv7-a -mfloat-abi=hard -mfpu=vfpv3 -mgeneral-regs-onl
   -fno-plt -mno-unaligned-access -Wall -Wextra -Werror"
 ${CROSS}gcc $CFLAGS -S -o "$OUT/offsets.s" "$HERE/offsets.c"
 sed -n 's/^.*->\(WS_[A-Z_]*\) #\{0,1\}\([0-9]*\).*/        .equ \1, \2/p' "$OUT/offsets.s" > "$OUT/offsets.inc"
-[ "$(wc -l < "$OUT/offsets.inc")" = 4 ] || { echo "ipum: offsets not found"; cat "$OUT/offsets.inc"; exit 1; }
+[ "$(wc -l < "$OUT/offsets.inc")" = 8 ] || { echo "ipum: offsets not found"; cat "$OUT/offsets.inc"; exit 1; }
 ${CROSS}gcc $CFLAGS -c -o "$OUT/ipum.o" "$HERE/ipum.c"
+${CROSS}gcc $CFLAGS -c -o "$OUT/vpum.o" "$HERE/vpum.c"
 { cat "$OUT/offsets.inc"; cat "$HERE/header.s"; } > "$OUT/header_all.s"
 ${CROSS}gcc -march=armv7-a -mfloat-abi=hard -c -o "$OUT/header.o" "$OUT/header_all.s"
 cat > "$OUT/module.ld" <<'LD'
@@ -28,7 +29,7 @@ SECTIONS
   /DISCARD/ : { *(.comment) *(.ARM.attributes) *(.note*) *(.ARM.exidx*) }
 }
 LD
-${CROSS}ld -nostdlib --emit-relocs -T "$OUT/module.ld" -o "$OUT/ipum.elf" "$OUT/header.o" "$OUT/ipum.o"
+${CROSS}ld -nostdlib --emit-relocs -T "$OUT/module.ld" -o "$OUT/ipum.elf" "$OUT/header.o" "$OUT/ipum.o" "$OUT/vpum.o"
 BAD=$(${CROSS}readelf -rW "$OUT/ipum.elf" | grep -E 'R_ARM_(ABS|GOT|BASE|TARGET1|GLOB|JUMP|RELATIVE)' || true)
 [ -z "$BAD" ] || { echo "ipum: relocations a module can't have:"; echo "$BAD"; exit 1; }
 SECS=$(${CROSS}readelf -SW "$OUT/ipum.elf" | grep -oE '\] \.[a-z.]+' | sed 's/] //' | grep -vE '^\.(text|symtab|strtab|shstrtab|rel\.text)$' || true)

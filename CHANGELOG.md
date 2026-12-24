@@ -1,5 +1,27 @@
 # Changes
 
+## devkit 0.2.58: hwvideo 0.18, the ARMX6's VPU starts the next picture from its own interrupt; hevcdec 0.1.24 can keep its memory between films; vcdec 0.4.21, vcenc 0.1.11; HWVideoIPU 0.03; HWVTest 0.1.27, HEVCTest 0.1.22
+
+Asked for by Strada: iPlayer's 960x540 at 50 a second fell behind on the ARMX6, and the time looked like waiting.
+
+- **It was waiting.** The VPU's own time a run (ARMX6, real footage at 50 a second): 704x396 3.6 ms, 960x540 6.9, 1280x720 11.4. Decoding alone: 193, 107 and 62 pictures a second. With the GC320 showing each picture to 1248x702 and each show waited for: 76, 53 and 40. (Strada's log had 21 to 37 ms a run: the time until the program next called.)
+- **HWVideoIPU 0.03 starts the next run from the VPU's interrupt,** while a picture buffer is free and the next access unit is whole in the ring. hwvideo queues them; the results wait for the program's next receive. Nothing in the interface changed. Without the module (or with 0.02, or `ReelHWAccel$CODAInterrupt` set to 0) the program's calls start each run, as before. The module still serves programs built with older hwvideos.
+- **A player of 50 pictures a second** (`hwvtest -R`, ARMX6), pictures not there when due, of 400:
+
+  | | with the interrupt | without |
+  |---|---|---|
+  | 960x540, a look every 20 ms | 0 | 1 |
+  | 960x540, every 40 ms | 28 (at most 1 behind) | 204 (4 behind) |
+  | 1280x720, every 20 ms | 0 | 385 (95 behind: 40 a second) |
+
+- **The closing line** now has the VPU's real time, the time from each run's end until the program saw it, and how many runs the interrupt started. It also counts the runs that decoded nothing.
+- **An abandoned VPU is taken over.** hwvideo notes which task started the firmware (`ReelHWAccel$VPUOwner`). If that task has gone without closing (a crash), the next `hwvideo_open` stops the firmware and starts again; it was refused until a power cycle. A VPU whose owner is still running, or not known (an older hwvideo, or not a Wimp task), is still refused with "already running".
+- **Closing from a worker core, in every library:** the close is put off to core 0, and the caller's log handle may be freed before then. The log callback is now cleared first (hwvideo and its backends, vcdec, vcenc, hevcdec), also for frames held past the close and at the exit. Before, a program could crash at its exit and leave the VPU running.
+- **hevcdec 0.1.24, `hevcdec_keep_buffers`:** a program may keep a closed decoder's memory for the next film; off unless it asks. Pi 4, the second film of a size, open and frames together: 4K 4.9 s to 0.10 s (0.03 with `no_clear_frames`), 4K 10-bit 6.2 s to 0.12 s, 1080p 1.2 s to 0.02 s. Every picture still exactly FFmpeg's, and nothing left behind once it's given back.
+- **HWVTest 0.1.27:** `-R F,C` (a player of F pictures a second that looks in every C centiseconds), `-X n` (ends without closing anything after n pictures). **HEVCTest 0.1.22:** `-k MB`.
+- **ARMX6 (results in dist/r111/results):** 960x540, 1080p and five sizes in one stream, plain, held and with skipping toggled, all by the interrupt: every picture exactly FFmpeg's. No interrupt lost or unexpected.
+- **Tests:** the whole coda suite is run twice, the second time with the module's own code taking interrupts from the fake VPU at any moment, plus the program away, closing then, a lost interrupt, and dead, live and unknown owners. Mutation checks on the new code.
+
 ## devkit 0.2.57: hwvideo 0.17, the ARMX6's VPU and a stream whose size changes; HWVTest 0.1.26
 
 - **Fixed: a picture size that changes part way (ARMX6).** The VPU was given its frames once, for the first SPS. When a stream went on at another size in the same decoder (iPlayer raising its quality in Strada: 384x216, then larger), the VPU decoded the new pictures into the old size's frames: green, torn pictures, and a bigger picture was written **past the ends of the frame buffers, over whatever physical memory came next**. That could stop or crash anything on the machine.

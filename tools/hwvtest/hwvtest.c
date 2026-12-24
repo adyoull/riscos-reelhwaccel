@@ -47,6 +47,12 @@
  *      -Q        (0.1.22) with -P: hwvideo_show_done polled until it says done (else hwvideo_show_wait)
  *      -F n      (0.1.6) fed as a player: n receives for each access unit
  *                sent (else one), so little is queued
+ *      -R F,C    (0.1.27) as a player of F pictures a second that looks in every C centiseconds and does nothing with
+ *                hwvideo between: each look takes the pictures due, then fills its queue of three (each copied out
+ *                and given back, unless -n), sending no more than 12 access units ahead. How many weren't there when
+ *                they were due, and how long it all took
+ *      -X n      (0.1.27) after n pictures the program ends without closing anything, not even its exit handlers, as
+ *                one that crashes: the next program to open the VPU should take it over
  *      (0.1.6) with -S or -T, a first decode with nothing skipped learns
  *      each picture's pts, and every picture shown must have its own
  *
@@ -58,11 +64,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "kernel.h"
 #include "../../hwvideo/hwvideo.h"
 #include "../../hwvideo/ipu.h"
 
-#define HWVTEST_VERSION "0.1.26"
+#define HWVTEST_VERSION "0.1.27"
 
 #ifdef PROBE_TEST
 _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r);
@@ -241,6 +248,69 @@ static int show_check(hwvideo_frame *fr, const uint8_t *i420, int iw, int ih, in
         }
     show_mean = n ? sum / n : 0;
     return worst;
+}
+
+/* (0.1.27) -R */
+static int play_fps, play_cs;
+static int die_after;               /* -X */
+
+/* EOF or an error; *shown, *right (checksums, if asked) */
+static int play(hwvideo *d, const uint8_t *s, uint8_t *pic, int noread, int check, int *shown, int *right)
+{
+    int k = 0, eos = 0, r = 0, have = 0, taken = 0, missed = 0, looks = 0, worst = 0, was_due = 0;   /* (pictures ready, and taken by the player) */
+    uint32_t t_start = 0, t_look = now_cs(), t_last = t_look;
+    *shown = *right = 0;
+    for (;;) {
+        uint32_t t = now_cs();
+        int due;
+        if ((int32_t)(t - t_look) < 0) continue;       /* (away) */
+        t_look = t + (uint32_t)play_cs;
+        looks++;
+        if (!t_start && (have >= 3 || r == HWVIDEO_EOF)) t_start = t;
+        due = t_start ? (int)((uint64_t)(t - t_start) * (unsigned)play_fps / 100) + 1 : 0;
+        while (taken < due && have > 0) {
+            have--;
+            if (taken++ < was_due) missed++;           /* (it was due at the last look, and wasn't there) */
+        }
+        if (due > taken && r != HWVIDEO_EOF && due - taken > worst) worst = due - taken;
+        was_due = due;
+        if (r == HWVIDEO_EOF && !have) break;
+        while (have < 3 && r != HWVIDEO_EOF) {
+            hwvideo_frame *fr;
+            if ((r = hwvideo_receive(d, &fr)) == HWVIDEO_OK) {
+                hwvideo_frame_info in;
+                hwvideo_frame_info_get(fr, &in);
+                if (!noread) {
+                    size_t y = (size_t)in.width * (size_t)in.height, uv = (size_t)((in.width + 1) / 2) * (size_t)((in.height + 1) / 2);
+                    uint8_t *pl[3] = { pic, pic + y, pic + y + uv };
+                    int st[3] = { in.width, (in.width + 1) / 2, (in.width + 1) / 2 };
+                    hwvideo_frame_to_i420(fr, pl, st);
+                    if (check && *shown < nwant && adler(0, pic, y + 2 * uv) == want[*shown]) ++*right;
+                }
+                hwvideo_frame_release(fr);
+                ++*shown; have++; t_last = now_cs();
+            } else if (r == HWVIDEO_AGAIN) {
+                int q;
+                if (now_cs() - t_last > 500) { say("Nothing from the decoder in 5 s\n"); return r; }
+                if (k >= nau) {
+                    if (!eos && hwvideo_send_eos(d) == HWVIDEO_OK) { eos = 1; continue; }
+                    break;
+                }
+                if (k - *shown >= 12) break;
+                q = hwvideo_send(d, s + au_off[k], au_off[k + 1] - au_off[k], (int64_t)k * 1000, k, 0);
+                if (q == HWVIDEO_OK) k++;
+                else if (q != HWVIDEO_AGAIN) return q;
+                else break;
+            } else if (r != HWVIDEO_EOF) return r;
+        }
+    }
+    {
+        uint32_t cs = now_cs() - t_start;
+        say("Player: %d pictures at %d a second, a look every %d cs (%d looks): %d not there when due (the latest %d pictures behind); "
+            "%u cs, %u a second (it should be %u cs)\n", *shown, play_fps, play_cs, looks, missed, worst, (unsigned)cs,
+            (unsigned)(cs ? (uint32_t)*shown * 100 / cs : 0), (unsigned)*shown * 100 / (unsigned)play_fps);
+    }
+    return r;
 }
 
 /* 1 if the frame is kept (given back at the next show, or at the end) */
@@ -506,6 +576,8 @@ int probe_main(int argc, char **argv)
         else if (!strcmp(a, "-B") && n) { kit = n; i++; }
         else if (!strcmp(a, "-N")) nv12 = 1;
         else if (!strcmp(a, "-n")) noread = 1;
+        else if (!strcmp(a, "-X") && n) { die_after = atoi(n); i++; }
+        else if (!strcmp(a, "-R") && n) { if (sscanf(n, "%d,%d", &play_fps, &play_cs) != 2 || play_fps < 1 || play_cs < 1) play_fps = 0; i++; }
         else if (!strcmp(a, "-S") && n) { skip = n[0] == 'k' ? HWVIDEO_SKIP_NONKEY : HWVIDEO_SKIP_NONREF; i++; }
         else if (!strcmp(a, "-T") && n) { toggle = atoi(n) < 1 ? 1 : atoi(n); i++; }
         else if (!strcmp(a, "-F") && n) { feed = atoi(n) < 1 ? 1 : atoi(n); i++; }
@@ -570,7 +642,11 @@ int probe_main(int argc, char **argv)
         if (round > 0 && skip && !toggle) tog_on = 1;
         if (round > 0 && skip && !toggle && (r = hwvideo_skip(d, skip)) != HWVIDEO_OK) { say("Skipping: %d, this decoder can't\n\nResult: not decoded\n", r); ret = 1; goto out; }
         t_all = last_progress = now_cs();
-        for (;;) {
+        if (play_fps) {
+            r = play(d, s, pic, noread, crc != NULL && !noread, &shown, &right);
+            if (r != HWVIDEO_EOF) say("Decode: %d, %s\n", r, hwvideo_error(d));
+            wrong = crc && !noread ? shown - right : 0;
+        } else for (;;) {
             hwvideo_frame *fr;
             if (k < nau && round > 0 && iter++ % feed) {
                 /* (-F: this turn, only a receive) */
@@ -601,6 +677,7 @@ int probe_main(int argc, char **argv)
                 last_progress = now_cs();
                 if (shown == 0) { hwvideo_frame_info in; hwvideo_frame_info_get(fr, &in); say("First picture: %dx%d, %u cs after the open began\n", in.width, in.height, (unsigned)(now_cs() - t_open)); }
                 shown++;
+                if (die_after && shown >= die_after) { say("Ending here, nothing closed (-X)\n"); if (out2) fclose(out2); fflush(stdout); _exit(0); }
                 if (!rgb_one(fr, NULL, 0, 0) && !show_one(fr, NULL)) hwvideo_frame_release(fr);   /* (0.1.16: -g with -n too, unchecked) */
                 if (maxpics && shown >= maxpics) { r = HWVIDEO_EOF; break; }
             } else if (r == HWVIDEO_OK) {
