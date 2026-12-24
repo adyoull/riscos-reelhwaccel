@@ -438,6 +438,57 @@ int main(int argc, char **argv)
         (void)again;
     }
 
+    /* (0.2.58) a player that sends until it's refused, then takes two pictures: with both given, the packet that
+       waited has gone to the decoder, so there's room for another (h264_reelhw takes a waiting packet at each call,
+       a picture ready or not). The end is sent once there's nothing more to take: before that, FFmpeg's bitstream
+       filter forgets the packet that waits */
+    if (reelhw) {
+        static const uint8_t ps[] = { 0, 0, 0, 1, 0x67, 0x4D, 0x00, 0x1E, 0xAB, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80 };
+        static const int pts[12] = { 0, 3, 1, 2, 5, 4, 6, 9, 7, 8, 11, 10 };
+        AVCodecContext *d;
+        AVPacket *p = av_packet_alloc();
+        AVFrame *f = av_frame_alloc();
+        int i = 0, both = 0, refused = 0, tried = 0, dry = 0, ok = 1;
+        fake_vc_reset();
+        *fake_vc_var("in_slow") = 40;         /* (slow at first, so that pictures then come faster than they're taken) */
+        e = open_bare(&d, 70, 38, FF_PROFILE_UNKNOWN, ps, sizeof ps);
+        ngot = wrong = 0;
+        for (int go = 0; !e && go < 400; go++) {
+            for (int n = 0; i < 48 || (i == 48 && dry); n++) {
+                if (i < 48) {
+                    int k = i % 12, fp = pts[k] + 12 * (i / 12);
+                    av_new_packet(p, 200);
+                    p->size = make_au(p->data, k);
+                    p->data[5] = (uint8_t)fake_vc_value(fp);
+                    p->pts = fp;
+                    p->dts = i;
+                    p->flags = k % 6 == 0 ? AV_PKT_FLAG_KEY : 0;
+                    e = avcodec_send_packet(d, p);
+                    av_packet_unref(p);
+                } else
+                    e = avcodec_send_packet(d, NULL);
+                if (!n && both) { tried++; refused += e == AVERROR(EAGAIN); }
+                if (e < 0) break;
+                if (++i == 10) *fake_vc_var("in_slow") = 0;
+            }
+            if (e < 0 && e != AVERROR(EAGAIN)) break;
+            for (both = 0; both < 2 && (e = avcodec_receive_frame(d, f)) == 0; both++) {
+                take_frame(f, f->pts);
+                av_frame_unref(f);
+            }
+            both = both == 2;
+            dry = e == AVERROR(EAGAIN);
+            if (dry) e = 0;
+        }
+        for (int j = 0; ok && j < 48; j++) ok = got[j] == j;
+        CHECK(e == AVERROR_EOF && ngot == 48 && ok && !wrong, "a packet that waits: %d, %d frames, %d wrong", e, ngot, wrong);
+        CHECK(tried >= 5 && !refused, "a packet that waits, a picture ready: not taken %d times of %d", refused, tried);
+        avcodec_free_context(&d);
+        av_packet_free(&p);
+        av_frame_free(&f);
+        CHECK(fake_vc_cleaned("a packet that waits"), "a packet that waits: not cleaned up");
+    }
+
     /* a decoder error: said, then the packets taken to the end */
     fake_vc_reset();
     *fake_vc_var("error_event") = 1;

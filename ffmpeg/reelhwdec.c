@@ -361,6 +361,17 @@ static int reelhw_receive_frame(AVCodecContext *avctx, AVFrame *frame)
             s->skip_set = mode;
         }
     }
+    /* a packet that's waiting goes first, even when a picture is ready: the decoder then has the next one before
+       it needs it (the ARMX6's VPU starts it from its own interrupt), if the caller keeps some packets ahead */
+    if (!s->pkt->size && !s->draining) {
+        r = ff_decode_get_packet(avctx, s->pkt);
+        if (r == AVERROR_EOF)
+            s->draining = 1;
+        else if (r < 0 && r != AVERROR(EAGAIN))
+            return r;
+    }
+    if (s->pkt->size && (r = send_pkt(avctx, s)) < 0)
+        return r;
     for (;;) {
         hwvideo_frame *f;
         int progress = 0;
