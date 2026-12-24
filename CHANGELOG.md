@@ -12,7 +12,7 @@ Asked for by Strada: iPlayer's 960x540 at 50 a second fell behind on the ARMX6, 
   |---|---|---|
   | 960x540, a look every 20 ms | 0 | 1 |
   | 960x540, every 40 ms | 28 (at most 1 behind) | 204 (4 behind) |
-  | 1280x720, every 20 ms | 0 | 385 (95 behind: 40 a second) |
+  | 1280x720, every 20 ms | 0, 0 and 6 in three runs (at most 1 behind) | 385 (95 behind: 40 a second) |
 
 - **The closing line** now has the VPU's real time, the time from each run's end until the program saw it, and how many runs the interrupt started. It also counts the runs that decoded nothing.
 - **An abandoned VPU is taken over.** hwvideo notes which task started the firmware (`ReelHWAccel$VPUOwner`). If that task has gone without closing (a crash), the next `hwvideo_open` stops the firmware and starts again; it was refused until a power cycle. A VPU whose owner is still running, or not known (an older hwvideo, or not a Wimp task), is still refused with "already running".
@@ -20,7 +20,7 @@ Asked for by Strada: iPlayer's 960x540 at 50 a second fell behind on the ARMX6, 
 - **hevcdec 0.1.24, `hevcdec_keep_buffers`:** a program may keep a closed decoder's memory for the next film; off unless it asks. Pi 4, the second film of a size, open and frames together: 4K 4.9 s to 0.10 s (0.03 with `no_clear_frames`), 4K 10-bit 6.2 s to 0.12 s, 1080p 1.2 s to 0.02 s. Every picture still exactly FFmpeg's, and nothing left behind once it's given back.
 - **h264_reelhw (patch 0004)** takes a waiting packet at each call, even when a picture is ready, so a player that keeps packets ahead has them in the decoder, where the VPU's interrupt can start them.
 - **HWVTest 0.1.27:** `-R F,C` (a player of F pictures a second that looks in every C centiseconds), `-X n` (ends without closing anything after n pictures). **HEVCTest 0.1.22:** `-k MB`.
-- **ARMX6 (results in dist/r111/results):** 960x540, 1080p and five sizes in one stream, plain, held and with skipping toggled, all by the interrupt: every picture exactly FFmpeg's. No interrupt lost or unexpected.
+- **ARMX6 (results in dist/r111/results):** 960x540 and 1080p by the interrupt, and five sizes in one stream (plain, three held, skipping toggled): every picture exactly FFmpeg's. No interrupt lost or unexpected in 9,925. A stream that changes from 704x396 to 960x540: 828 of 998 runs started by it, so it goes on after a change. (The interrupt starts nothing while the last pictures before a change, or before the end, come out: with a change every 40 pictures, all of them already sent, that's the whole stream.)
 - **Tests:** the whole coda suite is run twice, the second time with the module's own code taking interrupts from the fake VPU at any moment, plus the program away, closing then, a lost interrupt, and dead, live and unknown owners. Mutation checks on the new code.
 
 ## devkit 0.2.57: hwvideo 0.17, the ARMX6's VPU and a stream whose size changes; HWVTest 0.1.26
