@@ -42,7 +42,7 @@
 #include "kernel.h"
 #include "../../common/contig.h"
 
-#define CODAPROBE_VERSION "0.04"
+#define CODAPROBE_VERSION "0.05"
 
 #define OS_ReadMonotonicTime 0x42
 #define OS_Memory            0x68

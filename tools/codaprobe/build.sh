@@ -9,7 +9,7 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOP=$(cd "$HERE/../.." && pwd)
 . "$TOP/common/toolchain.sh"
-V=${1:-0.04}
+V=${1:-0.05}
 FFMPEG=${FFMPEG:-ffmpeg}
 TMP=$(mktemp -d)
 mkdir -p "$TMP/CODAProbe"

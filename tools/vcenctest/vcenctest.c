@@ -61,7 +61,7 @@
 #include "vcenc.h"
 #include "vcdec.h"
 
-#define VCENCTEST_VERSION "0.1.8"
+#define VCENCTEST_VERSION "0.1.9"
 #define OS_ReadMonotonicTime 0x42
 
 static FILE *out2;

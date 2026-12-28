@@ -731,6 +731,7 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
         CHECK(r->r[0] == (2 | 21 << 8), "OS_MMUControl &%lX", r->r[0]);
         r->r[0] = 0x7100;
         return NULL;
+    case 0x51: r->r[0] = 4096; r->r[1] = 0x100000; return NULL;      /* OS_ReadMemMapInfo */
     case 0x68:
         if (r->r[0] == 13) { r->r[3] = (long)((uint32_t)r->r[1] + LOG); return NULL; }
         if ((r->r[0] & 0xff) == 12) { r->r[3] = (long)next_pn; next_pn += (uint32_t)r->r[1] >> 12; return NULL; }

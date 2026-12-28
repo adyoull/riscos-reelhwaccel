@@ -1,5 +1,16 @@
 # Changes
 
+## devkit 0.2.62: memory nobody is using, on a busy machine too; hwvideo 0.22, vcdec 0.4.24, vcenc 0.1.14, hevcdec 0.1.27; HWVTest 0.1.31, CODAProbe 0.05, HEVCTest 0.1.23, VCDecTest 0.3.15, VCEncTest 0.1.9
+
+From running 0.2.61 on the ARMX6. Every picture was right, but the first small claim of a program could still take pages in use.
+
+- **What was wrong:** the search has to know how RISC OS lists a page that's not in use, and learnt it from the runs it looked at. With the low memory all in use, for 65 MB there, the first 8 runs told it nothing. It gave up, and claimed pages in use after all.
+- **Now it's found out first,** from 64 pages spread over the whole memory (more, if those are all in use).
+- **Fewer looks:** each time a whole run is in use, the next look is further on, up to 4 MB. Before, a claim of a few pages could have run out of looks.
+- **Seen on both machines (28 December):** ARMX6: 960x540, 1080p and a stream that changes size five times, every picture exactly as FFmpeg's; taking over from a program that ended without closing. Pi 4: HEVC 1080p and 4K, 8-bit and 10-bit, exact (the 8-bit 1080p clip's buffers all above 1 GB, the 4K ones' on both sides of it); H.264 as before, below it.
+- **Not changed, and slow:** RISC OS takes about 0.2 to 0.3 ms to hand over each page asked for by number, in use or not, on a machine that's been in use: opening the VPU 120 to 140 cs (5 to 11 cs just after a restart), seventeen 4K HEVC frames 13 s or so. hwvideo 0.19 and hevcdec 0.1.24 are the same there.
+- **Tests:** contig_test has a machine with its low memory full, a claim of 3 pages there, and room only at the very end of the memory.
+
 ## devkit 0.2.61: HEVC leaves the low 1 GB to the VideoCore; hevcdec 0.1.26 (hwvideo 0.21, vcdec 0.4.23, vcenc 0.1.13, HWVTest 0.1.30, CODAProbe 0.04: the same shared code)
 
 From the owner's point that VCHIQ can only reach the low memory: the VideoCore (H.264) can use the first 1 GB only, the Pi 4's HEVC block anything below 4 GB.

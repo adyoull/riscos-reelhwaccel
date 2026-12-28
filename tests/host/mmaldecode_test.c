@@ -1264,6 +1264,7 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
         CHECK(0, "OS_DynamicArea %u", R[0]);
         return &err;
     }
+    case 0x51: R[0] = 4096; R[1] = 0x40000; return NULL;      /* OS_ReadMemMapInfo */
     case 0x68:                               /* OS_Memory */
         if ((R[0] & 0xFF) == 12) {
             uint32_t n = (R[1] + 4095) >> 12, first = pmp_next_page;

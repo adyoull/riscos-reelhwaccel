@@ -347,6 +347,7 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
         if (r->r[0] == 1) { blks[k].live = 0; free(blks[k].p); return NULL; }
         break;
     }
+    case 0x51: r->r[0] = 4096; r->r[1] = 0x100000; return NULL;      /* OS_ReadMemMapInfo */
     case 0x68:
         if ((r->r[0] & 0xff) == 12) {         /* contiguous pages: from page &30000 on */
             CHECK((uint32_t)r->r[1] != 0, "OS_Memory 12 for no pages");

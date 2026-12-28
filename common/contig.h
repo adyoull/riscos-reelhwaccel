@@ -31,6 +31,9 @@
 #ifndef OS_Memory
 #define OS_Memory 0x68
 #endif
+#ifndef OS_ReadMemMapInfo
+#define OS_ReadMemMapInfo 0x51
+#endif
 
 typedef _kernel_oserror *contig_swi_fn(int swi, _kernel_swi_regs *r);
 
@@ -81,7 +84,7 @@ static inline int contig_app_page_moved(contig_swi_fn *sw, const contig_app_page
    asked for. An older RISC OS, whose free pages are listed as mapped, or that
    ignores R4-R7, gets what OS_Memory 12 says first, as before.
 
-   PRM: OS_Memory 0 (a list: bits 8-10 what's given: page number, logical,
+   PRM: OS_ReadMemMapInfo; OS_Memory 0 (a list: bits 8-10 what's given: page number, logical,
    physical; 11-13 what's wanted), 12; OS_DynamicArea 2, 3. */
 #define CONTIG_LOOKS 3000                       /* runs looked at, at most, */
 #define CONTIG_PAGES (1u << 20)                 /* and pages */
@@ -100,6 +103,25 @@ static inline int contig_nowhere(const uint32_t *l, uint32_t pages, uint32_t *no
     for (uint32_t i = 1; !*nowhere && i < pages; i++)
         if (l[3 * i + 1] == l[3 * i - 2]) *nowhere = l[3 * i + 1];
     return *nowhere != 0;
+}
+
+/* ... and found out before the first look: pages from all over the memory, of which two that aren't in use give it
+   away. (Low memory can be all in use for tens of MB, and then nothing looked at there tells.) */
+static inline void contig_learn(contig_swi_fn *sw, uint32_t *nowhere)
+{
+    uint32_t l[3 * 64], total;
+    _kernel_swi_regs r;
+    memset(&r, 0, sizeof r);
+    if (*nowhere || sw(OS_ReadMemMapInfo, &r) || (total = (uint32_t)r.r[1]) < 1024) return;
+    for (uint32_t off = 0; off < 16; off++) {
+        for (uint32_t i = 0; i < 64; i++) { l[3 * i] = total / 64 * i + total / 1024 * off; l[3 * i + 1] = l[3 * i + 2] = 0; }
+        memset(&r, 0, sizeof r);
+        r.r[0] = 1 << 8 | 1 << 12 | 1 << 13; r.r[1] = (int)(uintptr_t)l; r.r[2] = 64;
+        if (sw(OS_Memory, &r)) { if ((total /= 2) < 1024) return; off = ~0u; continue; }        /* (pages it can't say) */
+        for (uint32_t i = 1; i < 64; i++)
+            for (uint32_t j = 0; j < i; j++)
+                if (l[3 * i + 1] == l[3 * j + 1]) { *nowhere = l[3 * i + 1]; return; }
+    }
 }
 
 /* the run from page `first`: how many are in use (*last the last such, *at where it's mapped); -2: can't be told */
@@ -189,6 +211,7 @@ static inline int contig_scan(contig_swi_fn *sw, uint32_t pages, uint32_t lo, ui
                               const contig_app_page *app, uint32_t *l, uint32_t *nowhere, contig_look *k, contig_best *b,
                               _kernel_oserror **err)
 {
+    uint32_t skip = 0, back = 0;                /* (pages: further each time a whole run's in use, to 4 MB) */
     while (b->used && k->looks < CONTIG_LOOKS && k->looks * pages < CONTIG_PAGES && hi > lo && hi - lo >= (pages << 12) - 1) {
         _kernel_swi_regs r;
         _kernel_oserror *e;
@@ -197,7 +220,11 @@ static inline int contig_scan(contig_swi_fn *sw, uint32_t pages, uint32_t lo, ui
         memset(&r, 0, sizeof r);
         r.r[0] = 12 | 1 << 8 | 1 << 9; r.r[1] = (int)(pages << 12); r.r[2] = 12;
         r.r[4] = (int)lo; r.r[5] = 0; r.r[6] = (int)hi; r.r[7] = 0;
-        if ((e = sw(OS_Memory, &r)) != NULL) { if (!*err) *err = e; return 0; }
+        if ((e = sw(OS_Memory, &r)) != NULL) {
+            if (skip) { skip = 0; lo = back; continue; }                /* (gone past the end of the memory) */
+            if (!*err) *err = e;
+            return 0;
+        }
         first = (uint32_t)r.r[3];
         k->looks++;
         if (app->have_pn && app->pn - first < pages) return 2;          /* (a RISC OS that ignores R4-R7) */
@@ -210,8 +237,13 @@ static inline int contig_scan(contig_swi_fn *sw, uint32_t pages, uint32_t lo, ui
             b->first = first; b->used = (uint32_t)used; b->at = at; b->phys = phys;
         }
         if (phys < lo || (!*nowhere && k->looks >= 8)) return 1;
-        if (hi - phys < (last + 1) << 12) return 0;
-        lo = phys + ((last + 1) << 12);                                 /* on past the last one in use */
+        skip = (uint32_t)used < pages ? 0 : !skip ? pages < 1024 ? pages : 0 : skip < 512 ? 2 * skip : 1024;
+        if (hi - phys < (last + 1 + skip + pages) << 12) {
+            if (hi - phys < (last + 1) << 12) return 0;
+            skip = 0;
+        }
+        back = phys + ((last + 1) << 12);
+        lo = back + (skip << 12);                                       /* on past the last one in use */
     }
     return 0;
 }
@@ -232,6 +264,7 @@ static inline const char *contig_recommend(contig_swi_fn *sw, uint32_t pages, ui
     _kernel_oserror *err = NULL;
     int n = 0, stop = 0;
     memset(k, 0, sizeof *k);
+    contig_learn(sw, &nowhere);
     if (app->have_pa && app->pa <= top) {
         if (app->pa >= pages << 12) { lo[n] = 0; hi[n] = app->pa - 1; n++; }                  /* below it, */
         if (top - app->pa >= pages << 12) { lo[n] = app->pa + 4096; hi[n] = top; n++; }        /* else above it */

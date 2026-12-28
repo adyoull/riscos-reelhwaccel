@@ -19,7 +19,7 @@
 static uint32_t cam[PAGES];              /* where the list says each page is */
 static unsigned char locked[PAGES];
 static uint32_t map[0x10000];            /* what's mapped at &60000000 + n pages: page + 1, or 0 */
-static int old_range, old_free, swis12, swis0, fails, aborts, copies;
+static int no_map, swismap, old_range, old_free, swis12, swis0, fails, aborts, copies;
 static uint32_t app_pn = 40;
 static _kernel_oserror err = { 0x1EA, "No chunk of memory available" };
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -40,6 +40,7 @@ static _kernel_oserror *sw(int n, _kernel_swi_regs *r)
         R[2] = 0x2C0000; R[3] = 0x60000000u; R[5] = 0x8000000u; R[8] = (uint32_t)(uintptr_t)"RDPServer";
         return NULL;
     }
+    if (n == 0x51) { swismap++; if (no_map) return &err; R[0] = 4096; R[1] = PAGES; return NULL; }
     CHECK(n == 0x68, "SWI &%X", n);
     if ((R[0] & 0xff) == 12) {
         uint32_t want = R[1] >> 12, lo = R[4], hi = R[6];
@@ -107,10 +108,30 @@ static int claim(uint32_t pages, uint32_t top)
 int main(void)
 {
     int f, g;
-    /* a machine just started: the lowest run, at the first look */
+    /* first, before anything's known of how RISC OS lists a page not in use (that's kept): the ARMX6, 28 Dec, 18:15. The
+       low memory all in use, for far more than 8 looks of a small claim. It was given up on, and pages moved */
+    reset(); copies = 0;
+    for (uint32_t p = 0; p < 9000; p++) if (p != app_pn) use(p);
+    f = claim(62, 0xffffffffu);
+    CHECK(f >= 9000 && !look.used && !copies, "low memory all in use: %d, %u in use, %d copied, %u looks", f, look.used, copies, look.looks);
+    CHECK(swismap == 1, "asked for the memory's size %d times", swismap);
+    /* and in few looks: a claim of 3 pages would run out of looks otherwise, on a machine with GB */
+    reset(); claim(62, 0x10FFFFFFu);
+    reset(); copies = 0;
+    for (uint32_t p = 0; p < 15000; p++) if (p != app_pn) use(p);
+    f = claim(3, 0xffffffffu);
+    CHECK(f >= 15000 && !look.used && !copies && look.looks < 40, "3 pages: %d, %u in use, %u looks", f, look.used, look.looks);
+    /* the only room in the last few pages: found, though the steps are long by then */
+    reset(); claim(62, 0x10FFFFFFu);
+    reset(); copies = 0;
+    for (uint32_t p = 0; p < PAGES - 70; p++) if (p != app_pn) use(p);
+    f = claim(62, 0xffffffffu);
+    CHECK(f >= (int)PAGES - 70 && !look.used && !copies, "room at the end only: %d, %u in use", f, look.used);
+    /* a machine just started: the lowest run (from the last clear one found), at the first look */
+    reset(); claim(62, 0x10FFFFFFu);
     reset();
     f = claim(1024, 0xffffffffu);
-    CHECK(f == 41 && look.looks <= 2 && !look.used && !contig_said(sw, &look, 1024), "nothing in use: %d after %u looks", f, look.looks);
+    CHECK(f >= 41 && f < 200 && look.looks <= 2 && !look.used && !contig_said(sw, &look, 1024), "nothing in use: %d after %u looks", f, look.looks);
     /* one that's been up a while: pages in use here and there, a clear run further on. Nothing moved; and the next
        starts from there */
     reset(); copies = 0;
