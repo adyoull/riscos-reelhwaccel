@@ -219,9 +219,10 @@ static inline int contig_scan(contig_swi_fn *sw, uint32_t pages, uint32_t lo, ui
 /* Page number of the first of `pages` physically contiguous pages, all at or
    below `top` (inclusive) and none of them the page at &8000, in *first;
    claim them next (OS_DynamicArea 21: the recommendation holds only until
-   something else takes pages). NULL, or why not. `l` has room for `pages`
+   something else takes pages). NULL, or why not. A run with none in use from
+   `prefer` up is taken before any below it (0: no preference). `l` has room for `pages`
    entries of 3 words; *k says what was found. */
-static inline const char *contig_recommend(contig_swi_fn *sw, uint32_t pages, uint32_t top, const contig_app_page *app,
+static inline const char *contig_recommend(contig_swi_fn *sw, uint32_t pages, uint32_t top, uint32_t prefer, const contig_app_page *app,
                                     uint32_t *l, contig_look *k, uint32_t *first)
 {
     static char why[320];
@@ -240,7 +241,14 @@ static inline const char *contig_recommend(contig_swi_fn *sw, uint32_t pages, ui
     if (!n) { snprintf(why, sizeof why, "no room for %u pages either side of the program's page at &8000", (unsigned)pages); return why; }
     for (int check = 0; check < 2; check++) {
         for (int i = 0; !stop && !check && i < n; i++)
-            if (from > lo[i] && from < hi[i]) stop = contig_scan(sw, pages, from, hi[i], 0, app, l, &nowhere, k, &b, &err);
+            if (from > lo[i] && from >= prefer && from < hi[i]) stop = contig_scan(sw, pages, from, hi[i], 0, app, l, &nowhere, k, &b, &err);
+        if (b.used && prefer && !check) {
+            b.used = 0xffffffffu;
+            for (int i = 0; !stop && i < n; i++)
+                if (hi[i] > prefer)
+                    stop = contig_scan(sw, pages, lo[i] > prefer ? lo[i] : prefer, hi[i], 0, app, l, &nowhere, k, &b, &err);
+            if (b.used) k->looks = 0;
+        }
         if (b.used) { stop = 0; b.used = 0xffffffffu; }                 /* (all of it, from the lowest) */
         err = NULL;
         for (int i = 0; !stop && i < n; i++) stop = contig_scan(sw, pages, lo[i], hi[i], check, app, l, &nowhere, k, &b, &err);

@@ -82,12 +82,13 @@ static void reset(void)
 static contig_look look;
 static const char *why;
 /* a claim as the libraries make it: RISC OS moves what's in use, and the pages are locked */
+static uint32_t prefer;
 static int claim(uint32_t pages, uint32_t top)
 {
     uint32_t *l = malloc(pages * 12), first = 0;
     contig_app_page app = contig_read_app_page(sw);
     swis12 = swis0 = 0;
-    why = contig_recommend(sw, pages, top, &app, l, &look, &first);
+    why = contig_recommend(sw, pages, top, prefer, &app, l, &look, &first);
     free(l);
     if (why) return -1;
     for (uint32_t p = first; p < first + pages; p++) {
@@ -168,6 +169,21 @@ int main(void)
     app_pn = 40; reset(); old_range = 1;
     f = claim(1024, 0xffffffffu);
     CHECK(f == -1 && strstr(why, "own page at &8000"), "R4-R7 ignored, the program's page: %d %s", f, why);
+    /* the second chunk preferred (the HEVC block's: the low 1 GB left to the VideoCore): there while there's room,
+       though the first is clear too; then the first; and one with pages in use there isn't taken before a clear one here */
+    reset(); prefer = 0x20000000u;
+    f = claim(1024, 0xffffffffu);
+    g = claim(1024, 0xffffffffu);
+    CHECK(f >= 4096 && g == f + 1024, "preferred: %d, %d", f, g);
+    for (uint32_t p = 4096; p < PAGES; p += 500) if (!locked[p]) use(p);
+    f = claim(1024, 0xffffffffu);
+    CHECK(f == 41 && !look.used, "no clear run there: %d, %u in use", f, look.used);
+    f = claim(1024, 0x1FFFFFFFu);
+    CHECK(f >= 1065 && f < 4096, "nothing there at all: %d", f);
+    reset(); old_range = 1; app_pn = 5000; cam[40] = NOWHERE; cam[5000] = 0x8000;
+    f = claim(1024, 0xffffffffu);
+    CHECK(f == 0, "preferred, R4-R7 ignored: %d", f);
+    app_pn = 40; prefer = 0;
     /* nothing to be had */
     reset();
     for (uint32_t p = 0; p < PAGES; p += 1000) locked[p] = 1;

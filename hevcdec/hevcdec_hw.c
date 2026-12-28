@@ -50,6 +50,8 @@
 
 #define MAX_POOLS  128
 #define PHYS_TOP   0xFC000000u                 /* (pages below the peripherals: 32-bit addresses) */
+#define VC_REACH   0x40000000u                 /* (0.1.26) the first 1 GB is all the VideoCore can use (H.264, through
+                                                  VCHIQ): left to it if there's room above. 4K takes 250 to 325 MB */
 #define MAX_WRITES 256
 
 void hevcdec_svc_writes(uint32_t base, const uint32_t *pairs, int n);
@@ -286,7 +288,7 @@ void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
     p->base = (void *)(uintptr_t)(uint32_t)r.r[3];
     p->pages = 0;
     /* contiguous pages below PHYS_TOP (claimed straight after: PRM), not the program's page at &8000 */
-    if ((no = contig_recommend(swi, pages, PHYS_TOP - 1, &app, l, &look, &first)) != NULL) {
+    if ((no = contig_recommend(swi, pages, PHYS_TOP - 1, VC_REACH, &app, l, &look, &first)) != NULL) {
         snprintf(hw->why, sizeof hw->why, "%s", no);
         free(l); pool_free(p); return NULL;
     }

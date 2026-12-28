@@ -1,5 +1,13 @@
 # Changes
 
+## devkit 0.2.61: HEVC leaves the low 1 GB to the VideoCore; hevcdec 0.1.26 (hwvideo 0.21, vcdec 0.4.23, vcenc 0.1.13, HWVTest 0.1.30, CODAProbe 0.04: the same shared code)
+
+From the owner's point that VCHIQ can only reach the low memory: the VideoCore (H.264) can use the first 1 GB only, the Pi 4's HEVC block anything below 4 GB.
+
+- **hevcdec takes a run with no page in use above 1 GB first,** then one below it, then the one with fewest in use anywhere. A 4K film takes 250 to 325 MB, which came out of the VideoCore's 1 GB before. A 1 GB machine has nothing above, so there it's as before.
+- **vcdec and vcenc** still claim below 1 GB only, as they always have.
+- **Tests:** contig_test has the preference, room there running out, none there, and RISC OSes that ignore a range. 3 more mutants.
+
 ## devkit 0.2.60: the libraries claim memory nobody is using; hwvideo 0.20, vcdec 0.4.22, vcenc 0.1.12, hevcdec 0.1.25; HWVTest 0.1.29, CODAProbe 0.03
 
 From Strada's and Multicore's handoffs of 28 December: on an ARMX6 up for 21 hours, opening the VPU took 567 cs, and RISC OS aborted while it moved a page for our claim. MWC's worker cores then stayed held.

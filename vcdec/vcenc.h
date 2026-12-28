@@ -39,7 +39,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VCENC_VERSION "0.1.12"
+#define VCENC_VERSION "0.1.13"
 
 /* results (as vcdec's) */
 #define VCENC_OK           0

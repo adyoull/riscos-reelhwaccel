@@ -188,7 +188,7 @@ void *vcm_pmp_alloc(vcm *m, uint32_t size, uint32_t *area_out, unsigned flags)
     *area_out = (uint32_t)r.r[1];
     base = (void *)(uintptr_t)(uint32_t)r.r[3];
     /* contiguous pages for DMA below 1 GB (R4-R7: RISC OS 5.29+), not the program's page at &8000 */
-    if ((no = contig_recommend(vcm_swi, pages, VC_RAM_TOP - 1, &app, l, &look, &first)) != NULL) {
+    if ((no = contig_recommend(vcm_swi, pages, VC_RAM_TOP - 1, 0, &app, l, &look, &first)) != NULL) {
         free(l); vcm_pmp_free(m, *area_out, 0);
         vcm_why(m, "%s", no);
         return NULL;
