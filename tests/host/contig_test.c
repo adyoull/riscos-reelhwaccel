@@ -171,6 +171,8 @@ int main(void)
     CHECK(f == -1 && strstr(why, "own page at &8000"), "R4-R7 ignored, the program's page: %d %s", f, why);
     /* the second chunk preferred (the HEVC block's: the low 1 GB left to the VideoCore): there while there's room,
        though the first is clear too; then the first; and one with pages in use there isn't taken before a clear one here */
+    reset(); prefer = 0;
+    claim(64, 0x10FFFFFFu);                      /* (the last run found is in the first) */
     reset(); prefer = 0x20000000u;
     f = claim(1024, 0xffffffffu);
     g = claim(1024, 0xffffffffu);
