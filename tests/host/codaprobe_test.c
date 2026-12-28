@@ -354,6 +354,11 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
             next_pn += (uint32_t)r->r[1] >> 12;
             return NULL;
         }
+        if (r->r[0] == 0x3100) {              /* page numbers to logical and physical: none in use */
+            uint32_t *b = (uint32_t *)(uintptr_t)r->r[1];
+            for (long e = 0; e < r->r[2]; e++, b += 3) { b[1] = 0xFAFF8000u; b[2] = b[0] << 12; }
+            return NULL;
+        }
         if (r->r[0] == (1 << 9 | 1 << 11)) {  /* logical to page number: only the page at &8000 */
             uint32_t *b = (uint32_t *)(uintptr_t)r->r[1];
             if (b[1] != 0x8000) return &err;

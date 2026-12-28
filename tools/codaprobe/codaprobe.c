@@ -42,7 +42,7 @@
 #include "kernel.h"
 #include "../../common/contig.h"
 
-#define CODAPROBE_VERSION "0.02"
+#define CODAPROBE_VERSION "0.03"
 
 #define OS_ReadMonotonicTime 0x42
 #define OS_Memory            0x68
@@ -287,6 +287,7 @@ static int pool_alloc(buf_t *b, uint32_t size, const char *name)
     contig_app_page app = contig_read_app_page(probe_swi_c);
     memset(b, 0, sizeof *b);
     pool_why = "out of memory";
+    contig_look look;                            /* (0.03: a run nobody is using, contig.h) */
     if (!pool_stub) {
         memset(&r, 0, sizeof r);
         r.r[0] = 6; r.r[3] = 8;
@@ -299,6 +300,7 @@ static int pool_alloc(buf_t *b, uint32_t size, const char *name)
         probe_swi(OS_SynchroniseCodeAreas, &r);
     }
     if (!pages || !(l = malloc(pages * 12))) return -1;
+    memset(&look, 0, sizeof look);
     memset(&r, 0, sizeof r);                     /* the pool, no pages yet */
     r.r[0] = 0; r.r[1] = -1; r.r[2] = 0; r.r[3] = -1;
     r.r[4] = (long)(DA_SPECIFIC_PAGES | DA_PMP | DA_NOT_DRAGGABLE);
@@ -308,7 +310,7 @@ static int pool_alloc(buf_t *b, uint32_t size, const char *name)
     b->area = (uint32_t)r.r[1];
     b->p = (void *)(uintptr_t)(uint32_t)r.r[3];
     pools_made++;
-    if ((pool_why = contig_recommend(probe_swi_c, pages, 0xFFFFFFFFu, &app, &first)) != NULL) { free(l); pool_free(b); return -1; }
+    if ((pool_why = contig_recommend(probe_swi_c, pages, 0xFFFFFFFFu, &app, l, &look, &first)) != NULL) { free(l); pool_free(b); return -1; }
     for (uint32_t j = 0; j < pages; j++) { l[3 * j] = j; l[3 * j + 1] = first + j; l[3 * j + 2] = PAGE_LOCK; }
     memset(&r, 0, sizeof r);
     r.r[0] = 21; r.r[1] = (long)b->area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)pages;

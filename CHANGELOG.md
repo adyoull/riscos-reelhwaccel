@@ -1,6 +1,6 @@
 # Changes
 
-## devkit 0.2.60: the libraries claim memory nobody is using; hwvideo 0.20, vcdec 0.4.22, vcenc 0.1.12, hevcdec 0.1.25; HWVTest 0.1.29
+## devkit 0.2.60: the libraries claim memory nobody is using; hwvideo 0.20, vcdec 0.4.22, vcenc 0.1.12, hevcdec 0.1.25; HWVTest 0.1.29, CODAProbe 0.03
 
 From Strada's and Multicore's handoffs of 28 December: on an ARMX6 up for 21 hours, opening the VPU took 567 cs, and RISC OS aborted while it moved a page for our claim. MWC's worker cores then stayed held.
 
