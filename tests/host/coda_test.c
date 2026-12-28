@@ -734,6 +734,10 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
     case 0x68:
         if (r->r[0] == 13) { r->r[3] = (long)((uint32_t)r->r[1] + LOG); return NULL; }
         if ((r->r[0] & 0xff) == 12) { r->r[3] = (long)next_pn; next_pn += (uint32_t)r->r[1] >> 12; return NULL; }
+        if (r->r[0] == 0x3100) {                 /* (0.20) page numbers to logical and physical: none in use but the pools' */
+            for (long e = 0; e < r->r[2]; e++, b += 3) { b[1] = 0xFAFF8000u; b[2] = b[0] << 12; }
+            return NULL;
+        }
         if (r->r[0] == 0xA00) { if (b[1] != 0x8000) return &err; b[0] = 0x100; return NULL; }
         if (r->r[0] == 0x2200) {                 /* (a list of r2 pages: (page, logical, physical) each) */
             for (long e = 0; e < (r->r[2] ? r->r[2] : 1); e++, b += 3) {

@@ -74,9 +74,17 @@ struct hevcdec_hw {
     unsigned app_page_moves;          /* claims that moved the page at &8000 (should be none) */
     uint32_t phys_low, phys_high;     /* (0.1.19) the lowest and highest physical address of any buffer made */
     char why[320];                    /* why the last hevcdec_hw_alloc gave NULL */
+    void (*said)(void *, const char *);   /* (0.1.25) hevcdec_hw_say */
+    void *said_to;
 };
 
 static _kernel_oserror *swi(int n, _kernel_swi_regs *r) { return _kernel_swi(n, r, r); }
+
+void hevcdec_hw_say(void *h, void (*fn)(void *, const char *), void *to)
+{
+    hevcdec_hw *hw = h;
+    hw->said = fn; hw->said_to = to;
+}
 
 /* (0.1.21) on an MWC worker core (common/core0.h) */
 int hevcdec_hw_on_worker(void) { return core0_on_worker(swi); }
@@ -262,6 +270,7 @@ void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
     cached &= HEVCDEC_HW_CACHED;
     pool_t *p = NULL;
     const char *no;
+    contig_look look;
     contig_app_page app = contig_read_app_page(swi);
     snprintf(hw->why, sizeof hw->why, "a pool, or its pages, couldn't be made");
     for (int i = 0; i < MAX_POOLS && !p; i++) if (!pools[i].base) p = &pools[i];
@@ -277,10 +286,11 @@ void *hevcdec_hw_alloc(void *h, size_t size, uint64_t *bus, int cached)
     p->base = (void *)(uintptr_t)(uint32_t)r.r[3];
     p->pages = 0;
     /* contiguous pages below PHYS_TOP (claimed straight after: PRM), not the program's page at &8000 */
-    if ((no = contig_recommend(swi, pages, PHYS_TOP - 1, &app, &first)) != NULL) {
+    if ((no = contig_recommend(swi, pages, PHYS_TOP - 1, &app, l, &look, &first)) != NULL) {
         snprintf(hw->why, sizeof hw->why, "%s", no);
         free(l); pool_free(p); return NULL;
     }
+    if (hw->said && (no = contig_said(swi, &look, pages)) != NULL) hw->said(hw->said_to, no);   /* (before the claim) */
     for (uint32_t j = 0; j < pages; j++) { l[3 * j] = j; l[3 * j + 1] = first + j; l[3 * j + 2] = PAGE_LOCK; }
     memset(&r, 0, sizeof r);
     r.r[0] = 21; r.r[1] = (int)p->area; r.r[2] = (int)(uintptr_t)l; r.r[3] = (int)pages;

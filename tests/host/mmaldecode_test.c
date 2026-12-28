@@ -1284,6 +1284,11 @@ _kernel_oserror *probe_swi(int n, _kernel_swi_regs *r)
             R[1] = b >= 0 && pmp_block[b] ? (pmp_privileged ? 0x10C : 0x10F) : 0x10C;
             return NULL;
         }
+        if (R[0] == 0x3100) {                /* page numbers to logical and physical: none of them in use */
+            uint32_t *e = (uint32_t *)(uintptr_t)R[1];
+            for (uint32_t j = 0; j < R[2]; j++, e += 3) { e[1] = 0xFAFF8000u; e[2] = FAKE_PHYS(e[0]); }
+            return NULL;
+        }
         if ((R[0] == 0x0A00 || R[0] == 0x2200) && R[2] == 1 && ((uint32_t *)(uintptr_t)R[1])[1] == 0x8000) {
             uint32_t *e = (uint32_t *)(uintptr_t)R[1];   /* the program's page: its number, or its address */
             if (R[0] == 0x0A00) e[0] = app_pn; else e[2] = FAKE_PHYS(app_pn);

@@ -363,6 +363,8 @@ static void phase2_done(void)
 
 /* ---- hevcdec_hw.h ---- */
 
+void hevcdec_hw_say(void *hw, void (*fn)(void *, const char *), void *to) { (void)hw; (void)fn; (void)to; }
+
 int hevcdec_hw_open(hevcdec_hw **hw, char *err, size_t errlen)
 {
     CHECK(!fake_hevc.worker, "hevcdec_hw_open on an MWC worker (faults on the hardware)");

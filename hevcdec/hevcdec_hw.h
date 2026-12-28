@@ -40,6 +40,9 @@ void hevcdec_hw_free(void *hw, void *p);
    to hw, as if just made (what it holds is as it was left). Not for memory
    the block may still use. */
 void hevcdec_hw_keep(void *hw, void *p, int keep);
+/* (0.1.25) fn(to, text): what a claim is about to do, if it's worth saying (pages in use to be moved, RISC OS's list
+   of pages wrong); NULL: not said */
+void hevcdec_hw_say(void *hw, void (*fn)(void *, const char *), void *to);
 /* why the last hevcdec_hw_alloc gave NULL */
 const char *hevcdec_hw_why(void *hw);
 /* allocations whose claim moved the program's page at &8000 to another

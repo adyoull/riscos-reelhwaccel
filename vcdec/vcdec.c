@@ -907,7 +907,7 @@ static int park(vcdec *d)
     for (int i = 0; i < d->nout; i++) if (d->out_state[i] != OB_USER) d->out_state[i] = OB_FREE;
     d->parked = 1;
     d->stats.freed_at_end++;
-    vcm_logf(&d->m, "At the end: the decoder destroyed, its VideoCore memory given back (a flush creates it again)");
+    vcm_logf(&d->m, "At the end: the VideoCore's decoder ended, and with it the firmware's own memory (a flush makes it again); the picture buffers stay");
     return 0;
 }
 

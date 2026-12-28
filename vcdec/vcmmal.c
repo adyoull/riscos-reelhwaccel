@@ -174,6 +174,7 @@ void *vcm_pmp_alloc(vcm *m, uint32_t size, uint32_t *area_out, unsigned flags)
     _kernel_oserror *e;
     void *base;
     const char *no;
+    contig_look look;
     contig_app_page app = contig_read_app_page(vcm_swi);   /* (never claim the program's page at &8000: contig.h) */
     /* the pool and the page list first: OS_Memory 12's pages are only sure
        to be free if claiming them is the next thing that takes pages */
@@ -187,11 +188,12 @@ void *vcm_pmp_alloc(vcm *m, uint32_t size, uint32_t *area_out, unsigned flags)
     *area_out = (uint32_t)r.r[1];
     base = (void *)(uintptr_t)(uint32_t)r.r[3];
     /* contiguous pages for DMA below 1 GB (R4-R7: RISC OS 5.29+), not the program's page at &8000 */
-    if ((no = contig_recommend(vcm_swi, pages, VC_RAM_TOP - 1, &app, &first)) != NULL) {
+    if ((no = contig_recommend(vcm_swi, pages, VC_RAM_TOP - 1, &app, l, &look, &first)) != NULL) {
         free(l); vcm_pmp_free(m, *area_out, 0);
         vcm_why(m, "%s", no);
         return NULL;
     }
+    if ((no = contig_said(vcm_swi, &look, pages)) != NULL) vcm_logf(m, "A %s pool: %s", m->pool_name, no);
     for (uint32_t j = 0; j < pages; j++) { l[3 * j] = j; l[3 * j + 1] = first + j; l[3 * j + 2] = PAGE_LOCK; }
     if ((e = pmp_op(21, *area_out, l, pages)) != NULL) {
         free(l); vcm_pmp_free(m, *area_out, pages);

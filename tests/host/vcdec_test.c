@@ -805,7 +805,7 @@ static void app_tests(void)
                   inst_pictures[2], overlap, o);
         else if (way == 1)                    /* (vcdec 0.4.3 gives the first's memory back at its end) */
             CHECK(ret == 0 && strstr(o, "Multi 3: 3 of 3 decoders opened, 3 decoded every picture right") &&
-                  strstr(o, "1: At the end: the decoder destroyed") && inst_pictures[2] == 12 &&
+                  strstr(o, "1: At the end: the VideoCore's decoder ended") && inst_pictures[2] == 12 &&
                   inst_first[2] > inst_last[0] && overlap, "%s (%d; third's first %u, first's last %u):\n%s", what[way],
                   ret, inst_first[2], inst_last[0], o);
         else if (way == 5)

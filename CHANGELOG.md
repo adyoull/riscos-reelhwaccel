@@ -1,5 +1,17 @@
 # Changes
 
+## devkit 0.2.60: the libraries claim memory nobody is using; hwvideo 0.20, vcdec 0.4.22, vcenc 0.1.12, hevcdec 0.1.25; HWVTest 0.1.29
+
+From Strada's and Multicore's handoffs of 28 December: on an ARMX6 up for 21 hours, opening the VPU took 567 cs, and RISC OS aborted while it moved a page for our claim. MWC's worker cores then stayed held.
+
+- **What a claim moved:** `OS_Memory 12` gives the lowest run of pages that nobody has locked, in use or not, and claiming it has RISC OS copy every page in use somewhere else first. On a machine that's been up a while the low memory is full of other programs' pages.
+- **Why it aborted (read from the ARMX6 before its restart):** RISC OS's own list of pages was wrong about 32,071 of them (125 MB). They were listed where a dynamic area had been, and nothing was mapped there. The claim asked for one, RISC OS went to copy it from that address, and aborted. What left the list wrong isn't known.
+- **`common/contig.h`, in every library:** the runs are now looked at from the lowest up for one with **no page in use**, so nothing is moved. If there's none, the one with fewest. A page whose entry is wrong is never asked for; if every run has one, the open fails and says to restart the machine.
+- **The log** says, before the claim, when pages in use are to be moved and whose, and when the list is wrong.
+- **ARMX6, the same machine in the same state, choosing only:** all 18 sizes tried got a clear run, in 0 to 2 cs. The old way had 72 pages in use in each 1080p picture buffer.
+- **vcdec:** the log line at a stream's end no longer suggests that the picture buffers were freed.
+- **Tests:** `contig_test`, a made-up machine: a clear run, the fewest in use, the ARMX6's fault, a page listed where another is, every run wrong, older RISC OSes, none to be had. 10 mutants, all caught.
+
 ## Release 0.2.59 (2026-12-24)
 
 Covers devkit 0.2.59. Release notes: `release-notes/v0.2.59.md`. No code changed since devkit 0.2.59.

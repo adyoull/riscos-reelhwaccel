@@ -98,6 +98,12 @@ echo "   the end by DECODER_CMD, an empty buffer or the EOS event; held past clo
 "$TOP/tests/qemu/aligntrap.sh" "$O/v4l2_test" > "$O/v4l2_test.out" || bad=1
 grep "FAIL\|v4l2_test:" "$O/v4l2_test.out"
 grep -q "v4l2_test: all passed" "$O/v4l2_test.out" || bad=1
+# common/contig.h: which run of pages the libraries' pools claim
+arm-linux-gnueabihf-gcc -O1 -marm -mno-unaligned-access -I$HERE/fake -I"$TOP/common" -Wall -Wextra -no-pie -o "$O/contig_test" "$HERE/contig_test.c" || bad=1
+echo "== contig_test (a clear run, the fewest in use, RISC OS's list wrong as on the ARMX6, older RISC OSes, none)"
+"$TOP/tests/qemu/aligntrap.sh" "$O/contig_test" > "$O/contig_test.out" || bad=1
+cat "$O/contig_test.out"
+grep -q "contig_test: all passed" "$O/contig_test.out" || bad=1
 # hwvideo's coda backend (the i.MX6's VPU) on a fake i.MX6 and CODA960 fed as packets come (a 64 KB ring, to wrap)
 arm-linux-gnueabihf-gcc -O1 -marm -mno-unaligned-access -DHWVIDEO_HOST -DHWVIDEO_NO_HEVC -DPROBE_TEST -DCODA_BB_SIZE=65536u -I$HERE/fake \
   -Wall -Wno-unused-parameter -no-pie -o "$O/coda_test" "$HERE/coda_test.c" "$TOP/hwvideo/hwvideo.c" "$TOP/hwvideo/coda.c" "$TOP/hwvideo/v4l2dec.c" "$TOP/hwvideo/ipu.c" "$TOP/hwvideo/show.c" \

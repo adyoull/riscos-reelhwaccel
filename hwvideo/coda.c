@@ -335,8 +335,11 @@ static void pool_free(buf_t *b)
     stub_check();
 }
 
+static coda *pool_for;                      /* (0.20) whose log a claim's note goes to, or NULL */
+
 static const char *pool_alloc(buf_t *b, uint32_t size, const char *name, int cached)
 {
+    contig_look look;
     _kernel_swi_regs r;
     uint32_t pages = (size + 4095) >> 12, first, *l, phys[2];
     contig_app_page app = contig_read_app_page(cswi_c);
@@ -363,7 +366,8 @@ static const char *pool_alloc(buf_t *b, uint32_t size, const char *name, int cac
     b->area = (uint32_t)r.r[1];
     b->p = (void *)(uintptr_t)(uint32_t)r.r[3];
     pools_live++;
-    if ((no = contig_recommend(cswi_c, pages, 0xFFFFFFFFu, &app, &first)) != NULL) { free(l); pool_free(b); return no; }
+    if ((no = contig_recommend(cswi_c, pages, 0xFFFFFFFFu, &app, l, &look, &first)) != NULL) { free(l); pool_free(b); return no; }
+    if (pool_for && (no = contig_said(cswi_c, &look, pages)) != NULL) coda_log(pool_for, "coda: %s: %s", name, no);
     for (uint32_t j = 0; j < pages; j++) { l[3 * j] = j; l[3 * j + 1] = first + j; l[3 * j + 2] = PAGE_LOCK; }
     memset(&r, 0, sizeof r);
     r.r[0] = 21; r.r[1] = (long)b->area; r.r[2] = (long)(uintptr_t)l; r.r[3] = (long)pages;
@@ -392,7 +396,10 @@ static const char *pool_alloc(buf_t *b, uint32_t size, const char *name, int cac
 
 static int alloc_c(coda *c, buf_t *b, uint32_t size, const char *name, int cached)
 {
-    const char *no = pool_alloc(b, size, name, cached);
+    const char *no;
+    pool_for = c;
+    no = pool_alloc(b, size, name, cached);
+    pool_for = NULL;
     if (no) return fail(c, HWVIDEO_UNSUPPORTED, "no memory for the %s (%u KB): %s", name, (unsigned)(size >> 10), no);
     return HWVIDEO_OK;
 }

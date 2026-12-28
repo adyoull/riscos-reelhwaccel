@@ -321,6 +321,8 @@ void hevcdec_get_stats(const hevcdec *d, hevcdec_stats *s)
         if (d->frames[i]) { s->frames++; s->frames_bytes += d->frames[i]->vb.planes[0].length; }
 }
 
+static void claim_said(void *d, const char *t) { logf_(d, "A buffer: %s", t); }
+
 int hevcdec_open(hevcdec **out, const hevcdec_config *c)
 {
     hevcdec *d;
@@ -359,6 +361,7 @@ int hevcdec_open(hevcdec **out, const hevcdec_config *c)
         open_err[0] = 0;
     }
     if (hevcdec_hw_open(&d->hw, open_err, sizeof open_err)) { free(d); return HEVCDEC_ERROR; }
+    hevcdec_hw_say(d->hw, claim_said, d);
     cur = d;
     d->dev.hw = d->hw;
     d->dev.cache_align = 64;
